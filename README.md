@@ -24,9 +24,14 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    ```
 
    Being signed in is not enough. Admin rights come from the `public.admins`
-   roster, because this project allows public sign-up and anyone who registers
-   would otherwise hold the `authenticated` role that used to gate every write.
-   The panel itself refuses to open for an account that is not listed.
+   roster: `authenticated` is the role any account gets, so it cannot carry
+   authority on its own. The panel refuses to open for an account that is not
+   listed.
+
+   Also turn off *Allow new users to sign up* (Authentication → Sign In /
+   Providers). The database refuses non-admins regardless, but closed sign-up
+   keeps strangers out of the user list and removes the need to reason about
+   accounts you did not create.
 5. Authentication → URL Configuration: add your site origin
    (`http://localhost:PORT` for local work, `https://<user>.github.io` in
    production) to *Site URL* and *Redirect URLs*.
