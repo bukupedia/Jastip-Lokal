@@ -31,7 +31,7 @@ const ORDER_STATUS_LABELS = Object.freeze({
 });
 
 /** Primary happy path shown by the "next step" button. */
-const ORDER_STATUS_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'COMPLETED']);
+const ORDER_STATUS_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED']);
 
 /** Every value the select offers, in workflow order. */
 const ORDER_STATUS_ORDER = Object.freeze([

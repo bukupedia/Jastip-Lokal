@@ -7,6 +7,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.7.1] — 2026-11-30
+
+The one-click status button skipped the shipping step.
+
+### Fixed
+
+- `ORDER_STATUS_FLOW` in `js/admin.js` omitted `SHIPPED`, so advancing an order
+  from "Barang Dibeli" went straight to "Selesai". Shipping was only reachable
+  through the dropdown, even though the label, the `orders.status` constraint,
+  the WhatsApp text and the README all include it. The button now steps through
+  "Dikirim", and the panel's flow caption matches.
+
 ## [0.7.0] — 2026-11-29
 
 Admin rights are no longer implied by having an account.

@@ -377,6 +377,11 @@ and the "next step" button re-renders, so the UI can never show a status the
 server rejected. Valid values must mirror `ORDER_STATUS_ORDER`, which mirrors
 the `orders_status_chk` constraint.
 
+Two arrays drive the panel: `ORDER_STATUS_ORDER` feeds the `<select>`, while
+`ORDER_STATUS_FLOW` is the happy path the "next step" button walks. Both must
+list `SHIPPED`; dropping it from the flow silently skips "Dikirim" and jumps
+from "Barang Dibeli" to "Selesai" (fixed in 0.7.1).
+
 ## Deployment (GitHub Pages)
 
 1. Repository → Settings → Pages → Source: *Deploy from a branch*, branch
