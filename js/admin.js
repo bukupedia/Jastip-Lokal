@@ -704,6 +704,9 @@ const AdminApp = (() => {
       return 'Akses ditolak. Sesi admin mungkin sudah berakhir — masuk ulang.';
     }
     if (code === 'PGRST116') return 'Data tidak ditemukan. Muat ulang halaman.';
+    if (code === 'PGRST202') {
+      return 'Fungsi database belum diperbarui. Jalankan ulang supabase/schema.sql di Supabase.';
+    }
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';

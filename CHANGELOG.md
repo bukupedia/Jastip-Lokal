@@ -48,8 +48,9 @@ Security hardening: the database now rejects writes that the UI never allowed.
 
 ### Fixed
 
-- `mapDbError` now maps `P0002` (order gone) and `P0003` (sold-out
-  re-activation) to actionable Indonesian messages.
+- `mapDbError` now maps `P0002` (order gone), `P0003` (sold-out
+  re-activation) and `PGRST202` (schema.sql not yet re-run) to actionable
+  Indonesian messages.
 
 ## [Unreleased]
 
@@ -59,9 +60,9 @@ Security hardening: the database now rejects writes that the UI never allowed.
 
 ### Not yet done
 
-- `js/config.js` still ships placeholder values (`YOUR-PROJECT-REF`,
-  `YOUR-SUPABASE-ANON-KEY`). The site shows a configuration notice until they
-  are filled with the real project URL and anon key.
+- `js/config.js` now points at the real project (`jnqpvvftuodmtgdtxooq`).
+  `supabase/schema.sql` must be re-run there before 0.5.0 is live, otherwise
+  status changes fail with `PGRST202` (function not found).
 - `feat/phase1-supabase-schema-rls` has not been merged into `main`, and GitHub
   Pages is not enabled yet.
 - No automated test suite is committed. Each phase was verified manually in a
