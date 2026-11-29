@@ -24,7 +24,8 @@ curl -s -X POST "$URL/rest/v1/orders" -H "apikey: $ANON" \
 ## Layout
 
 ```
-supabase/schema.sql   # tables, RLS, grants, submit_jastip_order(), admin_set_order_status()
+supabase/schema.sql   # tables, RLS, grants, submit_jastip_order(), admin_set_order_status(),
+                      # apply_order_status(), release_expired_orders()
 supabase/seed.sql     # dev-only demo data (trip settings + 6 products)
 index.html            # Phase 2: customer storefront (markup + <template>s)
 js/config.js          # CONFIG, CATEGORIES, escapeHTML, formatRupiah, …
@@ -127,11 +128,17 @@ const { data, error } = await supabase.rpc('admin_set_order_status', {
 Returns `{ status, previous, changed }` — `changed: false` means the order was
 already in that status and nothing was written.
 
-This is the only way to move an order. It locks the order row (`for update`),
-compensates quota (cancelling returns stock, leaving `CANCELLED` re-reserves it
-and fails with `P0003` when the stock is gone), and appends a row to
-`order_events` with `auth.uid()` as the actor. `CANCELLED` is terminal in the
+This is the only way to move an order. It authorises the caller, then delegates
+to `apply_order_status(id, status, actor)` — SECURITY DEFINER, and the only
+place that locks the order row (`for update`), compensates quota (cancelling
+returns stock, leaving `CANCELLED` re-reserves it and fails with `P0003` when
+the stock is gone) and appends to `order_events`. `CANCELLED` is terminal in the
 UI's step buttons; re-activating it requires picking another status explicitly.
+
+`apply_order_status` does no authorisation of its own: it must stay revoked from
+`anon` and `authenticated` or anyone could move any order. Quota is compensated
+product-by-product in ascending id order, which is the order
+`submit_jastip_order()` locks products in — a cancel cannot deadlock a checkout.
 
 | code  | hint             | meaning                                  |
 |-------|------------------|------------------------------------------|
@@ -140,6 +147,46 @@ UI's step buttons; re-activating it requires picking another status explicitly.
 | P0003 | OUT_OF_STOCK     | re-activation impossible, stock is gone  |
 | 42501 | FORBIDDEN        | caller is not an authenticated admin     |
 | P0001 | INTERNAL_ERROR   | unexpected (details in PG logs)          |
+
+### RPC: stale-order expiry (`release_expired_orders`)
+
+Quota is deducted when an order is *created*, so abandoned `PENDING_DP` carts
+can pin a product's stock until an admin notices — and since the storefront
+disables "Tambah" at quota 0, nobody can place the order that would have sweeped
+them. Two things break that deadlock:
+
+1. the storefront calls `release_expired_orders()` once per page load, before it
+   reads the catalog;
+2. `submit_jastip_order()` calls it again after payload validation, so a buyer
+   arriving late is not blocked by phantom stock (if that checkout then fails,
+   the sweep rolls back with it — harmless, the boot call is the durable one).
+
+```js
+const { data, error } = await supabase.rpc('release_expired_orders');
+// -> { released: 2, skipped: 0, minutes: 120 }
+```
+
+It cancels `PENDING_DP` orders older than
+`trip_settings.pending_dp_expiry_minutes` (default 120, `0` disables) and
+returns their quota, writing a `PENDING_DP -> CANCELLED` event with a `null`
+actor to mark it as the system rather than an admin.
+
+Callable by `anon` **on purpose**: it takes no input, is bounded to 50 orders
+per call, is idempotent (the status guard makes a second run a no-op), and the
+cutoff is `now()` minus a server-side window — a caller can never expire a fresh
+order. Repeated traffic drains a large backlog, 50 per request.
+
+`orders_pending_age_idx` is a partial index on `created_at` for `PENDING_DP`
+rows, so the sweep stays cheap on an empty queue.
+
+### Deployment order (0.6.0)
+
+Run `supabase/schema.sql` **before** deploying the frontend. The storefront
+selects `pending_dp_expiry_minutes`; an un-migrated project would reject the
+whole trip row and the shop would look closed. `fetchTripSettings()` falls back
+to the legacy column list on `42703`/`PGRST204` so a wrong-order deploy degrades
+(the deadline hint disappears) instead of going down, and the admin panel maps
+those codes to "run schema.sql first". Don't rely on the fallback: migrate first.
 
 ### RLS summary
 

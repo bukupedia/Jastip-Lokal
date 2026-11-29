@@ -82,7 +82,8 @@ const AdminApi = (() => {
 
   /* ------------------------------------------------------------------ trip */
   const TRIP_COLUMNS =
-    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp';
+    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp, ' +
+    'pending_dp_expiry_minutes';
 
   const fetchTrip = async () => {
     const { data, error } = await getClient()
@@ -238,7 +239,7 @@ const AdminUI = (() => {
       'login-form', 'login-email', 'login-password', 'login-toggle-password',
       'login-error', 'login-error-text', 'login-submit', 'login-submit-spinner', 'login-submit-label',
       'admin-app', 'admin-email', 'logout-button', 'orders-count', 'admin-main',
-      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-dp', 'trip-close',
+      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-dp', 'trip-expiry', 'trip-close',
       'trip-arrival', 'trip-wa', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
@@ -325,6 +326,7 @@ const AdminUI = (() => {
     if (!trip) return;
     els.tripCity.value = String(trip.destination_city ?? '');
     els.tripDp.value = String(clampInt(trip.dp_percentage ?? 50, 0, 100));
+    els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 120, 0, 20160));
     els.tripClose.value = toLocalInput(trip.close_date);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
     els.tripWa.value = String(trip.admin_whatsapp ?? '');
@@ -704,6 +706,9 @@ const AdminApp = (() => {
       return 'Akses ditolak. Sesi admin mungkin sudah berakhir — masuk ulang.';
     }
     if (code === 'PGRST116') return 'Data tidak ditemukan. Muat ulang halaman.';
+    if (code === 'PGRST204' || code === '42703') {
+      return 'Skema database belum diperbarui. Jalankan ulang supabase/schema.sql lalu muat ulang halaman.';
+    }
     if (code === 'PGRST202') {
       return 'Fungsi database belum diperbarui. Jalankan ulang supabase/schema.sql di Supabase.';
     }
@@ -844,6 +849,7 @@ const AdminApp = (() => {
   const readTripForm = () => {
     const city = String(els.tripCity.value ?? '').trim();
     const dpRaw = String(els.tripDp.value ?? '').trim();
+    const expiryRaw = String(els.tripExpiry.value ?? '').trim();
     const closeRaw = String(els.tripClose.value ?? '').trim();
     const arrival = String(els.tripArrival.value ?? '').trim();
     const wa = String(els.tripWa.value ?? '').trim();
@@ -854,6 +860,10 @@ const AdminApp = (() => {
     const dp = Number(dpRaw);
     if (!dpRaw || !Number.isFinite(dp) || dp < 0 || dp > 100) {
       return { ok: false, message: 'DP harus angka bulat 0–100.', focus: els.tripDp };
+    }
+    const expiry = Number(expiryRaw);
+    if (!expiryRaw || !Number.isInteger(expiry) || expiry < 0 || expiry > 20160) {
+      return { ok: false, message: 'Batas bayar DP harus angka bulat 0–20160 menit.', focus: els.tripExpiry };
     }
     if (closeRaw && Number.isNaN(new Date(closeRaw).getTime())) {
       return { ok: false, message: 'Tanggal tutup PO tidak valid.', focus: els.tripClose };
@@ -870,6 +880,7 @@ const AdminApp = (() => {
       patch: {
         destination_city: city,
         dp_percentage: Math.trunc(dp),
+        pending_dp_expiry_minutes: expiry,
         close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
         arrival_estimate: arrival || null,
         admin_whatsapp: wa ? normalizePhoneId(wa) : null,

@@ -206,6 +206,12 @@
               </div>
 
               <div>
+                <label class="label" for="trip-expiry">Batas bayar DP (menit)</label>
+                <input id="trip-expiry" name="pending_dp_expiry_minutes" type="number" min="0" max="20160" step="1" inputmode="numeric" class="field" placeholder="120" />
+                <p class="mt-1 text-[11px] text-slate-500">Pesanan yang belum dibayar DP otomatis dibatalkan dan stoknya dilepas. 0 = tidak pernah.</p>
+              </div>
+
+              <div>
                 <label class="label" for="trip-close">PO ditutup pada</label>
                 <input id="trip-close" name="close_date" type="datetime-local" class="field" />
               </div>

@@ -1,7 +1,7 @@
 /* ============================================================================
  * js/config.js — configuration + shared, side-effect-free helpers
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
- * isConfigReady, escapeHTML, formatRupiah, formatDateTimeId,
+ * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, safeImageUrl, normalizePhoneId, isValidWaNumber,
  * calcDp, clampInt, debounce.
  * ==========================================================================*/
@@ -106,6 +106,20 @@ function formatRupiah(value) {
   const numeric = Number(value);
   const amount = Number.isFinite(numeric) ? Math.trunc(numeric) : 0;
   return rupiahFormatter.format(amount);
+}
+
+/**
+ * Humanises a minute count for the "pay the DP within …" copy:
+ * 30 -> "30 menit", 120 -> "2 jam", 150 -> "2 jam 30 menit".
+ * @param {unknown} value
+ * @returns {string}
+ */
+function formatDurationId(value) {
+  const total = clampInt(value, 0, 20160);
+  if (total < 60) return `${total} menit`;
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  return minutes === 0 ? `${hours} jam` : `${hours} jam ${minutes} menit`;
 }
 
 const dateTimeFormatter = new Intl.DateTimeFormat(CONFIG.CURRENCY_LOCALE, {

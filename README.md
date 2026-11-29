@@ -75,10 +75,18 @@ server-side inside one transaction, so a tampered client cannot change what it
 pays or oversell a product. The customer then gets a `wa.me` link with the order
 code, DP and remaining balance pre-filled.
 
+Stock is reserved the moment an order is created, so an abandoned cart holds it.
+Each order therefore has a payment window (`Batas bayar DP`, default 120
+minutes): once it passes, the order is cancelled automatically and its stock
+returns to the catalogue. The storefront triggers that tidy-up on load, before
+it reads the catalogue, so a burst of unpaid orders cannot leave a product
+showing "Stok habis". Set the window to `0` to keep orders open indefinitely.
+
 ## Admin workflow
 
-1. **Trip** — destination city, DP percentage, PO close date, ETA, admin
-   WhatsApp, open/closed switch. Closing PO disables ordering in the storefront.
+1. **Trip** — destination city, DP percentage, DP payment window, PO close date,
+   ETA, admin WhatsApp, open/closed switch. Closing PO disables ordering in the
+   storefront; the payment window controls when unpaid orders expire.
 2. **Produk** — add or edit products; set quota to `0` to hide a product from the
    store while keeping past orders intact. Products already referenced by an
    order cannot be deleted (foreign key) — retire them via quota instead.

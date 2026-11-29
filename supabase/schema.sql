@@ -9,6 +9,7 @@
 --
 --  Write paths (nothing else may write):
 --    anon            -> submit_jastip_order()          creates an order
+--    anon            -> release_expired_orders()       cancels expired orders
 --    authenticated   -> admin_set_order_status()       moves an order
 --    authenticated   -> direct DML on trip_settings/products
 --  Clients hold no INSERT/UPDATE privilege on orders/order_items, so a forged
@@ -28,10 +29,24 @@ create table if not exists public.trip_settings (
   arrival_estimate  text,
   dp_percentage     int         not null default 50,
   admin_whatsapp    text,
+  -- Unpaid PENDING_DP orders are auto-cancelled after this many minutes and
+  -- their quota returns to the catalog. 0 disables the sweep.
+  pending_dp_expiry_minutes int not null default 120,
   constraint trip_settings_singleton_chk check (id = 1),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
+  constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
   constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80)
 );
+
+-- Existing deployments: `create table if not exists` never adds columns.
+alter table public.trip_settings
+  add column if not exists pending_dp_expiry_minutes int not null default 120;
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_expiry_chk;
+alter table public.trip_settings
+  add constraint trip_settings_expiry_chk
+  check (pending_dp_expiry_minutes between 0 and 20160);
 
 insert into public.trip_settings (id) values (1) on conflict (id) do nothing;
 
@@ -87,6 +102,10 @@ create table if not exists public.orders (
 create index if not exists orders_status_idx     on public.orders (status);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
 create index if not exists orders_wa_idx         on public.orders (customer_wa);
+-- Partial index: the expiry sweep only ever scans unpaid orders, oldest first.
+create index if not exists orders_pending_age_idx
+  on public.orders (created_at)
+  where status = 'PENDING_DP';
 
 create table if not exists public.order_items (
   id                 uuid   primary key default gen_random_uuid(),
@@ -421,6 +440,13 @@ begin
       using errcode = 'P0002', hint = 'PRODUCT_NOT_FOUND';
   end if;
 
+  -- ---- reclaim quota held by abandoned orders ------------------------------
+  -- Runs before the stock check, so a customer who arrives after a burst of
+  -- unpaid orders is not blocked by phantom stock. If this checkout fails, the
+  -- whole transaction (sweep included) rolls back, which is fine: the storefront
+  -- also calls release_expired_orders() on load, in its own transaction.
+  perform public.release_expired_orders();
+
   -- ---- lock rows (ordered by id -> no deadlocks), price server-side -------
   for v_row in
     select p.id, p.name, p.price, p.jastip_fee, p.quota_available,
@@ -536,7 +562,11 @@ $fn$;
 comment on function public.submit_jastip_order(jsonb) is
   'Atomically creates an order (server-side pricing + quota deduction). Callable by anon.';
 
-revoke all on function public.submit_jastip_order(jsonb) from public;
+-- Supabase's default privileges hand EXECUTE to anon/authenticated at CREATE
+-- time, which `revoke ... from public` does not undo: name the roles explicitly
+-- so the ACL is the same on a bare PostgreSQL as it is on Supabase.
+revoke all on function public.submit_jastip_order(jsonb)
+  from public, anon, authenticated;
 grant execute on function public.submit_jastip_order(jsonb) to anon, authenticated;
 
 -- ----------------------------------------------------------------------------
@@ -560,27 +590,25 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 --                 P0003 OUT_OF_STOCK (re-activating a cancelled order whose
 --                 stock has since been sold), 42501 FORBIDDEN, P0001 internal.
 -- ----------------------------------------------------------------------------
-create or replace function public.admin_set_order_status(p_order_id uuid, p_status text)
+-- ----------------------------------------------------------------------------
+-- 6a. apply_order_status — INTERNAL: the single implementation of a status move
+--     Performs no authorisation of its own; it trusts its caller. Never grant
+--     it to a client role (see the revoke below) or anyone could move any order.
+-- ----------------------------------------------------------------------------
+create or replace function public.apply_order_status(p_order_id uuid, p_status text, p_actor uuid)
 returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $fn$
 declare
-  c_allowed constant text[] := array[
-    'PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'
-  ];
-  v_order    public.orders;
-  v_status   text;
-  v_short    text;
+  v_order  public.orders;
+  v_status text;
+  v_short  text;
+  v_item   record;
 begin
-  if coalesce(auth.role(), '') not in ('authenticated', 'service_role') then
-    raise exception 'Akses ditolak.'
-      using errcode = '42501', hint = 'FORBIDDEN';
-  end if;
-
   v_status := upper(btrim(coalesce(p_status, '')));
-  if not (v_status = any (c_allowed)) then
+  if v_status not in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED') then
     raise exception 'Status pesanan tidak dikenal.'
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
@@ -600,12 +628,21 @@ begin
   end if;
 
   -- ---- quota compensation ---------------------------------------------------
+  -- Product by product, ascending id: submit_jastip_order() locks products in
+  -- that same order, so a cancel can never deadlock against a checkout.
   if v_status = 'CANCELLED' then
-    update public.products p
-       set quota_available = p.quota_available + i.quantity
-      from public.order_items i
-     where i.order_id = p_order_id
-       and p.id = i.product_id;
+    for v_item in
+      select i.product_id, sum(i.quantity)::int as quantity
+        from public.order_items i
+       where i.order_id = p_order_id
+       group by i.product_id
+       order by i.product_id
+    loop
+      update public.products
+         set quota_available = quota_available + v_item.quantity
+       where id = v_item.product_id;
+    end loop;
+
   elsif v_order.status = 'CANCELLED' then
     select p.name into v_short
       from public.order_items i
@@ -619,19 +656,50 @@ begin
         using errcode = 'P0003', hint = 'OUT_OF_STOCK';
     end if;
 
-    update public.products p
-       set quota_available = p.quota_available - i.quantity
-      from public.order_items i
-     where i.order_id = p_order_id
-       and p.id = i.product_id;
+    for v_item in
+      select i.product_id, sum(i.quantity)::int as quantity
+        from public.order_items i
+       where i.order_id = p_order_id
+       group by i.product_id
+       order by i.product_id
+    loop
+      update public.products
+         set quota_available = quota_available - v_item.quantity
+       where id = v_item.product_id;
+    end loop;
   end if;
 
   update public.orders set status = v_status where id = p_order_id;
 
   insert into public.order_events (order_id, from_status, to_status, actor)
-  values (p_order_id, v_order.status, v_status, auth.uid());
+  values (p_order_id, v_order.status, v_status, p_actor);
 
   return jsonb_build_object('status', v_status, 'previous', v_order.status, 'changed', true);
+end;
+$fn$;
+
+comment on function public.apply_order_status(uuid, text, uuid) is
+  'Internal: status move + quota compensation + audit row. No authorisation of its own.';
+
+revoke all on function public.apply_order_status(uuid, text, uuid)
+  from public, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 6b. admin_set_order_status — authenticated wrapper (authorise, then delegate)
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_set_order_status(p_order_id uuid, p_status text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  if coalesce(auth.role(), '') not in ('authenticated', 'service_role') then
+    raise exception 'Akses ditolak.'
+      using errcode = '42501', hint = 'FORBIDDEN';
+  end if;
+
+  return public.apply_order_status(p_order_id, p_status, auth.uid());
 
 exception
   when others then
@@ -647,8 +715,75 @@ $fn$;
 comment on function public.admin_set_order_status(uuid, text) is
   'Moves an order status, compensates product quota and records an audit event. Callable by authenticated.';
 
-revoke all on function public.admin_set_order_status(uuid, text) from public;
+revoke all on function public.admin_set_order_status(uuid, text)
+  from public, anon, authenticated;
 grant execute on function public.admin_set_order_status(uuid, text) to authenticated, service_role;
+
+-- ----------------------------------------------------------------------------
+-- 6c. release_expired_orders — public garbage collection
+--     Quota is deducted at order creation, so a burst of abandoned orders can
+--     pin a product's stock until an admin notices. This cancels PENDING_DP
+--     orders older than trip_settings.pending_dp_expiry_minutes and returns
+--     their quota.
+--
+--     Callable by anon on purpose: it applies a transition the *server* clock
+--     already decided, takes no client input, is bounded and idempotent, and
+--     it is the only way a storefront can unstick itself when every item shows
+--     "Stok habis". It cannot cancel a fresh order: the cutoff is now() minus
+--     a server-side window, never a client-supplied timestamp.
+-- ----------------------------------------------------------------------------
+create or replace function public.release_expired_orders()
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  c_batch   constant int := 50;
+  v_minutes int;
+  v_id      uuid;
+  v_count   int := 0;
+  v_skipped int := 0;
+begin
+  select ts.pending_dp_expiry_minutes into v_minutes
+    from public.trip_settings ts
+   where ts.id = 1;
+  v_minutes := coalesce(v_minutes, 120);
+
+  if v_minutes <= 0 then
+    return jsonb_build_object('released', 0, 'skipped', 0, 'minutes', 0);
+  end if;
+
+  for v_id in
+    select o.id
+      from public.orders o
+     where o.status = 'PENDING_DP'
+       and o.created_at < now() - make_interval(mins => v_minutes)
+     order by o.created_at
+     limit c_batch
+       for update skip locked
+  loop
+    begin
+      perform public.apply_order_status(v_id, 'CANCELLED', null);
+      v_count := v_count + 1;
+    exception
+      when others then
+        -- one unreadable order must not abort the batch
+        v_skipped := v_skipped + 1;
+        raise warning 'release_expired_orders skipped %: % [%]', v_id, sqlerrm, sqlstate;
+    end;
+  end loop;
+
+  return jsonb_build_object('released', v_count, 'skipped', v_skipped, 'minutes', v_minutes);
+end;
+$fn$;
+
+comment on function public.release_expired_orders() is
+  'Cancels PENDING_DP orders past the DP window and returns their quota. Callable by anon.';
+
+revoke all on function public.release_expired_orders()
+  from public, anon, authenticated;
+grant execute on function public.release_expired_orders() to anon, authenticated;
 
 commit;
 
@@ -678,4 +813,12 @@ commit;
 --      from public.order_events e
 --     where e.order_id = '<uuid>'
 --     order by e.created_at;
+--
+--    -- expiry sweep: how old is the oldest unpaid order, and what is due?
+--    select count(*) filter (where created_at < now() - make_interval(mins => 120)) as due,
+--           count(*) as unpaid
+--      from public.orders where status = 'PENDING_DP';
+--
+--    -- run the sweep by hand (idempotent, bounded):
+--    select public.release_expired_orders();
 -- ============================================================================

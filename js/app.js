@@ -35,13 +35,31 @@ const ApiService = (() => {
     return client;
   };
 
-  /** @returns {Promise<object|null>} the singleton trip row, or null if unset */
+  const TRIP_COLUMNS =
+    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, ' +
+    'admin_whatsapp, pending_dp_expiry_minutes';
+  const TRIP_COLUMNS_LEGACY =
+    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp';
+
+  /**
+   * A project that has not run the 0.6.0 migration rejects the whole select for
+   * one unknown column, which would blank the trip banner and close the shop.
+   * Degrade to the old column list so the store keeps selling; the DP deadline
+   * hint simply stays hidden until an admin applies supabase/schema.sql.
+   * @returns {Promise<object|null>} the singleton trip row, or null if unset
+   */
   const fetchTripSettings = async () => {
-    const { data, error } = await getClient()
+    const read = (columns) => getClient()
       .from('trip_settings')
-      .select('id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp')
+      .select(columns)
       .eq('id', CONFIG.TRIP_SETTINGS_ID)
       .maybeSingle();
+
+    let { data, error } = await read(TRIP_COLUMNS);
+    if (error && ['42703', 'PGRST204'].includes(String(error.code ?? ''))) {
+      console.warn('[ApiService] trip_settings lacks pending_dp_expiry_minutes — run supabase/schema.sql');
+      ({ data, error } = await read(TRIP_COLUMNS_LEGACY));
+    }
 
     if (error) {
       // PostgREST messages can leak schema details — log them, show a generic one.
@@ -63,6 +81,18 @@ const ApiService = (() => {
       throw new Error('Katalog produk gagal dimuat. Periksa koneksi internet lalu coba lagi.');
     }
     return Array.isArray(data) ? data : [];
+  };
+
+  /**
+   * Asks the server to cancel unpaid orders past the DP window and release
+   * their quota. Public by design: the clock and the window live server-side,
+   * this call only asks it to tidy up. Never fatal to the catalog.
+   * @returns {Promise<{released: number}|null>}
+   */
+  const releaseExpiredOrders = async () => {
+    const { data, error } = await getClient().rpc('release_expired_orders');
+    if (error) throw error;
+    return data ?? null;
   };
 
   /** Carries the Postgres error code/hint so App can map it to Indonesian copy. */
@@ -95,7 +125,7 @@ const ApiService = (() => {
     return data;
   };
 
-  return { getClient, fetchTripSettings, fetchProducts, submitOrder, OrderError };
+  return { getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder, OrderError };
 })();
 
 /* ==========================================================================
@@ -402,6 +432,7 @@ const UI = (() => {
       'co-total', 'co-dp', 'co-dp-pct', 'co-remaining', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-total', 'success-dp', 'success-remaining', 'success-wa',
+      'success-deadline', 'success-deadline-text',
       'success-wa-note', 'success-close', 'toast-region',
     ];
 
@@ -769,6 +800,15 @@ const UI = (() => {
     const digits = normalizePhoneId(trip?.admin_whatsapp);
     const canConfirm = digits.length >= 10;
 
+    const windowMinutes = Math.trunc(Number(trip?.pending_dp_expiry_minutes) || 0);
+    if (els.successDeadline) {
+      els.successDeadline.classList.toggle('hidden', windowMinutes <= 0);
+      if (els.successDeadlineText && windowMinutes > 0) {
+        els.successDeadlineText.textContent =
+          `Bayar DP dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stoknya dilepas.`;
+      }
+    }
+
     if (els.successWa) {
       if (canConfirm) {
         els.successWa.href = buildOrderConfirmationLink(digits, order, trip);
@@ -907,6 +947,16 @@ const App = (() => {
 
   const load = async () => {
     Store.setState({ status: 'loading', errorMessage: '' });
+
+    // Quota is deducted when an order is created, so unpaid orders can pin
+    // stock until someone cancels them. Ask the server to release whatever has
+    // expired before reading the catalog — otherwise the shop advertises
+    // "Stok habis" for stock it would happily sell.
+    try {
+      await ApiService.releaseExpiredOrders();
+    } catch (error) {
+      console.warn('[App] release_expired_orders failed', error);
+    }
 
     const [tripResult, productsResult] = await Promise.allSettled([
       ApiService.fetchTripSettings(),

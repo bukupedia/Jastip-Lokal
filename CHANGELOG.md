@@ -7,6 +7,49 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.6.0] — 2026-11-29
+
+Unpaid orders no longer hold stock hostage.
+
+### Added
+
+- `release_expired_orders()` — cancels `PENDING_DP` orders older than
+  `trip_settings.pending_dp_expiry_minutes` (default 120, `0` disables) and
+  returns their quota, recording a `PENDING_DP -> CANCELLED` event with a `null`
+  actor. Bounded to 50 orders per call, idempotent, cutoff computed from
+  `now()` — no client-supplied timestamp. Callable by `anon` by design: it
+  applies a transition the server clock already decided, and it is the only way
+  a storefront can unstick itself when a brute-force burst of abandoned orders
+  drives every product to "Stok habis".
+- The storefront calls it once per page load, before reading the catalogue, and
+  `submit_jastip_order()` calls it again after payload validation so a late
+  buyer is not blocked by phantom stock.
+- `Batas bayar DP (menit)` field in the admin trip form; the order confirmation
+  screen states the deadline ("Bayar DP dalam 2 jam atau …").
+- Partial index `orders_pending_age_idx` keeps the sweep cheap on an empty queue.
+
+### Changed
+
+- Status transitions moved into an internal `apply_order_status(id, status,
+  actor)`. `admin_set_order_status()` is now authorise-then-delegate. The helper
+  performs no authorisation of its own and is revoked from `anon`/`authenticated`.
+- Quota compensation is applied product-by-product in ascending id order, the
+  same order `submit_jastip_order()` locks products in, removing a latent
+  deadlock between a cancel and a concurrent checkout.
+
+### Fixed
+
+- Function ACLs are now explicit for `anon`/`authenticated`. Supabase's default
+  privileges grant `EXECUTE` at `CREATE` time, which `revoke … from public`
+  does not undo; authz was relying on the in-body role check alone.
+- A project that has not run this migration no longer breaks the storefront:
+  `fetchTripSettings()` falls back to the legacy column list on `42703`/
+  `PGRST204`, and the admin panel maps those codes to "run `supabase/schema.sql`".
+
+### Deployment
+
+Run `supabase/schema.sql` **before** deploying this frontend.
+
 ## [0.5.0] — 2026-11-27
 
 Security hardening: the database now rejects writes that the UI never allowed.
