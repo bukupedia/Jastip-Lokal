@@ -7,6 +7,50 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.5.0] — 2026-11-27
+
+Security hardening: the database now rejects writes that the UI never allowed.
+
+### Security
+
+- Closed a path that bypassed the pricing RPC. `anon` held `INSERT` on
+  `orders`/`order_items` plus permissive `orders_public_insert` /
+  `order_items_public_insert` policies, so a crafted PostgREST request could
+  create an order with any `total_amount` and no quota deduction. Both policies
+  and every client `INSERT`/`UPDATE` grant on those tables are gone; only the
+  `SECURITY DEFINER` RPCs write.
+- Removed `orders_admin_update` (`using true with check true`), which let any
+  authenticated session rewrite `total_amount` on an existing order.
+- Status changes now go through `admin_set_order_status(p_order_id, p_status)`:
+  it verifies `auth.role()`, locks the order row, validates the target status
+  and is the only statement that can move an order.
+
+### Added
+
+- `order_events` — append-only status history (`from_status`, `to_status`,
+  `actor`, `created_at`). Written by both RPCs, readable by authenticated only.
+- `orders.updated_at`, maintained by the `orders_set_updated_at` trigger, so
+  "when did this last move?" is answerable.
+- Quota compensation on cancellation: cancelling returns stock, and leaving
+  `CANCELLED` re-reserves it, refusing with `P0003` when the stock has since
+  been sold. A repeated cancel is a no-op, so a double click cannot restore the
+  same stock twice.
+
+### Changed
+
+- `AdminApi.updateOrderStatus` → `AdminApi.setOrderStatus` (RPC). The admin
+  panel refreshes product quotas after a cancel or re-activation, and reports
+  "already in that status" instead of a fake success.
+- The disabled next-step button on a finished order reads `—` instead of
+  `Selesai`, which read wrong on a cancellation.
+- `schema.sql` is still idempotent: re-running it on an existing project drops
+  the old policies, revokes the stale grants and adds the new objects.
+
+### Fixed
+
+- `mapDbError` now maps `P0002` (order gone) and `P0003` (sold-out
+  re-activation) to actionable Indonesian messages.
+
 ## [Unreleased]
 
 ### Added
@@ -23,6 +67,8 @@ Versions track the build phases: the minor number moves when a phase lands, and
 - No automated test suite is committed. Each phase was verified manually in a
   headless browser against a mocked Supabase client, and Phase 1 was verified
   against PostgreSQL 17 with `anon` / `authenticated` roles.
+- Admin login has no rate limiting of its own; Supabase Auth's built-in limits
+  are the only brake on password guessing.
 
 ## [0.4.0] — 2026-11-27
 

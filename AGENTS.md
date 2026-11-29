@@ -6,7 +6,7 @@ Tailwind and Font Awesome via CDN.
 ## Layout
 
 ```
-supabase/schema.sql   # Phase 1: tables, RLS policies, grants, submit_jastip_order()
+supabase/schema.sql   # tables, RLS, grants, submit_jastip_order(), admin_set_order_status()
 supabase/seed.sql     # dev-only demo data (trip settings + 6 products)
 index.html            # Phase 2: customer storefront (markup + <template>s)
 js/config.js          # CONFIG, CATEGORIES, escapeHTML, formatRupiah, …
@@ -97,17 +97,47 @@ Error mapping (`error.code` / `error.hint`):
 | 23505 | ORDER_CODE_FAILED    | order_code collision             |
 | P0001 | INTERNAL_ERROR       | unexpected (details in PG logs)  |
 
+### RPC: status changes (admin)
+
+```js
+const { data, error } = await supabase.rpc('admin_set_order_status', {
+  p_order_id: '<uuid>',
+  p_status: 'DP_PAID'
+});
+```
+
+Returns `{ status, previous, changed }` — `changed: false` means the order was
+already in that status and nothing was written.
+
+This is the only way to move an order. It locks the order row (`for update`),
+compensates quota (cancelling returns stock, leaving `CANCELLED` re-reserves it
+and fails with `P0003` when the stock is gone), and appends a row to
+`order_events` with `auth.uid()` as the actor. `CANCELLED` is terminal in the
+UI's step buttons; re-activating it requires picking another status explicitly.
+
+| code  | hint             | meaning                                  |
+|-------|------------------|------------------------------------------|
+| 22023 | VALIDATION_ERROR | unknown status                           |
+| P0002 | ORDER_NOT_FOUND  | order id does not exist                  |
+| P0003 | OUT_OF_STOCK     | re-activation impossible, stock is gone  |
+| 42501 | FORBIDDEN        | caller is not an authenticated admin     |
+| P0001 | INTERNAL_ERROR   | unexpected (details in PG logs)          |
+
 ### RLS summary
 
-| table          | anon                     | authenticated |
-|----------------|--------------------------|---------------|
-| trip_settings  | SELECT                   | all           |
-| products       | SELECT                   | all           |
-| orders         | INSERT (no RETURNING)    | SELECT, UPDATE|
-| order_items    | INSERT                   | SELECT        |
+| table          | anon           | authenticated |
+|----------------|----------------|---------------|
+| trip_settings  | SELECT         | all           |
+| products       | SELECT         | all           |
+| orders         | —              | SELECT        |
+| order_items    | —              | SELECT        |
+| order_events   | —              | SELECT        |
 
-`anon` has no SELECT on `orders`/`order_items`, so `insert(...).select()` fails
-with *permission denied* — that is intentional PII protection.
+No client role holds `INSERT`/`UPDATE`/`DELETE` on `orders`, `order_items` or
+`order_events`; both RPCs are `SECURITY DEFINER` and write as the table owner.
+A forged order or a hand-edited `total_amount` therefore fails at the database,
+not merely in the UI. `anon` also has no SELECT on any order table — that is
+intentional PII protection.
 
 ## Verification
 
@@ -115,6 +145,11 @@ with *permission denied* — that is intentional PII protection.
 RLS matrix, payload validation, server-side re-pricing, out-of-stock rollback,
 and a 3-way concurrent race on the last unit (exactly one order wins, quota
 never negative).
+
+The v0.5.0 hardening was re-verified the same way from an empty database: direct
+`INSERT`/`UPDATE` on `orders`/`order_items` rejected for both roles, status RPC
+guards, quota compensation (no double restore on a repeated cancel), audit rows,
+and idempotent re-runs of `schema.sql`.
 
 ## Phase 3 — cart, DP calculator, Supabase + WhatsApp checkout
 
@@ -175,7 +210,9 @@ against awaiting its own calls inside that callback; it only reacts to
 Security is enforced by RLS, not by this page: `anon` can read `trip_settings`
 and `products` but cannot write anything or read `orders`. Anyone can open
 `admin.html`; without a valid session every write fails and no order data is
-returned. Do not "fix" that by adding client-side role checks and calling it
+returned. Status changes go through `AdminApi.setOrderStatus` →
+`admin_set_order_status()`; a direct `orders` UPDATE is rejected by the
+database, so never reintroduce one. Do not "fix" that by adding client-side role checks and calling it
 security.
 
 ### Tabs

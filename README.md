@@ -10,7 +10,9 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
 ## 1. Supabase setup
 
 1. Create a project, then run `supabase/schema.sql` in the SQL editor. It
-   creates the tables, RLS policies, grants and the `submit_jastip_order()` RPC.
+   creates the tables, RLS policies, grants and the `submit_jastip_order()` /
+   `admin_set_order_status()` RPCs. Re-run it after upgrading: it is idempotent
+   and drops the pre-0.5.0 write policies.
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -35,8 +37,13 @@ reading orders. RLS grants:
 | --- | --- | --- |
 | `trip_settings` | select | all |
 | `products` | select | all |
-| `orders` | insert via RPC only | select, update |
-| `order_items` | insert via RPC only | select |
+| `orders` | — | select |
+| `order_items` | — | select |
+| `order_events` | — | select |
+
+No client role holds `insert`/`update`/`delete` on the order tables. Orders are
+created by `submit_jastip_order()` and moved by `admin_set_order_status()`; both
+are `SECURITY DEFINER`, so the browser needs no write privilege at all.
 
 ## 3. Run locally
 

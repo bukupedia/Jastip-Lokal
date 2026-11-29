@@ -160,15 +160,15 @@ const AdminApi = (() => {
     return Array.isArray(data) ? data : [];
   };
 
-  const updateOrderStatus = async (id, status) => {
-    const { data, error } = await getClient()
-      .from('orders')
-      .update({ status })
-      .eq('id', id)
-      .select('id, status')
-      .single();
+  /* The only write path for orders: the RPC compensates product quota and
+     records an audit event, which a plain table UPDATE cannot do. */
+  const setOrderStatus = async (id, status) => {
+    const { data, error } = await getClient().rpc('admin_set_order_status', {
+      p_order_id: id,
+      p_status: status,
+    });
     if (error) throw error;
-    return data;
+    return data ?? null;
   };
 
   return {
@@ -176,7 +176,7 @@ const AdminApi = (() => {
     getSession, signIn, signOut, onAuthChange,
     fetchTrip, saveTrip,
     fetchProducts, createProduct, updateProduct, deleteProduct,
-    fetchOrders, updateOrderStatus,
+    fetchOrders, setOrderStatus,
   };
 })();
 
@@ -544,7 +544,8 @@ const AdminUI = (() => {
     const next = nextStatus(current);
     nextButton.dataset.next = next;
     nextButton.disabled = !next;
-    nextButton.textContent = next ? `${ORDER_STATUS_LABELS[next]} →` : 'Selesai';
+    nextButton.textContent = next ? `${ORDER_STATUS_LABELS[next]} →` : '—';
+    nextButton.title = next ? '' : 'Tidak ada langkah berikutnya';
 
     const contact = row.querySelector('[data-contact]');
     contact.href = buildContactLink(order, digits);
@@ -703,6 +704,10 @@ const AdminApp = (() => {
       return 'Akses ditolak. Sesi admin mungkin sudah berakhir — masuk ulang.';
     }
     if (code === 'PGRST116') return 'Data tidak ditemukan. Muat ulang halaman.';
+    if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
+    if (code === 'P0003') {
+      return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
+    }
     if (/failed to fetch|network/i.test(message)) return 'Koneksi ke server gagal. Periksa internet lalu coba lagi.';
     return message || 'Terjadi kesalahan. Coba lagi.';
   };
@@ -1047,23 +1052,43 @@ const AdminApp = (() => {
   };
 
   /* ---------------------------------------------------------------- orders */
+  /* Quota is compensated inside the RPC; re-read it so the product tab stops
+     showing the pre-cancel numbers. Failures are non-fatal. */
+  const refreshProductQuotas = async () => {
+    try {
+      const products = await AdminApi.fetchProducts();
+      AdminStore.set({ products });
+    } catch (error) {
+      console.error('[Admin] quota refresh failed', error);
+    }
+  };
+
   /** @returns {Promise<boolean>} true when the database accepted the change. */
   const applyStatus = async (orderId, status, control) => {
     if (!orderId || !status) return false;
     if (control) control.disabled = true;
 
+    const previous = AdminStore.get().orders.find((order) => order.id === orderId)?.status ?? '';
+
     try {
-      const updated = await AdminApi.updateOrderStatus(orderId, status);
-      const nextStatusValue = updated?.status ?? status;
+      const result = await AdminApi.setOrderStatus(orderId, status);
+      const nextStatusValue = result?.status ?? status;
       AdminStore.set({
         orders: AdminStore.get().orders.map((order) =>
           order.id === orderId ? { ...order, status: nextStatusValue } : order
         ),
       });
-      AdminUI.showToast(`Status diubah ke "${ORDER_STATUS_LABELS[nextStatusValue] ?? nextStatusValue}".`, 'success');
+
+      if (result?.changed === false) {
+        AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
+      } else {
+        AdminUI.showToast(`Status diubah ke "${ORDER_STATUS_LABELS[nextStatusValue] ?? nextStatusValue}".`, 'success');
+      }
+
+      if (previous === 'CANCELLED' || nextStatusValue === 'CANCELLED') refreshProductQuotas();
       return true;
     } catch (error) {
-      console.error('[Admin] updateOrderStatus failed', error);
+      console.error('[Admin] setOrderStatus failed', error);
       AdminUI.showToast(mapDbError(error), 'error');
       if (control) control.disabled = false;
       return false;

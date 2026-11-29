@@ -1,10 +1,18 @@
 -- ============================================================================
---  JASTIP LOKAL INDONESIA — PHASE 1: SCHEMA, RLS & RPC
+--  JASTIP LOKAL INDONESIA — SCHEMA, RLS & RPC
 --  Target : Supabase (PostgreSQL 15+)
 --  Run in : Supabase Dashboard -> SQL Editor -> New query -> Run
---  Notes  : Idempotent — safe to run more than once.
+--  Notes  : Idempotent — safe to run more than once. Re-running it on an
+--           existing project applies the hardening from v0.5.0 (see below).
 --           Only the anon key is used by the frontend; all write protection
---           is enforced here by RLS + a SECURITY DEFINER function.
+--           is enforced here by RLS + SECURITY DEFINER functions.
+--
+--  Write paths (nothing else may write):
+--    anon            -> submit_jastip_order()          creates an order
+--    authenticated   -> admin_set_order_status()       moves an order
+--    authenticated   -> direct DML on trip_settings/products
+--  Clients hold no INSERT/UPDATE privilege on orders/order_items, so a forged
+--  order or a hand-edited total is rejected by the database, not by the UI.
 -- ============================================================================
 
 begin;
@@ -69,6 +77,7 @@ create table if not exists public.orders (
   remaining_amount  bigint      not null default 0,
   status            text        not null default 'PENDING_DP',
   created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now(),
   constraint orders_code_len_chk  check (length(order_code) between 6 and 40),
   constraint orders_amounts_chk   check (total_amount >= 0 and dp_amount >= 0 and remaining_amount >= 0),
   constraint orders_amount_sum_chk check (dp_amount + remaining_amount = total_amount),
@@ -96,6 +105,45 @@ create table if not exists public.order_items (
 create index if not exists order_items_order_idx   on public.order_items (order_id);
 create index if not exists order_items_product_idx on public.order_items (product_id);
 
+-- Existing deployments: `create table if not exists` never adds columns, so the
+-- column is added explicitly. Backfills `now()` for pre-existing rows.
+alter table public.orders add column if not exists updated_at timestamptz not null default now();
+
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists orders_set_updated_at on public.orders;
+create trigger orders_set_updated_at
+  before update on public.orders
+  for each row execute function public.set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 3b. order_events — append-only status history
+--     Written only by the two RPCs (SECURITY DEFINER), read by the admin.
+--     `actor` is auth.uid() for admin actions and null for customer-created
+--     orders, so "who cancelled this?" is answerable after the fact.
+-- ----------------------------------------------------------------------------
+create table if not exists public.order_events (
+  id          bigint      generated always as identity primary key,
+  order_id    uuid        not null references public.orders (id) on delete cascade,
+  from_status text,
+  to_status   text        not null,
+  actor       uuid,
+  created_at  timestamptz not null default now(),
+  constraint order_events_to_chk check (to_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED')),
+  constraint order_events_from_chk check (from_status is null or from_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
+);
+
+create index if not exists order_events_order_idx on public.order_events (order_id, created_at desc);
+
 -- ----------------------------------------------------------------------------
 -- 4. Row Level Security
 --    RLS is enabled but NOT forced: the table owner (postgres) and
@@ -106,6 +154,7 @@ alter table public.trip_settings enable row level security;
 alter table public.products      enable row level security;
 alter table public.orders        enable row level security;
 alter table public.order_items   enable row level security;
+alter table public.order_events  enable row level security;
 
 -- trip_settings ---------------------------------------------------------------
 drop policy if exists trip_settings_public_read on public.trip_settings;
@@ -158,23 +207,17 @@ create policy products_admin_delete
   using (true);
 
 -- orders ----------------------------------------------------------------------
--- Customers may create an order but can never read it back (no PII leakage).
--- The supported path is submit_jastip_order(); this INSERT policy exists for
--- completeness and is locked down by a strict WITH CHECK.
-drop policy if exists orders_public_insert on public.orders;
-create policy orders_public_insert
-  on public.orders for insert
-  to anon, authenticated
-  with check (
-    status = 'PENDING_DP'
-    and total_amount > 0
-    and dp_amount >= 0
-    and remaining_amount >= 0
-    and dp_amount + remaining_amount = total_amount
-    and length(btrim(customer_name)) between 3 and 100
-    and length(btrim(shipping_address)) between 10 and 400
-    and length(btrim(courier)) between 2 and 60
-  );
+-- Removed in v0.5.0: `orders_public_insert` and `order_items_public_insert`
+-- let an anon client POST a row straight to PostgREST with a fabricated
+-- total_amount and no quota deduction. They are dropped here so re-running
+-- this file on an existing project closes the hole.
+--
+-- Removed in v0.5.0: `orders_admin_update` (using true with check true) let any
+-- authenticated session rewrite total_amount. Status moves go through
+-- admin_set_order_status() instead.
+drop policy if exists orders_public_insert      on public.orders;
+drop policy if exists orders_admin_update       on public.orders;
+drop policy if exists order_items_public_insert on public.order_items;
 
 drop policy if exists orders_admin_read on public.orders;
 create policy orders_admin_read
@@ -182,50 +225,44 @@ create policy orders_admin_read
   to authenticated
   using (true);
 
-drop policy if exists orders_admin_update on public.orders;
-create policy orders_admin_update
-  on public.orders for update
-  to authenticated
-  using (true) with check (true);
-
 -- order_items -----------------------------------------------------------------
-drop policy if exists order_items_public_insert on public.order_items;
-create policy order_items_public_insert
-  on public.order_items for insert
-  to anon, authenticated
-  with check (
-    quantity > 0
-    and price_at_purchase >= 0
-    and fee_at_purchase >= 0
-    and (notes is null or length(notes) <= 200)
-  );
-
 drop policy if exists order_items_admin_read on public.order_items;
 create policy order_items_admin_read
   on public.order_items for select
   to authenticated
   using (true);
 
+-- order_events ----------------------------------------------------------------
+drop policy if exists order_events_admin_read on public.order_events;
+create policy order_events_admin_read
+  on public.order_events for select
+  to authenticated
+  using (true);
+
 -- ----------------------------------------------------------------------------
 -- 5. Explicit table privileges. Supabase grants broad access by default, so
 --    we narrow it down and let the policies above be the only gate.
+--
+--    orders / order_items / order_events are read-only for every client. The
+--    two RPCs are SECURITY DEFINER and write as the table owner, so no client
+--    needs INSERT or UPDATE on them. Revoking here is what makes a forged
+--    order fail even if a policy were ever loosened by mistake.
 -- ----------------------------------------------------------------------------
-revoke all on table public.trip_settings, public.products, public.orders, public.order_items
+revoke all on table public.trip_settings, public.products, public.orders,
+                    public.order_items, public.order_events
   from anon, authenticated;
 
 grant select on table public.trip_settings, public.products to anon, authenticated;
 grant insert, update, delete on table public.trip_settings, public.products to authenticated;
 
-grant insert on table public.orders, public.order_items to anon, authenticated;
-grant select, update on table public.orders to authenticated;
-grant select on table public.order_items to authenticated;
+grant select on table public.orders, public.order_items, public.order_events to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6. RPC: submit_jastip_order(payload jsonb)
 --
 --    Atomic order creation: validates the payload, locks the product rows,
 --    re-prices everything server-side (client prices are ignored), deducts
---    quota, and writes orders + order_items in a single transaction.
+--    quota, and writes orders + order_items + order_events in one transaction.
 --
 --    Payload shape:
 --      {
@@ -469,6 +506,10 @@ begin
     end if;
   end loop;
 
+  -- ---- status history ------------------------------------------------------
+  insert into public.order_events (order_id, from_status, to_status, actor)
+  values (v_order_id, null, 'PENDING_DP', null);
+
   return jsonb_build_object(
     'order_id',         v_order_id,
     'order_code',       v_order_code,
@@ -498,6 +539,117 @@ comment on function public.submit_jastip_order(jsonb) is
 revoke all on function public.submit_jastip_order(jsonb) from public;
 grant execute on function public.submit_jastip_order(jsonb) to anon, authenticated;
 
+-- ----------------------------------------------------------------------------
+-- 7. RPC: admin_set_order_status(order_id uuid, status text)
+--
+--    The only way an order changes state. Wraps three things that must agree
+--    with each other in one transaction:
+--      1. quota compensation — cancelling returns stock, un-cancelling
+--         re-reserves it (and fails loudly when the stock is gone)
+--      2. the status update itself (orders_status_chk still applies)
+--      3. an order_events row with the acting admin
+--
+--    `for update` on the order row serialises concurrent admin clicks, so a
+--    double click cannot restore the same quota twice.
+--
+--    Callable by authenticated only; auth.role() is checked inside because the
+--    function runs as the owner and therefore bypasses RLS.
+--
+--    Returns: { status, previous, changed }
+--    Error codes: 22023 VALIDATION_ERROR, P0002 ORDER_NOT_FOUND,
+--                 P0003 OUT_OF_STOCK (re-activating a cancelled order whose
+--                 stock has since been sold), 42501 FORBIDDEN, P0001 internal.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_set_order_status(p_order_id uuid, p_status text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  c_allowed constant text[] := array[
+    'PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'
+  ];
+  v_order    public.orders;
+  v_status   text;
+  v_short    text;
+begin
+  if coalesce(auth.role(), '') not in ('authenticated', 'service_role') then
+    raise exception 'Akses ditolak.'
+      using errcode = '42501', hint = 'FORBIDDEN';
+  end if;
+
+  v_status := upper(btrim(coalesce(p_status, '')));
+  if not (v_status = any (c_allowed)) then
+    raise exception 'Status pesanan tidak dikenal.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.status = v_status then
+    return jsonb_build_object('status', v_order.status, 'previous', v_order.status, 'changed', false);
+  end if;
+
+  -- ---- quota compensation ---------------------------------------------------
+  if v_status = 'CANCELLED' then
+    update public.products p
+       set quota_available = p.quota_available + i.quantity
+      from public.order_items i
+     where i.order_id = p_order_id
+       and p.id = i.product_id;
+  elsif v_order.status = 'CANCELLED' then
+    select p.name into v_short
+      from public.order_items i
+      join public.products p on p.id = i.product_id
+     where i.order_id = p_order_id
+       and p.quota_available < i.quantity
+     limit 1;
+
+    if v_short is not null then
+      raise exception 'Stok "%" sudah habis, pesanan ini tidak bisa diaktifkan lagi.', v_short
+        using errcode = 'P0003', hint = 'OUT_OF_STOCK';
+    end if;
+
+    update public.products p
+       set quota_available = p.quota_available - i.quantity
+      from public.order_items i
+     where i.order_id = p_order_id
+       and p.id = i.product_id;
+  end if;
+
+  update public.orders set status = v_status where id = p_order_id;
+
+  insert into public.order_events (order_id, from_status, to_status, actor)
+  values (p_order_id, v_order.status, v_status, auth.uid());
+
+  return jsonb_build_object('status', v_status, 'previous', v_order.status, 'changed', true);
+
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', 'P0003', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_set_order_status failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal mengubah status pesanan. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_set_order_status(uuid, text) is
+  'Moves an order status, compensates product quota and records an audit event. Callable by authenticated.';
+
+revoke all on function public.admin_set_order_status(uuid, text) from public;
+grant execute on function public.admin_set_order_status(uuid, text) to authenticated, service_role;
+
 commit;
 
 -- ============================================================================
@@ -512,4 +664,18 @@ commit;
 --    set local role anon;
 --    select count(*) from public.orders;
 --    rollback;
+--
+--    -- as anon this must also fail: direct writes are closed (v0.5.0)
+--    begin;
+--    set local role anon;
+--    insert into public.orders (order_code, customer_name, customer_wa,
+--      shipping_address, courier, total_amount, dp_amount, remaining_amount)
+--    values ('FAKE-0001', 'Palsu', '6281234567890', 'Alamat palsu panjang', 'JNE', 1, 0, 1);
+--    rollback;
+--
+--    -- status history for one order
+--    select e.created_at, e.from_status, e.to_status, e.actor
+--      from public.order_events e
+--     where e.order_id = '<uuid>'
+--     order by e.created_at;
 -- ============================================================================
