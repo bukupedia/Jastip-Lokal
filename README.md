@@ -16,7 +16,18 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
-4. Authentication → URL Configuration: add your site origin
+4. Promote that account to admin, in the SQL editor:
+
+   ```sql
+   select public.grant_admin('admin@example.com');
+   select public.revoke_admin('admin@example.com');  -- to take it back
+   ```
+
+   Being signed in is not enough. Admin rights come from the `public.admins`
+   roster, because this project allows public sign-up and anyone who registers
+   would otherwise hold the `authenticated` role that used to gate every write.
+   The panel itself refuses to open for an account that is not listed.
+5. Authentication → URL Configuration: add your site origin
    (`http://localhost:PORT` for local work, `https://<user>.github.io` in
    production) to *Site URL* and *Redirect URLs*.
 
@@ -33,13 +44,19 @@ Use the **anon** key only. The service role key must never reach the browser —
 row level security is what stops an anonymous visitor from writing data or
 reading orders. RLS grants:
 
-| table | anon | authenticated |
+| table | anon | admin (`public.admins`) |
 | --- | --- | --- |
 | `trip_settings` | select | all |
 | `products` | select | all |
 | `orders` | — | select |
 | `order_items` | — | select |
 | `order_events` | — | select |
+| `admins` | — | — (owner only) |
+
+`authenticated` is a role, not an authorisation: every write policy asks
+`public.is_admin()` instead. A signed-in account that is not on the roster can
+read the catalogue and nothing else — no orders, no customer data, no admin
+writes, and `admin_set_order_status()` answers `42501`.
 
 No client role holds `insert`/`update`/`delete` on the order tables. Orders are
 created by `submit_jastip_order()` and moved by `admin_set_order_status()`; both

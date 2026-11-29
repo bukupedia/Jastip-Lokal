@@ -10,8 +10,13 @@
 --  Write paths (nothing else may write):
 --    anon            -> submit_jastip_order()          creates an order
 --    anon            -> release_expired_orders()       cancels expired orders
---    authenticated   -> admin_set_order_status()       moves an order
---    authenticated   -> direct DML on trip_settings/products
+--    admin           -> admin_set_order_status()       moves an order
+--    admin           -> direct DML on trip_settings/products
+--  "admin" means a user whose id is listed in public.admins. The authenticated
+--  role alone grants nothing: this project allows public sign-up, so treating
+--  `authenticated` as an authorisation would make every self-registered account
+--  an admin. is_admin() is the single check, used by both the policies and the
+--  RPCs, and the admin roster is unreadable by clients.
 --  Clients hold no INSERT/UPDATE privilege on orders/order_items, so a forged
 --  order or a hand-edited total is rejected by the database, not by the UI.
 -- ============================================================================
@@ -164,6 +169,111 @@ create table if not exists public.order_events (
 create index if not exists order_events_order_idx on public.order_events (order_id, created_at desc);
 
 -- ----------------------------------------------------------------------------
+-- 3b. Admin identity — who may write
+--     `authenticated` is a role, not an authorisation: public sign-up hands it
+--     to anyone with an email address. Admin rights come from membership in
+--     public.admins instead, resolved once through is_admin().
+--
+--     Clients hold no privilege on this table — not even SELECT — so the admin
+--     roster cannot be enumerated and cannot leak. The panel asks is_admin()
+--     for a boolean. There are deliberately no policies on it either; RLS with
+--     no policy and no grant denies everything but the owner.
+--
+--     Bootstrap (SQL editor, runs as postgres):
+--       select public.grant_admin('you@example.com');
+--       select public.revoke_admin('you@example.com');
+-- ----------------------------------------------------------------------------
+create table if not exists public.admins (
+  user_id    uuid        primary key references auth.users (id) on delete cascade,
+  label      text,
+  created_at timestamptz not null default now()
+);
+
+alter table public.admins enable row level security;
+
+create or replace function public.is_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $fn$
+  select exists (select 1 from public.admins a where a.user_id = auth.uid());
+$fn$;
+
+comment on function public.is_admin() is
+  'True when auth.uid() is listed in public.admins. SECURITY DEFINER so policies can consult the roster without granting anyone access to it.';
+
+create or replace function public.assert_admin()
+returns uuid
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $fn$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null or not public.is_admin() then
+    raise exception 'Akses ditolak: akun ini tidak terdaftar sebagai admin.'
+      using errcode = '42501', hint = 'FORBIDDEN';
+  end if;
+  return v_uid;
+end;
+$fn$;
+
+comment on function public.assert_admin() is
+  'Raises 42501 unless auth.uid() is an admin; returns the caller id for audit columns.';
+
+-- Ops helpers. SECURITY DEFINER + revoked from every client role, so they are
+-- only reachable from the SQL editor (postgres), never through PostgREST.
+create or replace function public.grant_admin(p_email text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, auth, pg_temp
+as $fn$
+declare
+  v_id uuid;
+begin
+  select u.id into v_id from auth.users u where lower(u.email) = lower(trim(p_email));
+  if v_id is null then
+    raise exception 'Tidak ada akun dengan email %. Daftarkan dulu di Supabase Auth.', p_email
+      using errcode = 'P0002', hint = 'USER_NOT_FOUND';
+  end if;
+
+  insert into public.admins (user_id, label)
+  values (v_id, lower(trim(p_email)))
+  on conflict (user_id) do nothing;
+
+  return v_id;
+end;
+$fn$;
+
+create or replace function public.revoke_admin(p_email text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, auth, pg_temp
+as $fn$
+begin
+  delete from public.admins a
+   using auth.users u
+   where u.id = a.user_id
+     and lower(u.email) = lower(trim(p_email));
+
+  return found;
+end;
+$fn$;
+
+revoke all on table public.admins from anon, authenticated;
+revoke all on function public.is_admin()           from public, anon;
+grant  execute on function public.is_admin()       to authenticated;
+revoke all on function public.assert_admin()       from public, anon, authenticated;
+revoke all on function public.grant_admin(text)    from public, anon, authenticated;
+revoke all on function public.revoke_admin(text)   from public, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
 -- 4. Row Level Security
 --    RLS is enabled but NOT forced: the table owner (postgres) and
 --    service_role keep full access, which is what the SECURITY DEFINER RPC
@@ -186,19 +296,19 @@ drop policy if exists trip_settings_admin_insert on public.trip_settings;
 create policy trip_settings_admin_insert
   on public.trip_settings for insert
   to authenticated
-  with check (true);
+  with check (public.is_admin());
 
 drop policy if exists trip_settings_admin_update on public.trip_settings;
 create policy trip_settings_admin_update
   on public.trip_settings for update
   to authenticated
-  using (true) with check (true);
+  using (public.is_admin()) with check (public.is_admin());
 
 drop policy if exists trip_settings_admin_delete on public.trip_settings;
 create policy trip_settings_admin_delete
   on public.trip_settings for delete
   to authenticated
-  using (true);
+  using (public.is_admin());
 
 -- products --------------------------------------------------------------------
 drop policy if exists products_public_read on public.products;
@@ -211,19 +321,19 @@ drop policy if exists products_admin_insert on public.products;
 create policy products_admin_insert
   on public.products for insert
   to authenticated
-  with check (true);
+  with check (public.is_admin());
 
 drop policy if exists products_admin_update on public.products;
 create policy products_admin_update
   on public.products for update
   to authenticated
-  using (true) with check (true);
+  using (public.is_admin()) with check (public.is_admin());
 
 drop policy if exists products_admin_delete on public.products;
 create policy products_admin_delete
   on public.products for delete
   to authenticated
-  using (true);
+  using (public.is_admin());
 
 -- orders ----------------------------------------------------------------------
 -- Removed in v0.5.0: `orders_public_insert` and `order_items_public_insert`
@@ -242,21 +352,21 @@ drop policy if exists orders_admin_read on public.orders;
 create policy orders_admin_read
   on public.orders for select
   to authenticated
-  using (true);
+  using (public.is_admin());
 
 -- order_items -----------------------------------------------------------------
 drop policy if exists order_items_admin_read on public.order_items;
 create policy order_items_admin_read
   on public.order_items for select
   to authenticated
-  using (true);
+  using (public.is_admin());
 
 -- order_events ----------------------------------------------------------------
 drop policy if exists order_events_admin_read on public.order_events;
 create policy order_events_admin_read
   on public.order_events for select
   to authenticated
-  using (true);
+  using (public.is_admin());
 
 -- ----------------------------------------------------------------------------
 -- 5. Explicit table privileges. Supabase grants broad access by default, so
@@ -582,8 +692,9 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 --    `for update` on the order row serialises concurrent admin clicks, so a
 --    double click cannot restore the same quota twice.
 --
---    Callable by authenticated only; auth.role() is checked inside because the
---    function runs as the owner and therefore bypasses RLS.
+--    Callable by admins only. assert_admin() checks membership because the
+--    function runs as the owner and therefore bypasses RLS; the policies are
+--    no help here, so this check is the whole gate.
 --
 --    Returns: { status, previous, changed }
 --    Error codes: 22023 VALIDATION_ERROR, P0002 ORDER_NOT_FOUND,
@@ -694,12 +805,9 @@ security definer
 set search_path = ''
 as $fn$
 begin
-  if coalesce(auth.role(), '') not in ('authenticated', 'service_role') then
-    raise exception 'Akses ditolak.'
-      using errcode = '42501', hint = 'FORBIDDEN';
-  end if;
-
-  return public.apply_order_status(p_order_id, p_status, auth.uid());
+  -- assert_admin() raises 42501 unless the caller is on the roster, and hands
+  -- back the id to record as the event actor.
+  return public.apply_order_status(p_order_id, p_status, public.assert_admin());
 
 exception
   when others then
@@ -713,11 +821,11 @@ end;
 $fn$;
 
 comment on function public.admin_set_order_status(uuid, text) is
-  'Moves an order status, compensates product quota and records an audit event. Callable by authenticated.';
+  'Moves an order status, compensates product quota and records an audit event. Callable by admins in public.admins only.';
 
 revoke all on function public.admin_set_order_status(uuid, text)
-  from public, anon, authenticated;
-grant execute on function public.admin_set_order_status(uuid, text) to authenticated, service_role;
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_set_order_status(uuid, text) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6c. release_expired_orders — public garbage collection

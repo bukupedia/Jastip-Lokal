@@ -69,6 +69,18 @@ const AdminApi = (() => {
     return data?.session ?? null;
   };
 
+  /**
+   * Admin membership, decided by the database. A session alone proves nothing:
+   * the `authenticated` role is handed to anyone who signs up, so the panel
+   * asks public.is_admin() instead of trusting the session.
+   * @returns {Promise<boolean>}
+   */
+  const isAdmin = async () => {
+    const { data, error } = await getClient().rpc('is_admin');
+    if (error) throw error;
+    return data === true;
+  };
+
   const signOut = async () => {
     const { error } = await getClient().auth.signOut();
     if (error) throw error;
@@ -174,7 +186,7 @@ const AdminApi = (() => {
 
   return {
     getClient,
-    getSession, signIn, signOut, onAuthChange,
+    getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     fetchOrders, setOrderStatus,
@@ -751,6 +763,29 @@ const AdminApp = (() => {
   };
 
   /* ------------------------------------------------------------------ auth */
+  /**
+   * Fails closed. An unreachable or missing is_admin() is "not an admin", never
+   * "assume allowed" — the panel must not reopen the hole it exists to close.
+   */
+  const requireAdmin = async (session) => {
+    let granted = false;
+    try {
+      granted = await AdminApi.isAdmin();
+    } catch (error) {
+      const code = String(error?.code ?? '');
+      if (code === 'PGRST202' || code === '42883') {
+        throw new Error('Skema database belum diperbarui. Jalankan ulang supabase/schema.sql.');
+      }
+      throw error;
+    }
+
+    if (!granted) {
+      await AdminApi.signOut().catch((error) => console.error('[Admin] sign-out failed', error));
+      throw new Error('Akun ini tidak terdaftar sebagai admin.');
+    }
+    return session;
+  };
+
   const enterDashboard = async (session) => {
     AdminStore.set({ session });
     AdminUI.showPhase('app');
@@ -782,6 +817,7 @@ const AdminApp = (() => {
     try {
       const session = await AdminApi.signIn(email, password);
       if (!session) throw new Error('Sesi tidak terbentuk. Coba lagi.');
+      await requireAdmin(session);
       els.loginForm.reset();
       await enterDashboard(session);
       AdminUI.showToast('Berhasil masuk. Selamat bekerja!', 'success');
@@ -822,7 +858,14 @@ const AdminApp = (() => {
     try {
       const session = await AdminApi.getSession();
       if (session) {
-        await enterDashboard(session);
+        try {
+          await requireAdmin(session);
+          await enterDashboard(session);
+        } catch (error) {
+          console.error('[Admin] stored session rejected', error);
+          AdminUI.showPhase('auth');
+          AdminUI.showLoginError(mapAuthError(error));
+        }
       } else {
         AdminUI.showPhase('auth');
       }

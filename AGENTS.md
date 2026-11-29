@@ -188,7 +188,52 @@ order. Repeated traffic drains a large backlog, 50 per request.
 `orders_pending_age_idx` is a partial index on `created_at` for `PENDING_DP`
 rows, so the sweep stays cheap on an empty queue.
 
-### Deployment order (0.6.0)
+### Admin identity (0.7.0)
+
+`authenticated` is a role, not an authorisation. This project allows public
+sign-up, so `create policy ... to authenticated using (true)` — what 0.5.0 and
+0.6.0 shipped — made every self-registered account a full admin: edit the trip
+and products, read all customer PII, move any order. Authorisation is now
+membership in `public.admins`, resolved by one function:
+
+- `is_admin()` — `exists(select 1 from admins where user_id = auth.uid())`,
+  `SECURITY DEFINER`, `STABLE`, granted to `authenticated` only. Used by every
+  admin policy (`using` **and** `with check`) and by the panel's gate.
+- `assert_admin()` — raises `42501` unless the caller is listed, returns the id
+  for the audit column. `admin_set_order_status()` calls it and passes the
+  result as `p_actor`.
+- `grant_admin(email)` / `revoke_admin(email)` — `SECURITY DEFINER`, revoked
+  from `public, anon, authenticated`, so PostgREST cannot reach them; run them
+  from the SQL editor. `grant_admin` raises `P0002` when the email has no
+  `auth.users` row: create the account in Authentication → Users first.
+
+`public.admins` has RLS enabled, **no policies, and no grants to any client
+role** — not even SELECT. That is deliberate: the roster cannot be enumerated,
+and the panel only ever receives a boolean from `is_admin()`. Do not add a
+self-read policy "so the UI can show the admin's role".
+
+Verifying the check is still in place, with only the anon key (expect `42501`
+and zero rows, never `200`):
+
+```bash
+curl -s -X POST "$URL/rest/v1/rpc/apply_order_status" -H "apikey: $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"p_order_id":"00000000-0000-4000-8000-000000000000","p_status":"CANCELLED","p_actor":null}'
+curl -s "$URL/rest/v1/admins?select=user_id" -H "apikey: $ANON"   # permission denied
+```
+
+Suites (scratch DBs, not versioned): 23/23 regression, 30/30 expiry, 40/40
+`admin_role` (a non-admin sees no orders, cannot write, cannot self-promote,
+and `grant_admin`/`revoke_admin` round-trip).
+
+### Deployment order
+
+Both run in this order, and both migrations are safe to re-run:
+
+1. `supabase/schema.sql`
+2. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
+   you out (fails closed) until you do
+3. deploy the frontend
 
 Run `supabase/schema.sql` **before** deploying the frontend. The storefront
 selects `pending_dp_expiry_minutes`; an un-migrated project would reject the
@@ -199,13 +244,18 @@ those codes to "run schema.sql first". Don't rely on the fallback: migrate first
 
 ### RLS summary
 
-| table          | anon           | authenticated |
-|----------------|----------------|---------------|
-| trip_settings  | SELECT         | all           |
-| products       | SELECT         | all           |
-| orders         | —              | SELECT        |
-| order_items    | —              | SELECT        |
-| order_events   | —              | SELECT        |
+| table          | anon           | admin (in `public.admins`) |
+|----------------|----------------|----------------------------|
+| trip_settings  | SELECT         | all                        |
+| products       | SELECT         | all                        |
+| orders         | —              | SELECT                     |
+| order_items    | —              | SELECT                     |
+| order_events   | —              | SELECT                     |
+| admins         | —              | — (owner only)             |
+
+A signed-in non-admin can read `trip_settings` and `products` and nothing else:
+`orders`/`order_items`/`order_events` return 0 rows, writes hit 0 rows or the
+policy, and `admin_set_order_status()` answers `42501`.
 
 No client role holds `INSERT`/`UPDATE`/`DELETE` on `orders`, `order_items` or
 `order_events`; both RPCs are `SECURITY DEFINER` and write as the table owner.
@@ -281,9 +331,15 @@ order. `onAuthStateChange` is wrapped in `setTimeout(0)` because Supabase warns
 against awaiting its own calls inside that callback; it only reacts to
 `SIGNED_OUT`/`session === null`.
 
+`requireAdmin()` then asks `is_admin()` and fails closed: not listed, or the
+function missing (`PGRST202`/`42883`, an un-migrated project) both send the user
+back to the login screen with an explanation. A session alone never opens the
+dashboard. That is convenience, not security — the database refuses the same
+user regardless, so keep `requireAdmin()` and keep the policies in step.
+
 Security is enforced by RLS, not by this page: `anon` can read `trip_settings`
 and `products` but cannot write anything or read `orders`. Anyone can open
-`admin.html`; without a valid session every write fails and no order data is
+`admin.html`; without a session every write fails and no order data is
 returned. Status changes go through `AdminApi.setOrderStatus` →
 `admin_set_order_status()`; a direct `orders` UPDATE is rejected by the
 database, so never reintroduce one. Do not "fix" that by adding client-side role checks and calling it

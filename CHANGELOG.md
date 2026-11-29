@@ -7,6 +7,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.7.0] — 2026-11-29
+
+Admin rights are no longer implied by having an account.
+
+### Security
+
+- Added `public.admins` and `is_admin()`. Every admin policy was
+  `to authenticated using (true)`, which meant anyone who signed up — the
+  project allows public sign-up — could edit the trip and products, read every
+  order (names, WhatsApp numbers, addresses, totals) and move orders through
+  `admin_set_order_status()`. Authorisation is now membership in `admins`.
+- `admin_set_order_status()` authorises through `assert_admin()`, which raises
+  `42501` for a signed-in non-admin and records the asserted id as the event
+  actor. It no longer accepts `service_role` without a JWT subject.
+- The roster is unreadable by clients: `anon` and `authenticated` hold no
+  privilege on `public.admins`, so it cannot be enumerated. The panel asks
+  `is_admin()` for a boolean instead.
+- `grant_admin(email)` / `revoke_admin(email)` are `SECURITY DEFINER` and
+  revoked from every client role — reachable only from the SQL editor.
+- Admin panel fails closed: a missing `is_admin()` (un-migrated database) or a
+  non-admin account bounces to the login screen with an explanation rather than
+  opening the dashboard.
+
 ## [0.6.0] — 2026-11-29
 
 Unpaid orders no longer hold stock hostage.
