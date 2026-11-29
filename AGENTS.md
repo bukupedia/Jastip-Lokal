@@ -3,6 +3,24 @@
 Static site on GitHub Pages + Supabase. No build step: plain HTML/CSS/JS with
 Tailwind and Font Awesome via CDN.
 
+## Live deployment
+
+- Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
+- Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
+- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, v0.5.0)
+- Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
+  ever pointed at a side branch, deleting that branch takes the site down.
+
+Quick production health probe with only the public anon key (each must be
+`permission denied`, never `200` or a check-constraint error):
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" "$URL/rest/v1/orders?select=id&limit=1" \
+  -H "apikey: $ANON"                       # 401
+curl -s -X POST "$URL/rest/v1/orders" -H "apikey: $ANON" \
+  -H "Content-Type: application/json" -d '{}'   # 401, not 400/409
+```
+
 ## Layout
 
 ```
@@ -247,6 +265,9 @@ the `orders_status_chk` constraint.
 
 1. Repository → Settings → Pages → Source: *Deploy from a branch*, branch
    `main`, folder `/ (root)`. Everything is static; there is no build step.
+   Point it at `main`, never a feature branch — GitHub App tokens usually lack
+   the `pages:write` permission, so `PUT /repos/{o}/{r}/pages` returns 403 and
+   the switch has to be a UI click.
 2. Fill `js/config.js` with the project URL and the **anon** key before pushing.
    The anon key is public by design — RLS is what protects the data.
 3. Supabase → Authentication → URL Configuration: add the Pages origin

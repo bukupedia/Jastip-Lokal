@@ -58,7 +58,10 @@ python3 -m http.server 8000
 ## 4. Deploy to GitHub Pages
 
 1. Settings → Pages → *Deploy from a branch* → branch `main`, folder `/ (root)`.
-2. Push. The site appears at `https://<user>.github.io/<repo>/`.
+   Keep it on `main`: a Pages site tied to a side branch goes down when that
+   branch is deleted, and stops tracking `main` the moment you branch off.
+2. Push. The site appears at `https://<user>.github.io/<repo>/` — for this repo
+   <https://bukupedia.github.io/Jastip-Lokal/>.
 3. Open `https://<user>.github.io/<repo>/admin.html`, sign in with the account
    created in step 1.3.
 4. All asset paths are relative (`./js/…`) so project pages work under a

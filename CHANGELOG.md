@@ -60,11 +60,12 @@ Security hardening: the database now rejects writes that the UI never allowed.
 
 ### Not yet done
 
-- `js/config.js` now points at the real project (`jnqpvvftuodmtgdtxooq`).
-  `supabase/schema.sql` must be re-run there before 0.5.0 is live, otherwise
-  status changes fail with `PGRST202` (function not found).
-- `feat/phase1-supabase-schema-rls` has not been merged into `main`, and GitHub
-  Pages is not enabled yet.
+- `js/config.js` points at the real project (`jnqpvvftuodmtgdtxooq`) and
+  `schema.sql` is applied there — verified with the anon key: `admin_set_order_status()`
+  raises `42501`, and anon is denied SELECT/INSERT on `orders`.
+- GitHub Pages still builds from `feat/phase1-supabase-schema-rls` (identical
+  to `main` at `10937dc`). Flip Settings → Pages → Source to `main` once; the
+  API token in CI does not carry `pages:write`.
 - No automated test suite is committed. Each phase was verified manually in a
   headless browser against a mocked Supabase client, and Phase 1 was verified
   against PostgreSQL 17 with `anon` / `authenticated` roles.
