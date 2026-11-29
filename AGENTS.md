@@ -7,7 +7,9 @@ Tailwind and Font Awesome via CDN.
 
 - Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
 - Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
-- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, v0.5.0)
+- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, v0.6.0 — verified
+  2026-11-29: `pending_dp_expiry_minutes = 120`, `release_expired_orders()`
+  returns 200 for anon, `apply_order_status()` returns 42501 for anon)
 - Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
   ever pointed at a side branch, deleting that branch takes the site down.
 
@@ -19,7 +21,14 @@ curl -s -o /dev/null -w "%{http_code}\n" "$URL/rest/v1/orders?select=id&limit=1"
   -H "apikey: $ANON"                       # 401
 curl -s -X POST "$URL/rest/v1/orders" -H "apikey: $ANON" \
   -H "Content-Type: application/json" -d '{}'   # 401, not 400/409
+# the internal status helper must never be reachable by anon: 401, code 42501
+curl -s -X POST "$URL/rest/v1/rpc/apply_order_status" -H "apikey: $ANON" \
+  -H "Content-Type: application/json" \
+  -d '{"p_order_id":"00000000-0000-4000-8000-000000000000","p_status":"CANCELLED","p_actor":null}'
 ```
+
+`release_expired_orders()` accepts `Prefer: tx=rollback`, which is how to test
+the sweep against production without cancelling anything.
 
 ## Layout
 
