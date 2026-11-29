@@ -7,11 +7,13 @@ Tailwind and Font Awesome via CDN.
 
 - Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
 - Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
-- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.7.0** —
-  verified 2026-11-29: `pending_dp_expiry_minutes = 120`; `release_expired_orders()`
-  answers 200 for anon; `is_admin()`, `grant_admin()` and the `admins` table all
-  answer 42501 for anon; `apply_order_status()` answers 42501; operator login on
-  the live panel reaches the dashboard)
+- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.7.1** —
+  verified 2026-11-30: `pending_dp_expiry_minutes = 120`; `release_expired_orders()`
+  answers 200 for anon and released a live order at its deadline; `is_admin()`,
+  `grant_admin()` and the `admins` table all answer 42501 for anon;
+  `apply_order_status()` answers 42501; operator login on the live panel reaches
+  the dashboard; the "next step" button walks Menunggu DP → DP Dikonfirmasi →
+  Barang Dibeli → Dikirim → Selesai with the admin recorded as event actor)
 - Public sign-up is **off** on that project (Authentication → Sign In /
   Providers). Belt and braces: `is_admin()` is what authorises, not the role.
 - Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
