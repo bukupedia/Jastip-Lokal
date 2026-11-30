@@ -70,13 +70,22 @@ create table if not exists public.products (
   jastip_fee       bigint      not null default 10000,
   quota_available  int         not null,
   image_url        text,
+  description      text,
   created_at       timestamptz not null default now(),
   constraint products_name_len_chk check (length(btrim(name)) between 1 and 120),
   constraint products_category_chk check (category in ('Kuliner', 'Oleh-oleh', 'Fashion', 'Kerajinan')),
   constraint products_price_chk    check (price >= 0),
   constraint products_fee_chk      check (jastip_fee >= 0),
-  constraint products_quota_chk    check (quota_available >= 0)
+  constraint products_quota_chk    check (quota_available >= 0),
+  constraint products_desc_chk     check (description is null or length(btrim(description)) <= 500)
 );
+
+-- Existing deployments: `create table if not exists` never adds columns, so the
+-- product description is added explicitly (0.8.0).
+alter table public.products add column if not exists description text;
+alter table public.products drop constraint if exists products_desc_chk;
+alter table public.products add constraint products_desc_chk
+  check (description is null or length(btrim(description)) <= 500);
 
 create index if not exists products_category_idx   on public.products (category);
 create index if not exists products_created_at_idx on public.products (created_at desc);

@@ -7,6 +7,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.8.0] — 2026-11-30
+
+Products can explain themselves.
+
+### Added
+
+- `products.description` (optional, ≤ 500 characters, enforced by
+  `products_desc_chk`). Existing deployments get it from an idempotent
+  `alter table … add column if not exists` next to the table definition.
+- Storefront product cards render a native `<details>` "Detail produk"
+  disclosure, shown only when the product has a description. Line breaks are
+  preserved with `white-space: pre-line` and the text is set through
+  `textContent`, so markup in a description stays inert.
+- Admin product form gains a description textarea with a live `maxlength` cap;
+  blank input is stored as `NULL` rather than an empty string.
+- Seed data ships sample descriptions so a fresh install shows the feature.
+
 ## [0.7.1] — 2026-11-30
 
 The one-click status button skipped the shipping step.

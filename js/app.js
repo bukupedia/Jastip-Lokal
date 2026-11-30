@@ -73,7 +73,7 @@ const ApiService = (() => {
   const fetchProducts = async () => {
     const { data, error } = await getClient()
       .from('products')
-      .select('id, name, category, store_location, price, jastip_fee, quota_available, image_url, created_at')
+      .select('id, name, category, store_location, price, jastip_fee, quota_available, image_url, description, created_at')
       .order('created_at', { ascending: false });
 
     if (error) {
@@ -523,6 +523,7 @@ const UI = (() => {
 
     const name = String(product?.name ?? '').trim() || 'Produk tanpa nama';
     const store = String(product?.store_location ?? '').trim();
+    const description = String(product?.description ?? '').trim();
     const quota = Math.max(0, Math.trunc(Number(product?.quota_available) || 0));
     const price = Math.max(0, Math.trunc(Number(product?.price) || 0));
     const fee = Math.max(0, Math.trunc(Number(product?.jastip_fee) || 0));
@@ -536,6 +537,13 @@ const UI = (() => {
     const quotaBadge = find('[data-quota]');
     quotaBadge.textContent = quota > 0 ? `Sisa ${quota}` : 'Stok habis';
     quotaBadge.dataset.state = quota === 0 ? 'empty' : quota <= 3 ? 'low' : 'ok';
+
+    const details = find('[data-details]');
+    if (description) {
+      details.classList.remove('hidden');
+      find('[data-description]').textContent = description;
+      find('summary').setAttribute('aria-label', `Detail produk ${name}`);
+    }
 
     const img = find('[data-img]');
     const fallback = find('[data-img-fallback]');

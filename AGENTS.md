@@ -93,6 +93,12 @@ Supabase project.
 
 `products.category` is one of `Kuliner | Oleh-oleh | Fashion | Kerajinan`.
 
+`products.description` is optional (≤ 500 characters, `products_desc_chk`) and
+is rendered only through `textContent` inside a `<details>` panel. It is part of
+the `PRODUCT_COLUMNS` / storefront select list, so **run the schema migration
+before deploying frontend code that selects it** — otherwise PostgREST answers
+`42703` and the storefront shows its catalogue error.
+
 `orders.status` is one of `PENDING_DP | DP_PAID | PURCHASED | SHIPPED | COMPLETED | CANCELLED`
 (enforced by `orders_status_chk` — add a migration before using new values).
 

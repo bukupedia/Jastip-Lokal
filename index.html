@@ -57,6 +57,15 @@
     .quota-badge[data-state="low"]   { @apply bg-amber-100/95 text-amber-800; }
     .quota-badge[data-state="empty"] { @apply bg-rose-100/95 text-rose-700; }
 
+    /* Product description: a native <details> disclosure, so it works without JS. */
+    .product-details { @apply rounded-xl bg-slate-50 px-2.5 py-1.5 ring-1 ring-slate-200/70; }
+    .product-details__summary { @apply flex cursor-pointer list-none items-center gap-1.5 text-[11px] font-bold text-slate-600 transition hover:text-brand-700; }
+    .product-details__summary::-webkit-details-marker { display: none; }
+    .product-details__summary:focus-visible { @apply outline outline-2 outline-offset-2 outline-brand-600; }
+    .product-details__chevron { @apply text-[9px] text-slate-400 transition-transform duration-200; }
+    .product-details[open] .product-details__chevron { @apply rotate-180; }
+    .product-details__body { @apply mt-1.5 whitespace-pre-line text-[11px] leading-relaxed text-slate-600; }
+
     .skeleton {
       @apply animate-pulse rounded-xl bg-slate-200/80;
     }
@@ -433,6 +442,15 @@
           <i class="fa-solid fa-store shrink-0 text-[10px]" aria-hidden="true"></i>
           <span data-store class="truncate"></span>
         </p>
+
+        <details data-details class="product-details hidden">
+          <summary class="product-details__summary">
+            <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+            <span>Detail produk</span>
+            <i class="fa-solid fa-chevron-down product-details__chevron ml-auto" aria-hidden="true"></i>
+          </summary>
+          <p data-description class="product-details__body"></p>
+        </details>
 
         <div class="mt-auto pt-2">
           <p data-price class="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg"></p>

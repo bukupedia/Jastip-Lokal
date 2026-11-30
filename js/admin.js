@@ -120,7 +120,7 @@ const AdminApi = (() => {
 
   /* -------------------------------------------------------------- products */
   const PRODUCT_COLUMNS =
-    'id, name, category, store_location, price, jastip_fee, quota_available, image_url, created_at';
+    'id, name, category, store_location, price, jastip_fee, quota_available, image_url, description, created_at';
 
   const fetchProducts = async () => {
     const { data, error } = await getClient()
@@ -255,7 +255,7 @@ const AdminUI = (() => {
       'trip-arrival', 'trip-wa', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
-      'product-name', 'product-category', 'product-store', 'product-price', 'product-fee',
+      'product-name', 'product-description', 'product-category', 'product-store', 'product-price', 'product-fee',
       'product-quota', 'product-image', 'product-error', 'product-error-text',
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
@@ -384,6 +384,7 @@ const AdminUI = (() => {
     els.productCancel.classList.toggle('hidden', !editing);
 
     els.productName.value = editing ? String(product.name ?? '') : '';
+    els.productDescription.value = editing ? String(product.description ?? '') : '';
     els.productCategory.value = editing ? String(product.category ?? 'Kuliner') : 'Kuliner';
     els.productStore.value = editing ? String(product.store_location ?? '') : '';
     els.productPrice.value = editing ? String(Math.trunc(Number(product.price) || 0)) : '';
@@ -964,6 +965,7 @@ const AdminApp = (() => {
   /* -------------------------------------------------------------- products */
   const readProductForm = () => {
     const name = String(els.productName.value ?? '').trim();
+    const description = String(els.productDescription.value ?? '').trim();
     const category = String(els.productCategory.value ?? '');
     const store = String(els.productStore.value ?? '').trim();
     const imageUrl = String(els.productImage.value ?? '').trim();
@@ -976,6 +978,9 @@ const AdminApp = (() => {
 
     if (name.length < 1 || name.length > 120) {
       return { ok: false, message: 'Nama produk wajib diisi, maksimal 120 karakter.', focus: els.productName };
+    }
+    if (description.length > 500) {
+      return { ok: false, message: 'Deskripsi maksimal 500 karakter.', focus: els.productDescription };
     }
     if (!CATEGORIES.some((item) => item.value === category && item.value !== 'all')) {
       return { ok: false, message: 'Pilih kategori produk.', focus: els.productCategory };
@@ -997,6 +1002,7 @@ const AdminApp = (() => {
       ok: true,
       row: {
         name,
+        description: description || null,
         category,
         store_location: store || null,
         price: Math.trunc(price),

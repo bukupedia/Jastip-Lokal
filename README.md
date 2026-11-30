@@ -112,6 +112,8 @@ showing "Stok habis". Set the window to `0` to keep orders open indefinitely.
 2. **Produk** — add or edit products; set quota to `0` to hide a product from the
    store while keeping past orders intact. Products already referenced by an
    order cannot be deleted (foreign key) — retire them via quota instead.
+   An optional description (500 characters) shows up in the storefront as a
+   collapsible "Detail produk" panel on the product card.
 3. **Pesanan** — advance an order through
    `Menunggu DP → DP Dikonfirmasi → Barang Dibeli → Dikirim → Selesai`
    (or cancel it), then message the customer with one click.
