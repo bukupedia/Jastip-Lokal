@@ -17,7 +17,12 @@ Tailwind and Font Awesome via CDN.
   tampered `price` in the payload was ignored; live storefront quoted both
   options for a Rp 55 000 cart and toggling swapped the summary between
   27 500/27 500 and 55 000/0; a FULL checkout end-to-end produced
-  `JL261130-656D04` with a scheme-aware wa.me message. Earlier in 0.8.0:
+  `JL261130-656D04` with a scheme-aware wa.me message. Admin panel (signed in
+  as the `admin-test@example.com` test operator) rendered a FULL order as
+  "Menunggu Pembayaran" with a `Lunas →` next step and "Lunas Rp …/Sisa Rp 0",
+  and a DP order as "Menunggu DP" with `DP Dikonfirmasi →`; cancelling four test
+  orders through `admin_set_order_status` restored every quota to its seed value
+  (19/15/4/30/2/25, 95 total) and dropped the pending badge to 0. Earlier in 0.8.0:
   `products.description` with `products_desc_chk`; whitespace saves as `NULL`
   and hides the panel; an `<img onerror>` payload renders as literal text.
   Earlier in 0.7.1:
