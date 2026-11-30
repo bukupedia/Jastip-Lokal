@@ -366,6 +366,26 @@ chip sits next to a "Salin kode" button (`#success-copy`) — the clipboard API 
 https, `execCommand('copy')` from a throwaway textarea otherwise, and if both
 fail the toast prints the code so it can still be copied by hand.
 
+### Gotcha: `hidden` + `flex` on the drawer steps
+
+`setCartStep()` only toggles `hidden`. Each step panel therefore carries `flex`
+in its base classes, so removing `hidden` restores the flex column — `.hidden`
+still wins over `.flex` because Tailwind emits it later. The checkout form
+shipped without `flex`, so it rendered as `display: block`: `flex-1` and
+`flex-col` went inert, the scroll body grew to its full 810 px, and the footer
+("Buat Pesanan", "Kembali ke keranjang") landed at y≈879 in a 667 px viewport —
+off-screen and unreachable, because the page behind the drawer is scroll-locked.
+
+The drawer is also sized with `.cart-drawer { height: 100vh; height: 100dvh }`
+rather than `inset-y-0`. A fixed box pinned top *and* bottom uses the layout
+viewport, which on mobile is the tallest state — the footer hides under the URL
+bar or the on-screen keyboard. Header and footers carry `shrink-0` so a short
+viewport (landscape, keyboard open) scrolls the body instead of squashing the
+buttons.
+
+Anything that adds a step to the drawer needs `flex min-h-0 flex-1 flex-col` on
+the panel and `shrink-0` on its footer.
+
 ### Gotcha: TDZ in the module IIFEs
 
 `Store` builds its initial `state` object (which calls `readCart()`) at the top of

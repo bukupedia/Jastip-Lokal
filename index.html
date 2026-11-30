@@ -83,6 +83,12 @@
     .no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
     .no-scrollbar::-webkit-scrollbar { display: none; }
 
+    /* `inset-y-0` sizes a fixed box to the layout viewport, which on mobile
+       browsers is the *tallest* state — the footer ends up under the URL bar or
+       the on-screen keyboard. dvh follows the visible viewport instead; the
+       vh line is the fallback for browsers without dvh. */
+    .cart-drawer { height: 100vh; height: 100dvh; }
+
     /* The search field ships its own clear button. */
     input[type="search"]::-webkit-search-cancel-button,
     input[type="search"]::-webkit-search-decoration { -webkit-appearance: none; appearance: none; }
@@ -245,9 +251,9 @@
   <div id="cart-backdrop" data-cart-close class="fixed inset-0 z-40 hidden bg-slate-900/40 backdrop-blur-sm"></div>
 
   <aside id="cart-drawer" role="dialog" aria-modal="true" aria-labelledby="cart-title" inert
-         class="fixed inset-y-0 right-0 z-50 flex w-full max-w-md translate-x-full flex-col bg-white shadow-2xl transition-transform duration-300 ease-out">
+         class="cart-drawer fixed right-0 top-0 z-50 flex w-full max-w-md translate-x-full flex-col bg-white shadow-2xl transition-transform duration-300 ease-out">
 
-    <header class="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
+    <header class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
       <h2 id="cart-title" class="flex items-baseline gap-2 text-base font-extrabold text-slate-900">
         <span id="cart-title-text">Keranjang</span>
         <span id="cart-title-count" class="text-xs font-semibold text-slate-400"></span>
@@ -271,7 +277,7 @@
         <p class="mt-1 text-xs text-slate-500">Pilih produk favoritmu, lalu lanjutkan ke data pengiriman.</p>
       </div>
 
-      <footer id="cart-footer" class="hidden border-t border-slate-200 px-5 py-4">
+      <footer id="cart-footer" class="hidden shrink-0 border-t border-slate-200 px-5 py-4">
         <dl class="space-y-1.5 text-sm">
           <div class="flex items-center justify-between">
             <dt class="text-slate-500">Subtotal produk</dt>
@@ -309,7 +315,7 @@
     </div>
 
     <!-- ============ STEP 2 · CHECKOUT ============ -->
-    <form id="cart-step-checkout" class="hidden min-h-0 flex-1 flex-col" novalidate>
+    <form id="cart-step-checkout" class="hidden flex min-h-0 flex-1 flex-col" novalidate>
       <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
 
         <fieldset class="rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
@@ -395,7 +401,7 @@
         </p>
       </div>
 
-      <footer class="border-t border-slate-200 px-5 py-4">
+      <footer class="shrink-0 border-t border-slate-200 px-5 py-4">
         <button id="checkout-submit" type="submit"
                 class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 disabled:cursor-not-allowed disabled:bg-slate-300">
           <i data-submit-spinner class="fa-solid fa-circle-notch hidden animate-spin text-xs" aria-hidden="true"></i>
@@ -409,7 +415,7 @@
     </form>
 
     <!-- ============ STEP 3 · SUCCESS ============ -->
-    <div id="cart-step-success" class="hidden min-h-0 flex-1 flex-col overflow-y-auto px-5 py-6">
+    <div id="cart-step-success" class="hidden flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-6">
       <div class="text-center">
         <span class="mx-auto grid h-14 w-14 place-items-center rounded-full bg-emerald-100 text-emerald-600">
           <i class="fa-solid fa-check text-xl" aria-hidden="true"></i>
