@@ -435,6 +435,13 @@ Two arrays drive the panel: `ORDER_STATUS_ORDER` feeds the `<select>`, while
 list `SHIPPED`; dropping it from the flow silently skips "Dikirim" and jumps
 from "Barang Dibeli" to "Selesai" (fixed in 0.7.1).
 
+Cancelling moves stock, so the "Muat ulang" button fetches orders *and* products
+in one `Promise.all` — refreshing only the orders table left the quota column
+and the "· N kuota" line showing pre-cancel numbers, which reads as a failed
+cancel. The cancel toast says the stock came back for the same reason. Anything
+that changes `quota_available` outside the panel (an RPC, a script) only reaches
+the screen through that button or a page reload.
+
 ## Deployment (GitHub Pages)
 
 1. Repository → Settings → Pages → Source: *Deploy from a branch*, branch
