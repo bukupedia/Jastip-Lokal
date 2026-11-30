@@ -432,6 +432,7 @@ const Store = (() => {
 const UI = (() => {
   const els = {};
   let lastFocusedElement = null;
+  let copyResetTimer = 0;
 
   const TOAST_STYLES = {
     success: 'fa-circle-check text-emerald-600',
@@ -454,7 +455,7 @@ const UI = (() => {
       'co-total', 'co-due', 'co-remaining', 'pay-dp', 'pay-full', 'pay-dp-amount',
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
-      'success-code', 'success-total', 'success-due', 'success-remaining', 'success-wa',
+      'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-deadline', 'success-deadline-text',
       'success-wa-note', 'success-close', 'toast-region',
     ];
@@ -835,7 +836,64 @@ const UI = (() => {
     return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
   };
 
+  /* -------------------------------------------------------- copy order code */
+  const resetCopyButton = () => {
+    const button = els.successCopy;
+    if (!button) return;
+    const label = button.querySelector('span');
+    const icon = button.querySelector('i');
+    if (label) label.textContent = 'Salin kode';
+    if (icon) icon.className = 'fa-regular fa-copy';
+  };
+
+  const copyOrderCode = async () => {
+    const code = (els.successCode?.textContent ?? '').trim();
+    if (!code || code === '—') return;
+
+    let copied = false;
+    try {
+      if (window.isSecureContext && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      // Plain-http origins and older Safari lack the async clipboard; a
+      // throwaway textarea plus execCommand is the last resort.
+      const field = document.createElement('textarea');
+      field.value = code;
+      field.setAttribute('readonly', '');
+      field.style.position = 'fixed';
+      field.style.top = '-1000px';
+      document.body.append(field);
+      field.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+      field.remove();
+    }
+
+    if (!copied) {
+      showToast(`Tidak bisa menyalin otomatis. Salin manual: ${code}`, 'info');
+      return;
+    }
+
+    const label = els.successCopy?.querySelector('span');
+    const icon = els.successCopy?.querySelector('i');
+    if (label) label.textContent = 'Tersalin';
+    if (icon) icon.className = 'fa-solid fa-check';
+    window.clearTimeout(copyResetTimer);
+    copyResetTimer = window.setTimeout(resetCopyButton, 2000);
+    showToast('Kode pesanan disalin.', 'success');
+  };
+
   const renderSuccess = (order, trip) => {
+    resetCopyButton();
     if (els.successCode) els.successCode.textContent = order.code || '—';
     if (els.successTotal) els.successTotal.textContent = formatRupiah(order.total);
     if (els.successDue) els.successDue.textContent = formatRupiah(order.due);
@@ -962,6 +1020,7 @@ const UI = (() => {
     clearCheckoutError,
     resetCheckoutForm,
     renderSuccess,
+    copyOrderCode,
     showToast,
     openCart,
     closeCart,
@@ -1304,6 +1363,7 @@ const App = (() => {
       window.setTimeout(() => UI.els.cartCheckout?.focus(), 60);
     });
     els.successClose?.addEventListener('click', () => UI.closeCart());
+    els.successCopy?.addEventListener('click', () => UI.copyOrderCode());
   };
 
   const init = () => {

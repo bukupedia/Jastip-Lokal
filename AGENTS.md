@@ -361,7 +361,10 @@ flag plus a disabled button, and `OUT_OF_STOCK` / `PRODUCT_NOT_FOUND` / `TRIP_CL
 trigger a product refresh so the cart re-clamps to the new quota.
 
 After success the cart is cleared and the customer gets a `wa.me` deep link with
-the order code, itemised lines, DP and remaining balance pre-filled.
+the order code, itemised lines, DP and remaining balance pre-filled. The code
+chip sits next to a "Salin kode" button (`#success-copy`) — the clipboard API on
+https, `execCommand('copy')` from a throwaway textarea otherwise, and if both
+fail the toast prints the code so it can still be copied by hand.
 
 ### Gotcha: TDZ in the module IIFEs
 
@@ -434,6 +437,12 @@ Two arrays drive the panel: `ORDER_STATUS_ORDER` feeds the `<select>`, while
 `ORDER_STATUS_FLOW` is the happy path the "next step" button walks. Both must
 list `SHIPPED`; dropping it from the flow silently skips "Dikirim" and jumps
 from "Barang Dibeli" to "Selesai" (fixed in 0.7.1).
+
+The panel never moves a finished order. `ORDER_STATUS_TERMINAL`
+(`COMPLETED`, `CANCELLED`) disables the status `<select>` for that row, because a
+stray click out of "Selesai" would re-reserve stock and reopen a closed payment
+trail. Reopening a final order is deliberately impossible from the UI; do it with
+SQL if it ever becomes necessary.
 
 Cancelling moves stock, so the "Muat ulang" button fetches orders *and* products
 in one `Promise.all` — refreshing only the orders table left the quota column

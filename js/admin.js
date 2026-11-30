@@ -54,6 +54,9 @@ const ORDER_STATUS_ORDER = Object.freeze([
   'PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED',
 ]);
 
+/** A finished order is read-only: its stock and payment trail must not be reopened by a stray click. */
+const ORDER_STATUS_TERMINAL = Object.freeze(['COMPLETED', 'CANCELLED']);
+
 /* ==========================================================================
  * 1. API (Supabase service)
  * ==========================================================================*/
@@ -579,7 +582,13 @@ const AdminUI = (() => {
     const current = ORDER_STATUS_LABELS[order.status] ? order.status : 'PENDING_DP';
     select.value = current;
     select.dataset.previous = current;
-    select.setAttribute('aria-label', `Status pesanan ${order.order_code ?? ''}`);
+    const final = ORDER_STATUS_TERMINAL.includes(current);
+    select.disabled = final;
+    select.title = final ? 'Pesanan sudah final, status tidak bisa diubah lagi.' : '';
+    select.setAttribute(
+      'aria-label',
+      `Status pesanan ${order.order_code ?? ''}${final ? ' (sudah final)' : ''}`
+    );
     row.querySelector('[data-status-label]')?.setAttribute('for', select.id);
 
     const nextButton = row.querySelector('[data-next]');
