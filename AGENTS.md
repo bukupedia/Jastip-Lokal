@@ -8,10 +8,19 @@ Tailwind and Font Awesome via CDN.
 - Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
 - Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
 - Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.9.0** —
-  verified 2026-11-30: `products.description` exists with `products_desc_chk`;
-  all six seed products carry descriptions; a whitespace-only description is
-  saved as `NULL` and its storefront panel disappears; a `<img onerror>` payload
-  in a description renders as literal text. Earlier in 0.7.1:
+  verified 2026-11-30: `orders.payment_scheme` exists and anon reads of
+  `orders` fail with 42501 (RLS intact); `submit_jastip_order` stored a DP order
+  (38 000 → 19 000 due) and a FULL order (42 000 → 42 000 due, 0 balance) while
+  `trip_settings.dp_percentage` stayed 50 and the FULL result reported 100, so
+  the server constant governs; `payment_scheme: 'HALF'` returned
+  `22023/VALIDATION_ERROR`; a payload without the key still defaulted to DP; a
+  tampered `price` in the payload was ignored; live storefront quoted both
+  options for a Rp 55 000 cart and toggling swapped the summary between
+  27 500/27 500 and 55 000/0; a FULL checkout end-to-end produced
+  `JL261130-656D04` with a scheme-aware wa.me message. Earlier in 0.8.0:
+  `products.description` with `products_desc_chk`; whitespace saves as `NULL`
+  and hides the panel; an `<img onerror>` payload renders as literal text.
+  Earlier in 0.7.1:
   `pending_dp_expiry_minutes = 120`; `release_expired_orders()`
   answers 200 for anon and released a live order at its deadline; `is_admin()`,
   `grant_admin()` and the `admins` table all answer 42501 for anon;
