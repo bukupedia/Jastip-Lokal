@@ -366,6 +366,14 @@ chip sits next to a "Salin kode" button (`#success-copy`) — the clipboard API 
 https, `execCommand('copy')` from a throwaway textarea otherwise, and if both
 fail the toast prints the code so it can still be copied by hand.
 
+The success panel scrolls as one block but its action block (WhatsApp link,
+note, "Selesai") is `sticky bottom-0` with an opaque `bg-white` and a `-mx-5`
+bleed. Sticky, not fixed or a split flex footer: on a tall viewport it sits right
+under the copy with no dead space, and on a short one it stays pinned to the
+bottom while the totals scroll underneath. Measured at 375×400 the panel scrolls
+(512px of content in 331px) while the code chip and both buttons are on screen
+without scrolling.
+
 ### Gotcha: `hidden` + `flex` on the drawer steps
 
 `setCartStep()` only toggles `hidden`. Each step panel therefore carries `flex`
