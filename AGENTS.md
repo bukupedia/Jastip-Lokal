@@ -7,8 +7,12 @@ Tailwind and Font Awesome via CDN.
 
 - Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
 - Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
-- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.7.1** —
-  verified 2026-11-30: `pending_dp_expiry_minutes = 120`; `release_expired_orders()`
+- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.8.0** —
+  verified 2026-11-30: `products.description` exists with `products_desc_chk`;
+  all six seed products carry descriptions; a whitespace-only description is
+  saved as `NULL` and its storefront panel disappears; a `<img onerror>` payload
+  in a description renders as literal text. Earlier in 0.7.1:
+  `pending_dp_expiry_minutes = 120`; `release_expired_orders()`
   answers 200 for anon and released a live order at its deadline; `is_admin()`,
   `grant_admin()` and the `admins` table all answer 42501 for anon;
   `apply_order_status()` answers 42501; operator login on the live panel reaches
