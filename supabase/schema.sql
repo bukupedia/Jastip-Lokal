@@ -43,6 +43,12 @@ create table if not exists public.trip_settings (
   constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80)
 );
 
+-- Deprecated in 0.9.0: buyers choose 50% DP or 100% full, and the percentage is
+-- a constant inside submit_jastip_order(). The column stays so historical rows
+-- and older clients keep working; nothing prices from it any more.
+comment on column public.trip_settings.dp_percentage is
+  'Deprecated 0.9.0 — not read by pricing. Payment options are fixed at 50% DP or 100% full.';
+
 -- Existing deployments: `create table if not exists` never adds columns.
 alter table public.trip_settings
   add column if not exists pending_dp_expiry_minutes int not null default 120;
@@ -104,14 +110,26 @@ create table if not exists public.orders (
   total_amount      bigint      not null default 0,
   dp_amount         bigint      not null default 0,
   remaining_amount  bigint      not null default 0,
+  payment_scheme    text        not null default 'DP',
   status            text        not null default 'PENDING_DP',
   created_at        timestamptz not null default now(),
   updated_at        timestamptz not null default now(),
   constraint orders_code_len_chk  check (length(order_code) between 6 and 40),
   constraint orders_amounts_chk   check (total_amount >= 0 and dp_amount >= 0 and remaining_amount >= 0),
   constraint orders_amount_sum_chk check (dp_amount + remaining_amount = total_amount),
+  constraint orders_scheme_chk    check (payment_scheme in ('DP', 'FULL')),
   constraint orders_status_chk    check (status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
 );
+
+-- Existing deployments: `create table if not exists` never adds columns. Every
+-- order placed before 0.9.0 was a DP order, so 'DP' is the correct backfill.
+alter table public.orders add column if not exists payment_scheme text not null default 'DP';
+alter table public.orders drop constraint if exists orders_scheme_chk;
+alter table public.orders add constraint orders_scheme_chk
+  check (payment_scheme in ('DP', 'FULL'));
+
+comment on column public.orders.payment_scheme is
+  'DP = 50% deposit now, balance on delivery; FULL = paid in full up front (dp_amount = total, remaining_amount = 0).';
 
 create index if not exists orders_status_idx     on public.orders (status);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
@@ -408,13 +426,18 @@ grant select on table public.orders, public.order_items, public.order_events to 
 --        "customer_wa":      "08123456789",
 --        "shipping_address": "Jl. Merdeka No. 1, Jakarta Pusat",
 --        "courier":          "JNE REG",
+--        "payment_scheme":   "DP" | "FULL",   -- optional, defaults to "DP"
 --        "items": [
 --          { "product_id": "<uuid>", "quantity": 2, "notes": "yang pedas" }
 --        ]
 --      }
 --
+--    Buyers get exactly two payment options: 50% DP or 100% full. The percentage
+--    is a server constant, never read from trip_settings (deprecated) or the
+--    client, so a tampered payload cannot buy on a 10% deposit.
+--
 --    Returns: { order_id, order_code, customer_name, total_amount, dp_amount,
---               dp_percentage, remaining_amount, status }
+--               dp_percentage, remaining_amount, payment_scheme, status }
 --
 --    Error codes (supabase-js exposes error.code / error.hint):
 --      22023  VALIDATION_ERROR     invalid payload
@@ -434,8 +457,11 @@ as $fn$
 declare
   c_max_items constant int := 50;
   c_max_qty   constant int := 999;
+  c_dp_pct    constant int := 50;
 
   v_settings   public.trip_settings;
+  v_scheme     text;
+  v_pct        int;
   v_name       text;
   v_wa         text;
   v_address    text;
@@ -490,6 +516,15 @@ begin
     raise exception 'Kurir wajib dipilih.'
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
+
+  -- Two payment options only. A missing key falls back to "DP" so a client
+  -- cached before 0.9.0 keeps working; anything else is rejected outright.
+  v_scheme := upper(btrim(coalesce(payload ->> 'payment_scheme', 'DP')));
+  if v_scheme not in ('DP', 'FULL') then
+    raise exception 'Metode pembayaran tidak dikenal.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+  v_pct := case when v_scheme = 'FULL' then 100 else c_dp_pct end;
 
   v_items := payload -> 'items';
   if v_items is null or jsonb_typeof(v_items) <> 'array' or jsonb_array_length(v_items) = 0 then
@@ -591,11 +626,13 @@ begin
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
 
-  -- Whole-rupiah arithmetic only. The DP is rounded UP to the nearest Rp 100
-  -- (never under-pay) and capped at the total; js/config.js calcDp() mirrors
-  -- this exactly so the quoted DP equals the stored DP.
+  -- Whole-rupiah arithmetic only. 50% DP is rounded UP to the nearest Rp 100
+  -- (never under-pay) and capped at the total; 100% is simply the total, and the
+  -- cap absorbs the rounding of a total that is not a multiple of 100.
+  -- js/config.js calcAmountDue() mirrors this exactly so the quoted amount
+  -- equals the stored one.
   v_dp := least(
-            (ceil((v_total * v_settings.dp_percentage)::numeric / 10000) * 100)::bigint,
+            (ceil((v_total * v_pct)::numeric / 10000) * 100)::bigint,
             v_total
           );
   v_remaining := v_total - v_dp;
@@ -611,10 +648,10 @@ begin
     begin
       insert into public.orders (
         id, order_code, customer_name, customer_wa, shipping_address, courier,
-        total_amount, dp_amount, remaining_amount, status
+        total_amount, dp_amount, remaining_amount, payment_scheme, status
       ) values (
         v_order_id, v_order_code, v_name, v_wa, v_address, v_courier,
-        v_total, v_dp, v_remaining, 'PENDING_DP'
+        v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP'
       );
       exit;
     exception when unique_violation then
@@ -661,8 +698,9 @@ begin
     'customer_name',    v_name,
     'total_amount',     v_total,
     'dp_amount',        v_dp,
-    'dp_percentage',    v_settings.dp_percentage,
+    'dp_percentage',    v_pct,
     'remaining_amount', v_remaining,
+    'payment_scheme',   v_scheme,
     'status',           'PENDING_DP'
   );
 

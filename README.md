@@ -91,14 +91,19 @@ python3 -m http.server 8000
 
 ## How ordering works
 
-The storefront posts `{ product_id, quantity, notes }` to the
-`submit_jastip_order()` RPC. Prices, jastip fees, quotas and the DP are resolved
-server-side inside one transaction, so a tampered client cannot change what it
-pays or oversell a product. The customer then gets a `wa.me` link with the order
-code, DP and remaining balance pre-filled.
+The storefront posts `{ product_id, quantity, notes, payment_scheme }` to the
+`submit_jastip_order()` RPC. Prices, jastip fees, quotas and the amount due are
+resolved server-side inside one transaction, so a tampered client cannot change
+what it pays or oversell a product. The customer then gets a `wa.me` link with
+the order code and the amount due pre-filled.
+
+Buyers pick one of exactly two payment options at checkout: **DP 50%** or
+**lunas 100%**. The percentage is a constant inside the RPC, not a setting —
+`payment_scheme` is the only thing the client sends, and any value other than
+`DP` or `FULL` is rejected with `VALIDATION_ERROR`.
 
 Stock is reserved the moment an order is created, so an abandoned cart holds it.
-Each order therefore has a payment window (`Batas bayar DP`, default 120
+Each order therefore has a payment window (`Batas waktu pembayaran`, default 120
 minutes): once it passes, the order is cancelled automatically and its stock
 returns to the catalogue. The storefront triggers that tidy-up on load, before
 it reads the catalogue, so a burst of unpaid orders cannot leave a product
@@ -106,14 +111,18 @@ showing "Stok habis". Set the window to `0` to keep orders open indefinitely.
 
 ## Admin workflow
 
-1. **Trip** — destination city, DP percentage, DP payment window, PO close date,
-   ETA, admin WhatsApp, open/closed switch. Closing PO disables ordering in the
-   storefront; the payment window controls when unpaid orders expire.
+1. **Trip** — destination city, payment window, PO close date, ETA, admin
+   WhatsApp, open/closed switch. Closing PO disables ordering in the storefront;
+   the payment window controls when unpaid orders expire. The DP percentage is
+   not editable: it is fixed at 50%, and buyers choose between that and paying
+   in full.
 2. **Produk** — add or edit products; set quota to `0` to hide a product from the
    store while keeping past orders intact. Products already referenced by an
    order cannot be deleted (foreign key) — retire them via quota instead.
    An optional description (500 characters) shows up in the storefront as a
    collapsible "Detail produk" panel on the product card.
 3. **Pesanan** — advance an order through
-   `Menunggu DP → DP Dikonfirmasi → Barang Dibeli → Dikirim → Selesai`
-   (or cancel it), then message the customer with one click.
+   `Menunggu Pembayaran → Lunas → Barang Dibeli → Dikirim → Selesai`
+   (or cancel it), then message the customer with one click. DP orders show the
+   same steps as `Menunggu DP → DP Dikonfirmasi`; only the labels differ, the
+   stored status is identical.

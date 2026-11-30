@@ -7,7 +7,7 @@ Tailwind and Font Awesome via CDN.
 
 - Storefront: <https://bukupedia.github.io/Jastip-Lokal/>
 - Admin: <https://bukupedia.github.io/Jastip-Lokal/admin.html>
-- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.8.0** —
+- Supabase project: `jnqpvvftuodmtgdtxooq` (schema applied, **v0.9.0** —
   verified 2026-11-30: `products.description` exists with `products_desc_chk`;
   all six seed products carry descriptions; a whitespace-only description is
   saved as `NULL` and its storefront panel disappears; a `<img onerror>` payload
@@ -118,16 +118,43 @@ const { data, error } = await supabase.rpc('submit_jastip_order', {
     customer_wa: '08123456789',        // normalised to 62… server-side
     shipping_address: 'Jl. Merdeka No. 1, Jakarta Pusat',
     courier: 'JNE REG',
+    payment_scheme: 'DP',      // 'DP' (50%) | 'FULL' (100%); omitted -> 'DP'
     items: [{ product_id: '<uuid>', quantity: 2, notes: 'yang pedas' }]
   }
 });
 ```
 
 Returns `{ order_id, order_code, customer_name, total_amount, dp_amount,
-dp_percentage, remaining_amount, status }`.
+dp_percentage, remaining_amount, payment_scheme, status }`.
 
 Client-supplied prices are ignored. Duplicate `product_id` in one payload is
 rejected — merge quantities in the cart before submitting.
+
+### Payment options are fixed (0.9.0)
+
+Buyers get exactly two options, and the server decides both amounts:
+
+| `payment_scheme` | amount due (`dp_amount`)   | `remaining_amount` |
+|------------------|----------------------------|--------------------|
+| `DP` (default)   | 50%, rounded up to Rp 100  | total − due        |
+| `FULL`           | 100% (the total)           | 0                  |
+
+The percentage is the constant `c_dp_pct` inside `submit_jastip_order()`. Do not
+reintroduce a configurable percentage: `trip_settings.dp_percentage` still
+exists but is deprecated and unread, and the admin form no longer sends it. The
+`orders_amount_sum_chk` invariant (`dp_amount + remaining_amount = total_amount`)
+holds for both schemes, which is why a full payment stores `dp_amount = total`
+rather than a zero deposit.
+
+`orders.payment_scheme` drives presentation only: `statusLabel()` in
+`js/admin.js` shows "Menunggu Pembayaran"/"Lunas" for `FULL` and keeps
+"Menunggu DP"/"DP Dikonfirmasi" for `DP`. The stored status enum is shared, so
+never add scheme-specific status values — that would break `orders_status_chk`
+and the workflow arrays.
+
+**Deploy order matters.** `js/admin.js` selects `payment_scheme` from `orders`,
+so running the new frontend against an unmigrated database fails with `42703`
+and the orders panel stays empty. Apply the SQL first, then deploy.
 
 Error mapping (`error.code` / `error.hint`):
 
@@ -372,8 +399,8 @@ with the count of `PENDING_DP` orders.
 - Numeric inputs are read as trimmed strings first. `Number('')` is `0`, so an
   empty price/quota field would otherwise save as a zero — the raw string is
   checked for emptiness before the numeric range check.
-- `dp_percentage` is `Math.trunc()`ed and clamped to 0–100; `close_date` is
-  converted with `new Date(value).toISOString()` and rejected when `NaN`.
+- The trip form no longer sends `dp_percentage`; `close_date` is converted with
+  `new Date(value).toISOString()` and rejected when `NaN`.
 - Product delete uses a two-step inline confirm (`Hapus` → `Yakin?`, auto-reset
   after 4 s) instead of `window.confirm()`: a blocking native dialog cannot be
   styled, freezes mobile Safari, and silently no-ops in automated tests.

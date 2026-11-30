@@ -200,15 +200,17 @@
               </div>
 
               <div>
-                <label class="label" for="trip-dp">Uang muka (DP) %</label>
-                <input id="trip-dp" name="dp_percentage" type="number" min="0" max="100" step="1" inputmode="numeric" class="field" placeholder="50" />
-                <p class="mt-1 text-[11px] text-slate-500">0 = tanpa DP. Dibulatkan ke atas per Rp 100.</p>
+                <label class="label" for="trip-expiry">Batas waktu pembayaran (menit)</label>
+                <input id="trip-expiry" name="pending_dp_expiry_minutes" type="number" min="0" max="20160" step="1" inputmode="numeric" class="field" placeholder="120" />
+                <p class="mt-1 text-[11px] text-slate-500">Pesanan yang belum dibayar (DP maupun lunas) otomatis dibatalkan dan stoknya dilepas. 0 = tidak pernah.</p>
               </div>
 
-              <div>
-                <label class="label" for="trip-expiry">Batas bayar DP (menit)</label>
-                <input id="trip-expiry" name="pending_dp_expiry_minutes" type="number" min="0" max="20160" step="1" inputmode="numeric" class="field" placeholder="120" />
-                <p class="mt-1 text-[11px] text-slate-500">Pesanan yang belum dibayar DP otomatis dibatalkan dan stoknya dilepas. 0 = tidak pernah.</p>
+              <div class="sm:col-span-2 rounded-xl bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
+                <p class="text-[11px] leading-relaxed text-slate-600">
+                  <i class="fa-solid fa-lock mr-1 text-slate-400" aria-hidden="true"></i>
+                  Metode pembayaran pembeli tetap: <span class="font-bold text-slate-800">DP 50%</span> atau
+                  <span class="font-bold text-slate-800">lunas 100%</span>. Persentase tidak bisa diubah dari panel.
+                </p>
               </div>
 
               <div>
@@ -339,7 +341,7 @@
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 class="text-base font-extrabold text-slate-900">Pesanan Masuk</h2>
-                <p class="mt-0.5 text-xs text-slate-500">Alur: Menunggu DP → DP Dikonfirmasi → Barang Dibeli → Dikirim → Selesai.</p>
+                <p class="mt-0.5 text-xs text-slate-500">Alur: Menunggu Pembayaran → Lunas → Barang Dibeli → Dikirim → Selesai. Pesanan DP memakai label Menunggu DP dan DP Dikonfirmasi.</p>
               </div>
               <button id="orders-refresh" type="button" class="btn-ghost">
                 <i class="fa-solid fa-rotate" aria-hidden="true"></i> Muat ulang

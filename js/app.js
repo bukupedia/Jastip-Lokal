@@ -146,6 +146,7 @@ const Store = (() => {
     category: 'all',
     search: '',
     cart: readCart(),
+    paymentScheme: PAYMENT.DP,
   };
 
   function readCart() {
@@ -337,6 +338,9 @@ const Store = (() => {
   const clearCart = () => {
     if (state.cart.length === 0) return;
     state.cart = [];
+    // A finished cart takes its payment choice with it, so the next order
+    // starts on the default option rather than silently reusing the last one.
+    state.paymentScheme = PAYMENT.DP;
     writeCart();
     notify();
   };
@@ -369,9 +373,13 @@ const Store = (() => {
     const productSubtotal = lines.reduce((sum, line) => sum + line.productTotal, 0);
     const totalFees = lines.reduce((sum, line) => sum + line.feeTotal, 0);
     const grandTotal = productSubtotal + totalFees;
-    const dpPct = clampInt(state.trip?.dp_percentage ?? 50, 0, 100);
-    // Same rounding as submit_jastip_order(): up to the nearest Rp 100.
-    const dp = calcDp(grandTotal, dpPct);
+
+    // Two options only, and the server re-derives both: 50% DP or 100% full.
+    const scheme = state.paymentScheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+    // The cart previews the DP path (the smallest amount you can pay today);
+    // the checkout summary shows whichever option is selected.
+    const dpPreview = calcDp(grandTotal, PAYMENT.DP_PERCENTAGE);
+    const due = calcAmountDue(grandTotal, scheme);
 
     return {
       lines,
@@ -379,11 +387,22 @@ const Store = (() => {
       totalFees,
       grandTotal,
       subtotal: grandTotal,
-      dpPct,
-      dp,
-      remaining: grandTotal - dp,
+      scheme,
+      dpPreview,
+      dpPreviewRemaining: grandTotal - dpPreview,
+      due,
+      remaining: grandTotal - due,
       count: lines.reduce((sum, line) => sum + line.qty, 0),
     };
+  };
+
+  /** Anything other than FULL falls back to DP, so the state can never hold a
+   *  third payment option even if a caller passes one. */
+  const setPaymentScheme = (scheme) => {
+    const next = scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+    if (state.paymentScheme === next) return;
+    state.paymentScheme = next;
+    notify();
   };
 
   return {
@@ -400,6 +419,7 @@ const Store = (() => {
     removeFromCart,
     clearCart,
     pruneCart,
+    setPaymentScheme,
     getCartSummary,
   };
 })();
@@ -427,11 +447,12 @@ const UI = (() => {
       'cart-button', 'cart-count', 'cart-backdrop', 'cart-drawer', 'cart-title-text',
       'cart-title-count', 'cart-step-cart', 'cart-step-checkout', 'cart-step-success',
       'cart-items', 'cart-empty', 'cart-footer', 'cart-product-subtotal', 'cart-fees',
-      'cart-grand-total', 'cart-dp', 'cart-dp-pct', 'cart-remaining', 'cart-checkout',
+      'cart-grand-total', 'cart-dp', 'cart-remaining', 'cart-checkout',
       'cart-checkout-note', 'cart-clear',
-      'co-total', 'co-dp', 'co-dp-pct', 'co-remaining', 'co-name', 'co-wa', 'co-address',
+      'co-total', 'co-due', 'co-remaining', 'pay-dp', 'pay-full', 'pay-dp-amount',
+      'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
-      'success-code', 'success-total', 'success-dp', 'success-remaining', 'success-wa',
+      'success-code', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-deadline', 'success-deadline-text',
       'success-wa-note', 'success-close', 'toast-region',
     ];
@@ -464,8 +485,7 @@ const UI = (() => {
     els.tripCountdown.textContent = trip?.close_date ? formatRelativeDays(trip.close_date) : '';
     els.tripArrival.textContent = String(trip?.arrival_estimate ?? '').trim() || 'Belum ditentukan';
 
-    const dpPct = clampInt(trip?.dp_percentage ?? 50, 0, 100);
-    els.tripDp.textContent = dpPct === 0 ? 'Tanpa uang muka' : `Hanya DP ${dpPct}%`;
+    els.tripDp.textContent = `DP ${PAYMENT.DP_PERCENTAGE}% atau lunas`;
 
     const showNote = !trip || !open;
     els.tripNote.classList.toggle('hidden', !showNote);
@@ -712,9 +732,8 @@ const UI = (() => {
     els.cartProductSubtotal.textContent = formatRupiah(summary.productSubtotal);
     els.cartFees.textContent = formatRupiah(summary.totalFees);
     els.cartGrandTotal.textContent = formatRupiah(summary.grandTotal);
-    els.cartDpPct.textContent = String(summary.dpPct);
-    els.cartDp.textContent = formatRupiah(summary.dp);
-    els.cartRemaining.textContent = formatRupiah(summary.remaining);
+    els.cartDp.textContent = formatRupiah(summary.dpPreview);
+    els.cartRemaining.textContent = formatRupiah(summary.dpPreviewRemaining);
     setCartBadge(summary.count);
 
     if (els.cartCheckout) els.cartCheckout.disabled = !hasItems || !tripOpen;
@@ -723,7 +742,7 @@ const UI = (() => {
         ? ''
         : !tripOpen
           ? 'PO sudah ditutup. Pesanan baru tidak bisa dibuat.'
-          : 'Harga, kuota, dan DP dihitung ulang oleh server saat pesanan dibuat.';
+          : 'Pilih DP 50% atau lunas di langkah berikutnya. Harga dan kuota dihitung ulang oleh server.';
     }
 
     const onSuccess = Boolean(els.cartStepSuccess) && !els.cartStepSuccess.classList.contains('hidden');
@@ -732,9 +751,13 @@ const UI = (() => {
 
   const renderCheckoutSummary = (summary) => {
     if (els.coTotal) els.coTotal.textContent = formatRupiah(summary.grandTotal);
-    if (els.coDpPct) els.coDpPct.textContent = String(summary.dpPct);
-    if (els.coDp) els.coDp.textContent = formatRupiah(summary.dp);
+    if (els.coDue) els.coDue.textContent = formatRupiah(summary.due);
     if (els.coRemaining) els.coRemaining.textContent = formatRupiah(summary.remaining);
+    if (els.payDpAmount) els.payDpAmount.textContent = formatRupiah(summary.dpPreview);
+    if (els.payDpRemaining) els.payDpRemaining.textContent = formatRupiah(summary.dpPreviewRemaining);
+    if (els.payFullAmount) els.payFullAmount.textContent = formatRupiah(summary.grandTotal);
+    if (els.payDp) els.payDp.checked = summary.scheme === PAYMENT.DP;
+    if (els.payFull) els.payFull.checked = summary.scheme === PAYMENT.FULL;
   };
 
   const setCheckoutPending = (pending) => {
@@ -765,9 +788,10 @@ const UI = (() => {
 
   const buildOrderConfirmationLink = (digits, order, trip) => {
     const city = String(trip?.destination_city ?? '').trim();
+    const isFull = order.scheme === PAYMENT.FULL;
     const header = city
-      ? `Halo Admin Jastip Lokal (${city}), saya sudah membuat pesanan dan ingin konfirmasi DP.`
-      : 'Halo Admin Jastip Lokal, saya sudah membuat pesanan dan ingin konfirmasi DP.';
+      ? `Halo Admin Jastip Lokal (${city}), saya sudah membuat pesanan dan ingin konfirmasi pembayaran.`
+      : 'Halo Admin Jastip Lokal, saya sudah membuat pesanan dan ingin konfirmasi pembayaran.';
 
     const rows = order.items.map((item, index) => {
       const parts = [
@@ -778,6 +802,17 @@ const UI = (() => {
       if (item.notes) parts.push(`   Catatan: ${item.notes}`);
       return parts.join('\n');
     });
+
+    const paymentLines = isFull
+      ? [`Lunas 100%: ${formatRupiah(order.due)}`, 'Sisa pelunasan: Rp 0']
+      : [
+          `DP ${PAYMENT.DP_PERCENTAGE}%: ${formatRupiah(order.due)}`,
+          `Sisa pelunasan: ${formatRupiah(order.remaining)}`,
+        ];
+
+    const closing = isFull
+      ? `Saya akan transfer LUNAS sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`
+      : `Saya akan transfer DP sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`;
 
     const message = [
       header,
@@ -790,10 +825,9 @@ const UI = (() => {
       ...rows,
       '',
       `Grand total: ${formatRupiah(order.total)}`,
-      `DP ${order.dpPct}%: ${formatRupiah(order.dp)}`,
-      `Sisa pelunasan: ${formatRupiah(order.remaining)}`,
+      ...paymentLines,
       '',
-      `Saya akan transfer DP sebesar ${formatRupiah(order.dp)} dan mengirim bukti transfernya. Terima kasih.`,
+      closing,
     ].join('\n');
 
     return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
@@ -802,7 +836,7 @@ const UI = (() => {
   const renderSuccess = (order, trip) => {
     if (els.successCode) els.successCode.textContent = order.code || '—';
     if (els.successTotal) els.successTotal.textContent = formatRupiah(order.total);
-    if (els.successDp) els.successDp.textContent = formatRupiah(order.dp);
+    if (els.successDue) els.successDue.textContent = formatRupiah(order.due);
     if (els.successRemaining) els.successRemaining.textContent = formatRupiah(order.remaining);
 
     const digits = normalizePhoneId(trip?.admin_whatsapp);
@@ -812,8 +846,9 @@ const UI = (() => {
     if (els.successDeadline) {
       els.successDeadline.classList.toggle('hidden', windowMinutes <= 0);
       if (els.successDeadlineText && windowMinutes > 0) {
+        const verb = order.scheme === PAYMENT.FULL ? 'Menyelesaikan pembayaran' : 'Membayar DP';
         els.successDeadlineText.textContent =
-          `Bayar DP dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stoknya dilepas.`;
+          `${verb} dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stoknya dilepas.`;
       }
     }
 
@@ -1125,6 +1160,7 @@ const App = (() => {
         customer_wa: form.values.wa,
         shipping_address: form.values.address,
         courier: form.values.courier,
+        payment_scheme: summary.scheme,
         items: summary.lines.map((line) => ({
           product_id: line.product.id,
           quantity: line.qty,
@@ -1135,9 +1171,9 @@ const App = (() => {
       const order = {
         code: String(result?.order_code ?? '').trim(),
         total: Math.max(0, Math.trunc(Number(result?.total_amount) || 0)),
-        dp: Math.max(0, Math.trunc(Number(result?.dp_amount) || 0)),
+        due: Math.max(0, Math.trunc(Number(result?.dp_amount) || 0)),
         remaining: Math.max(0, Math.trunc(Number(result?.remaining_amount) || 0)),
-        dpPct: clampInt(result?.dp_percentage ?? summary.dpPct, 0, 100),
+        scheme: result?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP,
         customerName: String(result?.customer_name ?? form.values.name).trim(),
         courier: form.values.courier,
         items,
@@ -1249,6 +1285,16 @@ const App = (() => {
     // checkout flow
     els.cartStepCheckout?.addEventListener('input', () => UI.clearCheckoutError());
     els.cartCheckout?.addEventListener('click', goToCheckout);
+
+    // payment choice — two options only; re-render the amounts it changes
+    [els.payDp, els.payFull].forEach((input) => {
+      input?.addEventListener('change', () => {
+        if (!input.checked) return;
+        Store.setPaymentScheme(input.value);
+        UI.renderCheckoutSummary(Store.getCartSummary());
+      });
+    });
+
     els.cartStepCheckout?.addEventListener('submit', handleCheckoutSubmit);
     els.checkoutBack?.addEventListener('click', () => {
       UI.clearCheckoutError();

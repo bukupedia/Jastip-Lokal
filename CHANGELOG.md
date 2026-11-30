@@ -7,6 +7,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.9.0] — 2026-12-01
+
+Checkout offers two ways to pay, and only two.
+
+### Added
+
+- `orders.payment_scheme` (`'DP'` or `'FULL'`, default `'DP'`, guarded by
+  `orders_scheme_chk`). Existing rows backfill to `'DP'`, which is what they
+  were, so no historical order changes meaning.
+- Checkout shows a payment choice with both amounts priced up front: **DP 50%**
+  (balance on delivery) or **lunas 100%**. The cost summary, the success screen
+  and the `wa.me` message all follow the selected option.
+
+### Changed
+
+- `submit_jastip_order()` prices the amount due from a server constant — 50% for
+  `DP`, 100% for `FULL` — instead of reading `trip_settings.dp_percentage`. A
+  tampered payload can no longer buy on a smaller deposit, and unknown schemes
+  are rejected with `VALIDATION_ERROR`. A payload without `payment_scheme`
+  defaults to `DP`, so a cached pre-0.9.0 client keeps working.
+- The admin trip form drops the DP percentage field; the panel states that the
+  option is fixed. `trip_settings.dp_percentage` is deprecated but kept, so
+  historical rows and older clients still read it.
+- Order status labels follow the scheme — a full-payment order reads
+  "Menunggu Pembayaran" and "Lunas" instead of the deposit wording. The stored
+  enum is unchanged, so both schemes share one workflow and one CHECK constraint.
+- `calcDp()` now mirrors the SQL expression literally
+  (`ceil(total * pct / 10000) * 100`). The old version truncated first and
+  disagreed with the server for totals under Rp 200.
+
 ## [0.8.0] — 2026-11-30
 
 Products can explain themselves.

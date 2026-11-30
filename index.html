@@ -66,6 +66,13 @@
     .product-details[open] .product-details__chevron { @apply rotate-180; }
     .product-details__body { @apply mt-1.5 whitespace-pre-line text-[11px] leading-relaxed text-slate-600; }
 
+    /* Payment choice: exactly two options, styled from the native radio state. */
+    .pay-option { @apply flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-white p-2.5 transition; }
+    .pay-option:hover { @apply border-brand-300; }
+    .pay-option:has(input:checked) { @apply border-brand-500 bg-brand-50 ring-1 ring-brand-500; }
+    .pay-option:has(input:focus-visible) { @apply outline outline-2 outline-offset-2 outline-brand-600; }
+    .pay-option__input { @apply mt-0.5 h-4 w-4 shrink-0 accent-brand-600; }
+
     .skeleton {
       @apply animate-pulse rounded-xl bg-slate-200/80;
     }
@@ -154,7 +161,7 @@
             <dd id="trip-arrival" class="mt-1 text-sm font-bold leading-snug">—</dd>
           </div>
           <div class="col-span-2 rounded-2xl bg-white/10 p-3 ring-1 ring-inset ring-white/15 sm:col-span-1">
-            <dt class="text-[10px] font-bold uppercase tracking-wider text-white/60">Uang Muka</dt>
+            <dt class="text-[10px] font-bold uppercase tracking-wider text-white/60">Pembayaran</dt>
             <dd id="trip-dp" class="mt-1 text-sm font-bold leading-snug">—</dd>
           </div>
         </dl>
@@ -230,7 +237,7 @@
   <footer class="border-t border-slate-200 bg-white">
     <div class="mx-auto max-w-6xl px-4 py-8 text-center text-xs text-slate-500 sm:px-6">
       <p class="font-semibold text-slate-700">Jastip Lokal Indonesia</p>
-      <p class="mt-1">Titip beli produk lokal langsung dari kota tujuan. Pembayaran DP, pelunasan setelah barang tiba.</p>
+      <p class="mt-1">Titip beli produk lokal langsung dari kota tujuan. Bayar DP 50% atau lunas di muka.</p>
     </div>
   </footer>
 
@@ -279,7 +286,7 @@
             <dd id="cart-grand-total" class="text-base font-extrabold text-slate-900">Rp 0</dd>
           </div>
           <div class="flex items-center justify-between">
-            <dt class="text-slate-500">DP <span id="cart-dp-pct">50</span>% (dibulatkan ke atas)</dt>
+            <dt class="text-slate-500">DP 50% (min.)</dt>
             <dd id="cart-dp" class="font-bold text-brand-700">Rp 0</dd>
           </div>
           <div class="flex items-center justify-between">
@@ -305,6 +312,36 @@
     <form id="cart-step-checkout" class="hidden min-h-0 flex-1 flex-col" novalidate>
       <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
 
+        <fieldset class="rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
+          <legend class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Metode pembayaran</legend>
+          <div class="mt-2 grid gap-2">
+            <label class="pay-option">
+              <input id="pay-dp" name="payment_scheme" type="radio" value="DP" class="pay-option__input" checked />
+              <span class="min-w-0">
+                <span class="flex items-baseline justify-between gap-2">
+                  <span class="text-sm font-bold text-slate-800">DP 50%</span>
+                  <span id="pay-dp-amount" class="text-sm font-extrabold text-brand-700">Rp 0</span>
+                </span>
+                <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">
+                  Bayar sekarang, sisa <span id="pay-dp-remaining" class="font-semibold text-slate-600">Rp 0</span> dilunasi setelah barang tiba.
+                </span>
+              </span>
+            </label>
+            <label class="pay-option">
+              <input id="pay-full" name="payment_scheme" type="radio" value="FULL" class="pay-option__input" />
+              <span class="min-w-0">
+                <span class="flex items-baseline justify-between gap-2">
+                  <span class="text-sm font-bold text-slate-800">Lunas 100%</span>
+                  <span id="pay-full-amount" class="text-sm font-extrabold text-brand-700">Rp 0</span>
+                </span>
+                <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">
+                  Bayar penuh sekarang, tidak ada sisa pembayaran.
+                </span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
         <div class="rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
           <p class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Ringkasan biaya</p>
           <dl class="mt-2 space-y-1 text-sm">
@@ -313,8 +350,8 @@
               <dd id="co-total" class="font-semibold text-slate-800">Rp 0</dd>
             </div>
             <div class="flex items-center justify-between">
-              <dt class="text-slate-500">DP <span id="co-dp-pct">50</span>%</dt>
-              <dd id="co-dp" class="font-bold text-brand-700">Rp 0</dd>
+              <dt class="text-slate-500">Dibayar sekarang</dt>
+              <dd id="co-due" class="font-bold text-brand-700">Rp 0</dd>
             </div>
             <div class="flex items-center justify-between">
               <dt class="text-slate-500">Sisa pelunasan</dt>
@@ -388,8 +425,8 @@
           <dd id="success-total" class="font-semibold text-slate-800">Rp 0</dd>
         </div>
         <div class="flex items-center justify-between">
-          <dt class="text-slate-500">DP yang harus dibayar</dt>
-          <dd id="success-dp" class="text-base font-extrabold text-brand-700">Rp 0</dd>
+          <dt class="text-slate-500">Dibayar sekarang</dt>
+          <dd id="success-due" class="text-base font-extrabold text-brand-700">Rp 0</dd>
         </div>
         <div class="flex items-center justify-between">
           <dt class="text-slate-500">Sisa pelunasan</dt>
@@ -398,7 +435,7 @@
       </dl>
 
       <p class="mt-4 text-xs leading-relaxed text-slate-500">
-        Transfer DP sesuai nominal di atas, lalu kirim bukti transfer ke admin lewat WhatsApp agar pesanan segera diproses.
+        Transfer sesuai nominal di atas, lalu kirim bukti transfer ke admin lewat WhatsApp agar pesanan segera diproses.
       </p>
 
       <p id="success-deadline"
@@ -409,7 +446,7 @@
       <a id="success-wa" href="#" target="_blank" rel="noopener noreferrer"
          class="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
         <i class="fa-brands fa-whatsapp text-base" aria-hidden="true"></i>
-        Konfirmasi DP via WhatsApp
+        Konfirmasi via WhatsApp
       </a>
       <p id="success-wa-note" class="mt-2 text-center text-[11px] leading-relaxed text-slate-500"></p>
 

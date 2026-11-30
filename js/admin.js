@@ -30,6 +30,22 @@ const ORDER_STATUS_LABELS = Object.freeze({
   CANCELLED: 'Dibatalkan',
 });
 
+/**
+ * A full-payment order has no deposit step, so its two payment statuses read
+ * differently. Only the wording changes — the stored enum stays the same, so no
+ * migration is needed and both schemes walk the same workflow.
+ * @param {string} status
+ * @param {string} scheme  'DP' | 'FULL'
+ * @returns {string}
+ */
+const statusLabel = (status, scheme) => {
+  if (scheme === 'FULL') {
+    if (status === 'PENDING_DP') return 'Menunggu Pembayaran';
+    if (status === 'DP_PAID') return 'Lunas';
+  }
+  return ORDER_STATUS_LABELS[status] ?? String(status ?? '');
+};
+
 /** Primary happy path shown by the "next step" button. */
 const ORDER_STATUS_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED']);
 
@@ -93,8 +109,10 @@ const AdminApi = (() => {
   };
 
   /* ------------------------------------------------------------------ trip */
+  // dp_percentage is deliberately absent: pricing is fixed at 50% DP or 100%
+  // full inside submit_jastip_order(), so the panel must not offer it.
   const TRIP_COLUMNS =
-    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp, ' +
+    'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp, ' +
     'pending_dp_expiry_minutes';
 
   const fetchTrip = async () => {
@@ -160,7 +178,7 @@ const AdminApi = (() => {
   /* ---------------------------------------------------------------- orders */
   const ORDER_SELECT =
     'id, order_code, customer_name, customer_wa, shipping_address, courier, total_amount, ' +
-    'dp_amount, remaining_amount, status, created_at, ' +
+    'dp_amount, remaining_amount, payment_scheme, status, created_at, ' +
     'order_items(id, product_id, quantity, notes, price_at_purchase, fee_at_purchase)';
 
   const fetchOrders = async () => {
@@ -251,7 +269,7 @@ const AdminUI = (() => {
       'login-form', 'login-email', 'login-password', 'login-toggle-password',
       'login-error', 'login-error-text', 'login-submit', 'login-submit-spinner', 'login-submit-label',
       'admin-app', 'admin-email', 'logout-button', 'orders-count', 'admin-main',
-      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-dp', 'trip-expiry', 'trip-close',
+      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close',
       'trip-arrival', 'trip-wa', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
@@ -337,7 +355,6 @@ const AdminUI = (() => {
   const fillTripForm = (trip) => {
     if (!trip) return;
     els.tripCity.value = String(trip.destination_city ?? '');
-    els.tripDp.value = String(clampInt(trip.dp_percentage ?? 50, 0, 100));
     els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 120, 0, 20160));
     els.tripClose.value = toLocalInput(trip.close_date);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
@@ -466,16 +483,21 @@ const AdminUI = (() => {
     const total = formatRupiah(order.total_amount);
     const dp = formatRupiah(order.dp_amount);
     const remaining = formatRupiah(order.remaining_amount);
+    const isFull = order.payment_scheme === 'FULL';
 
     let message;
     switch (order.status) {
       case 'PENDING_DP':
-        message = `Halo ${firstName}, pesanan ${code} sudah kami terima. Total ${total} dengan DP ${dp}. Mohon transfer DP lalu kirim bukti transfernya di chat ini ya. Terima kasih!`;
+        message = isFull
+          ? `Halo ${firstName}, pesanan ${code} sudah kami terima. Total ${total} dan kamu memilih LUNAS. Mohon transfer ${dp} lalu kirim bukti transfernya di chat ini ya. Terima kasih!`
+          : `Halo ${firstName}, pesanan ${code} sudah kami terima. Total ${total} dengan DP ${dp}. Mohon transfer DP lalu kirim bukti transfernya di chat ini ya. Terima kasih!`;
         break;
       case 'DP_PAID':
       case 'PURCHASED':
       case 'SHIPPED':
-        message = `Halo ${firstName}, update pesanan ${code}: barang sudah kami amankan. Sisa pelunasan ${remaining}. Mohon transfer sisa pembayaran lalu kirim buktinya di chat ini ya. Terima kasih!`;
+        message = isFull
+          ? `Halo ${firstName}, update pesanan ${code}: pembayaran lunas sudah kami terima dan barang sedang kami amankan. Terima kasih!`
+          : `Halo ${firstName}, update pesanan ${code}: barang sudah kami amankan. Sisa pelunasan ${remaining}. Mohon transfer sisa pembayaran lalu kirim buktinya di chat ini ya. Terima kasih!`;
         break;
       case 'COMPLETED':
         message = `Halo ${firstName}, pesanan ${code} sudah selesai. Terima kasih sudah titip beli di Jastip Lokal!`;
@@ -535,8 +557,13 @@ const AdminUI = (() => {
     });
     itemList.replaceChildren(fragment);
 
+    const scheme = order.payment_scheme === 'FULL' ? 'FULL' : 'DP';
+
     row.querySelector('[data-total]').textContent = `Total ${formatRupiah(order.total_amount)}`;
-    row.querySelector('[data-dp]').textContent = `DP ${formatRupiah(order.dp_amount)}`;
+    row.querySelector('[data-dp]').textContent =
+      scheme === 'FULL'
+        ? `Lunas ${formatRupiah(order.dp_amount)}`
+        : `DP ${formatRupiah(order.dp_amount)}`;
     row.querySelector('[data-remaining]').textContent = `Sisa ${formatRupiah(order.remaining_amount)}`;
 
     const select = row.querySelector('[data-status]');
@@ -545,7 +572,7 @@ const AdminUI = (() => {
       ...ORDER_STATUS_ORDER.map((value) => {
         const option = document.createElement('option');
         option.value = value;
-        option.textContent = ORDER_STATUS_LABELS[value] ?? value;
+        option.textContent = statusLabel(value, scheme);
         return option;
       })
     );
@@ -559,7 +586,7 @@ const AdminUI = (() => {
     const next = nextStatus(current);
     nextButton.dataset.next = next;
     nextButton.disabled = !next;
-    nextButton.textContent = next ? `${ORDER_STATUS_LABELS[next]} →` : '—';
+    nextButton.textContent = next ? `${statusLabel(next, scheme)} →` : '—';
     nextButton.title = next ? '' : 'Tidak ada langkah berikutnya';
 
     const contact = row.querySelector('[data-contact]');
@@ -577,7 +604,7 @@ const AdminUI = (() => {
       const pending = list.filter((order) => order.status === 'PENDING_DP').length;
       els.ordersCount.textContent = String(pending);
       els.ordersCount.classList.toggle('hidden', pending === 0);
-      els.ordersCount.title = `${pending} pesanan menunggu DP`;
+      els.ordersCount.title = `${pending} pesanan menunggu pembayaran`;
     }
 
     const fragment = document.createDocumentFragment();
@@ -892,7 +919,6 @@ const AdminApp = (() => {
   /* ------------------------------------------------------------------ trip */
   const readTripForm = () => {
     const city = String(els.tripCity.value ?? '').trim();
-    const dpRaw = String(els.tripDp.value ?? '').trim();
     const expiryRaw = String(els.tripExpiry.value ?? '').trim();
     const closeRaw = String(els.tripClose.value ?? '').trim();
     const arrival = String(els.tripArrival.value ?? '').trim();
@@ -900,10 +926,6 @@ const AdminApp = (() => {
 
     if (city.length < 1 || city.length > 80) {
       return { ok: false, message: 'Kota tujuan wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
-    }
-    const dp = Number(dpRaw);
-    if (!dpRaw || !Number.isFinite(dp) || dp < 0 || dp > 100) {
-      return { ok: false, message: 'DP harus angka bulat 0–100.', focus: els.tripDp };
     }
     const expiry = Number(expiryRaw);
     if (!expiryRaw || !Number.isInteger(expiry) || expiry < 0 || expiry > 20160) {
@@ -923,7 +945,6 @@ const AdminApp = (() => {
       ok: true,
       patch: {
         destination_city: city,
-        dp_percentage: Math.trunc(dp),
         pending_dp_expiry_minutes: expiry,
         close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
         arrival_estimate: arrival || null,
@@ -1131,7 +1152,9 @@ const AdminApp = (() => {
     if (!orderId || !status) return false;
     if (control) control.disabled = true;
 
-    const previous = AdminStore.get().orders.find((order) => order.id === orderId)?.status ?? '';
+    const order = AdminStore.get().orders.find((item) => item.id === orderId);
+    const previous = order?.status ?? '';
+    const scheme = order?.payment_scheme === 'FULL' ? 'FULL' : 'DP';
 
     try {
       const result = await AdminApi.setOrderStatus(orderId, status);
@@ -1145,7 +1168,7 @@ const AdminApp = (() => {
       if (result?.changed === false) {
         AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
       } else {
-        AdminUI.showToast(`Status diubah ke "${ORDER_STATUS_LABELS[nextStatusValue] ?? nextStatusValue}".`, 'success');
+        AdminUI.showToast(`Status diubah ke "${statusLabel(nextStatusValue, scheme)}".`, 'success');
       }
 
       if (previous === 'CANCELLED' || nextStatusValue === 'CANCELLED') refreshProductQuotas();

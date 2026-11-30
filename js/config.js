@@ -46,6 +46,16 @@ const COURIERS = Object.freeze([
 ]);
 
 /**
+ * Buyers get exactly two payment options. These values must match
+ * `orders.payment_scheme` and the constants inside submit_jastip_order().
+ */
+const PAYMENT = Object.freeze({
+  DP: 'DP',
+  FULL: 'FULL',
+  DP_PERCENTAGE: 50,
+});
+
+/**
  * True when the placeholders above have been replaced with real values.
  * @returns {boolean}
  */
@@ -218,9 +228,23 @@ function calcDp(total, dpPercentage) {
   const amount = Math.max(0, Math.trunc(Number(total) || 0));
   const pct = clampInt(dpPercentage, 0, 100);
   if (amount === 0 || pct === 0) return 0;
-  const raw = Math.trunc((amount * pct) / 100);
-  const rounded = Math.ceil(raw / 100) * 100;
+  // Same expression as submit_jastip_order(): ceil((total * pct) / 10000) * 100.
+  // Truncating first would disagree with the server for totals under Rp 200.
+  const rounded = Math.ceil((amount * pct) / 10000) * 100;
   return Math.min(rounded, amount);
+}
+
+/**
+ * Amount the customer pays up front: 50% for a DP order, everything for a full
+ * payment. Mirrors submit_jastip_order() so the quote equals the stored amount.
+ * @param {number} total
+ * @param {string} scheme  PAYMENT.DP or PAYMENT.FULL
+ * @returns {number}
+ */
+function calcAmountDue(total, scheme) {
+  const amount = Math.max(0, Math.trunc(Number(total) || 0));
+  if (scheme === PAYMENT.FULL) return amount;
+  return calcDp(amount, PAYMENT.DP_PERCENTAGE);
 }
 
 /**
