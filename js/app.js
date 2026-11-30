@@ -35,11 +35,13 @@ const ApiService = (() => {
     return client;
   };
 
+  // dp_percentage is retired: checkout prices from a server constant, so the
+  // storefront has no reason to read it.
   const TRIP_COLUMNS =
-    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, ' +
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
     'admin_whatsapp, pending_dp_expiry_minutes';
   const TRIP_COLUMNS_LEGACY =
-    'id, destination_city, is_open, close_date, arrival_estimate, dp_percentage, admin_whatsapp';
+    'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp';
 
   /**
    * A project that has not run the 0.6.0 migration rejects the whole select for
