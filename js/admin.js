@@ -1155,6 +1155,7 @@ const AdminApp = (() => {
     const order = AdminStore.get().orders.find((item) => item.id === orderId);
     const previous = order?.status ?? '';
     const scheme = order?.payment_scheme === 'FULL' ? 'FULL' : 'DP';
+    const releasesStock = previous !== 'CANCELLED' && status === 'CANCELLED';
 
     try {
       const result = await AdminApi.setOrderStatus(orderId, status);
@@ -1168,7 +1169,8 @@ const AdminApp = (() => {
       if (result?.changed === false) {
         AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
       } else {
-        AdminUI.showToast(`Status diubah ke "${statusLabel(nextStatusValue, scheme)}".`, 'success');
+        const note = releasesStock ? ' Stok sudah dikembalikan.' : '';
+        AdminUI.showToast(`Status diubah ke "${statusLabel(nextStatusValue, scheme)}".${note}`, 'success');
       }
 
       if (previous === 'CANCELLED' || nextStatusValue === 'CANCELLED') refreshProductQuotas();
@@ -1188,11 +1190,13 @@ const AdminApp = (() => {
     AdminUI.showOrdersError('');
 
     try {
-      const orders = await AdminApi.fetchOrders();
-      AdminStore.set({ orders });
-      AdminUI.showToast('Daftar pesanan dimuat ulang.', 'success');
+      // Cancelling an order moves stock, so a refresh has to bring the product
+      // list along; otherwise the quota column keeps showing pre-cancel numbers.
+      const [orders, products] = await Promise.all([AdminApi.fetchOrders(), AdminApi.fetchProducts()]);
+      AdminStore.set({ orders, products });
+      AdminUI.showToast('Pesanan dan stok dimuat ulang.', 'success');
     } catch (error) {
-      console.error('[Admin] refresh orders failed', error);
+      console.error('[Admin] refresh failed', error);
       AdminUI.showOrdersError(mapDbError(error));
     } finally {
       busy.orders = false;
