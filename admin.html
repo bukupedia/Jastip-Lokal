@@ -52,6 +52,11 @@
     .badge[data-state="low"]   { @apply bg-amber-50 text-amber-700; }
     .badge[data-state="empty"] { @apply bg-rose-50 text-rose-700; }
     .th    { @apply px-3 py-2 text-left text-[11px] font-bold uppercase tracking-wide text-slate-500; }
+
+    /* The status select only stages a choice now, so the row button has to read
+       as "save this" once the operator picks something other than the stored
+       status. Attribute selector, so it wins over the utility classes above. */
+    [data-next][data-pending="1"] { @apply border-brand-600 bg-brand-600 text-white hover:bg-brand-700; }
   </style>
 </head>
 

@@ -591,17 +591,37 @@ const AdminUI = (() => {
     );
     row.querySelector('[data-status-label]')?.setAttribute('for', select.id);
 
-    const nextButton = row.querySelector('[data-next]');
-    const next = nextStatus(current);
-    nextButton.dataset.next = next;
-    nextButton.disabled = !next;
-    nextButton.textContent = next ? `${statusLabel(next, scheme)} →` : '—';
-    nextButton.title = next ? '' : 'Tidak ada langkah berikutnya';
+    syncStatusAction(row, scheme);
 
     const contact = row.querySelector('[data-contact]');
     contact.href = buildContactLink(order, digits);
     contact.setAttribute('aria-label', `Hubungi ${order.customer_name ?? 'pembeli'} via WhatsApp`);
     return row;
+  };
+
+  /**
+   * Points a row's action button at the status that would be written: the
+   * select's choice once the operator picks one, otherwise the next step of the
+   * happy path. Nothing is written here — `applyStatus` only runs on a click.
+   */
+  const syncStatusAction = (row, scheme) => {
+    const select = row?.querySelector('[data-status]');
+    const button = row?.querySelector('[data-next]');
+    if (!select || !button) return;
+
+    const stored = select.dataset.previous ?? '';
+    const pending = select.value && select.value !== stored ? select.value : '';
+    const target = pending || nextStatus(stored);
+
+    button.dataset.next = target;
+    button.dataset.pending = pending ? '1' : '0';
+    button.disabled = !target;
+    button.textContent = target ? `${statusLabel(target, scheme)} →` : '—';
+    button.title = !target
+      ? 'Tidak ada langkah berikutnya'
+      : pending
+        ? 'Klik untuk menyimpan status pilihan.'
+        : '';
   };
 
   const renderOrders = (orders, products) => {
@@ -705,6 +725,7 @@ const AdminUI = (() => {
     setProductBusy,
     renderProducts,
     renderOrders,
+    syncStatusAction,
     showOrdersError,
     setOrdersBusy,
     clearSensitive,
@@ -1251,15 +1272,16 @@ const AdminApp = (() => {
       }
     });
 
+    // A native select fires `change` on every arrow key, so writing from here
+    // meant one stray keypress moved a live order. The select only stages a
+    // choice now; the row's action button is the only thing that writes.
     els.ordersBody?.addEventListener('change', (event) => {
       const select = event.target.closest('[data-status]');
       if (!select) return;
-      const orderId = select.closest('[data-id]')?.dataset.id;
-      const previous = select.dataset.previous ?? '';
-      if (!orderId || select.value === previous) return;
-      applyStatus(orderId, select.value, select).then((ok) => {
-        if (!ok) select.value = previous; // the write was rejected: show the stored value again
-      });
+      const row = select.closest('[data-id]');
+      if (!row) return;
+      const order = AdminStore.get().orders.find((item) => item.id === row.dataset.id);
+      AdminUI.syncStatusAction(row, order?.payment_scheme === 'FULL' ? 'FULL' : 'DP');
     });
 
     els.ordersBody?.addEventListener('click', (event) => {

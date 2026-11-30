@@ -7,6 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [Unreleased]
+
+### Fixed
+
+- The success screen pins its actions to the bottom of the drawer. On a 400px
+  viewport the WhatsApp button and "Selesai" sat below the payment breakdown and
+  the transfer instructions, so both were a scroll away on the one screen where
+  the buyer needs them. The action block is `sticky bottom-0` inside the panel
+  that scrolls, which also keeps it tight under the copy on a tall viewport.
+- The admin status `<select>` no longer writes on `change`. A native select fires
+  `change` on every arrow key, so one stray keypress moved a live order — a
+  test order went from "Menunggu DP" to "Dikirim" without a confirmation. The
+  select now stages a choice and the row's button, which turns solid while a
+  choice is pending, is the only thing that writes.
+
 ## [0.9.0] — 2026-12-01
 
 Checkout offers two ways to pay, and only two.

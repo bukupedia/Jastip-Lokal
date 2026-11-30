@@ -456,10 +456,18 @@ with the count of `PENDING_DP` orders.
 ### Order status updates
 
 `applyStatus(orderId, status, control)` returns a `Promise<boolean>` — `true`
-only when the database accepted the change. The `<select>` reverts on `false`
-and the "next step" button re-renders, so the UI can never show a status the
-server rejected. Valid values must mirror `ORDER_STATUS_ORDER`, which mirrors
-the `orders_status_chk` constraint.
+only when the database accepted the change. The row re-renders from the store on
+success, so the UI can never show a status the server rejected. Valid values must
+mirror `ORDER_STATUS_ORDER`, which mirrors the `orders_status_chk` constraint.
+
+The status `<select>` only stages a choice; the row's action button is the only
+thing that writes. Chromium fires `change` on every arrow key in a closed native
+select, so applying from the change handler meant one stray keypress moved a live
+order — PENDING_DP to SHIPPED on a single Down, observed in production data.
+`syncStatusAction(row, scheme)` re-points the button at whatever is staged
+(`data-next`), flips `data-pending` so it renders solid instead of tinted, and
+falls back to the next happy-path step when the staged value matches the stored
+one. Keep `applyStatus` out of the change handler; a test asserts it.
 
 Two arrays drive the panel: `ORDER_STATUS_ORDER` feeds the `<select>`, while
 `ORDER_STATUS_FLOW` is the happy path the "next step" button walks. Both must
@@ -467,10 +475,10 @@ list `SHIPPED`; dropping it from the flow silently skips "Dikirim" and jumps
 from "Barang Dibeli" to "Selesai" (fixed in 0.7.1).
 
 The panel never moves a finished order. `ORDER_STATUS_TERMINAL`
-(`COMPLETED`, `CANCELLED`) disables the status `<select>` for that row, because a
-stray click out of "Selesai" would re-reserve stock and reopen a closed payment
-trail. Reopening a final order is deliberately impossible from the UI; do it with
-SQL if it ever becomes necessary.
+(`COMPLETED`, `CANCELLED`) disables the status `<select>` for that row and leaves
+the action button disabled at "—", because a stray click out of "Selesai" would
+re-reserve stock and reopen a closed payment trail. Reopening a final order is
+deliberately impossible from the UI; do it with SQL if it ever becomes necessary.
 
 Cancelling moves stock, so the "Muat ulang" button fetches orders *and* products
 in one `Promise.all` — refreshing only the orders table left the quota column
