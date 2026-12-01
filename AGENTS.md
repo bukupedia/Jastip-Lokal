@@ -463,7 +463,13 @@ globals shared by `admin.js` and `cek.js`, so neither page can drift.
 
 `setCartStep()` only toggles `hidden`. Each step panel therefore carries `flex`
 in its base classes, so removing `hidden` restores the flex column — `.hidden`
-still wins over `.flex` because Tailwind emits it later. The checkout form
+still wins over `.flex` because Tailwind emits it later.
+
+That only holds for two utilities. `admin.html` and `cek.html` each carry
+`.hidden { display: none !important }`, because their custom block is emitted
+*after* the utilities: a `@apply`-ed `.btn-ghost` (inline-flex) beat `.hidden`
+outright, so the orders panel's Reset button showed up with no filter applied.
+Same trap, same guard, would have hit `cek.html`'s "Tanya admin" link. The checkout form
 shipped without `flex`, so it rendered as `display: block`: `flex-1` and
 `flex-col` went inert, the scroll body grew to its full 810 px, and the footer
 ("Buat Pesanan", "Kembali ke keranjang") landed at y≈879 in a 667 px viewport —
@@ -537,6 +543,31 @@ with the count of `PENDING_DP` orders.
 - `DELETE /products` on a product referenced by `order_items` returns `23503`.
   `mapDbError()` turns that into "set the quota to 0 instead", which is the
   supported way to retire a product without breaking order history.
+
+### Order list: one page at a time
+
+`AdminApi.fetchOrders({ status, search, page })` asks for `ORDER_PAGE_SIZE` (50)
+rows with `.range(from, to)` and `count: 'exact'`. Until 0.11.0 it pulled 200 rows
+with `.limit(200)` and said nothing, so order 201 did not exist as far as the
+panel was concerned.
+
+- Status filter: `eq('status', …)`. Search: one `or()` over `order_code`,
+  `customer_name`, `customer_wa`.
+- The term passes through `sanitizeFilterTerm()` (`config.js`). PostgREST's
+  `or()` is a comma-separated mini-language: a comma, paren or quote typed into
+  the box would shift the filter or 400 the request, and `* % _` are ILIKE
+  wildcards. Apostrophes survive — `Ma'ruf` is a real name here.
+- Numbers are stored as `62…`, so a `08…` search is re-tried without its leading
+  zeros. Without that, the most natural way to type a phone number never matched.
+- The pending badge is a separate `head: true` count of `PENDING_DP`. Counting
+  the loaded rows stopped meaning anything once a page became a slice.
+- A status change updates the page in place (`applyStatusLocally`). When a status
+  filter is on and the row no longer matches, it leaves the list and both totals
+  follow; otherwise the panel would show a "menunggu bayar" row under that very
+  filter until the next reload.
+- A page can fall off the end after a filter change or a cancellation;
+  `loadOrders()` steps back one page once instead of showing an empty list under
+  "Halaman 4 dari 2".
 
 ### Order status updates
 

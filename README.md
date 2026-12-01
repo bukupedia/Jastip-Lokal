@@ -146,3 +146,8 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    (or cancel it), then message the customer with one click. DP orders show the
    same steps as `Menunggu DP → DP Dikonfirmasi`; only the labels differ, the
    stored status is identical.
+   The list pages 50 at a time and says where you are ("Menampilkan 51–100 dari
+   123 pesanan"), so nothing disappears after the first screenful. Filter by
+   status, or search a code, a name or a WhatsApp number — `0895…` finds a row
+   stored as `62895…`. The number on the Pesanan tab is every order still waiting
+   for payment, not just the ones on screen.

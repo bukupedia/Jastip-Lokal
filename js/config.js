@@ -3,8 +3,9 @@
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose,
- * ORDER_STATUS_LABELS, statusLabel, statusHint,
- * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce.
+ * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, statusLabel, statusHint,
+ * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
+ * sanitizeFilterTerm, pageBounds.
  * ==========================================================================*/
 
 'use strict';
@@ -316,6 +317,16 @@ const statusLabel = (status, scheme) => {
   return ORDER_STATUS_LABELS[status] ?? String(status ?? '');
 };
 
+/** Neutral wording, for controls that list both schemes at once. */
+const ORDER_STATUS_SHORT = Object.freeze({
+  PENDING_DP: 'Menunggu bayar',
+  DP_PAID: 'Dibayar',
+  PURCHASED: 'Dibeli',
+  SHIPPED: 'Dikirim',
+  COMPLETED: 'Selesai',
+  CANCELLED: 'Dibatalkan',
+});
+
 /**
  * What the buyer should do next, in their words. The admin panel does not use
  * this — an operator needs the workflow, a customer needs the next action.
@@ -357,6 +368,37 @@ function clampInt(value, min, max) {
   const numeric = Number(value);
   const int = Number.isFinite(numeric) ? Math.trunc(numeric) : min;
   return Math.min(Math.max(int, min), max);
+}
+
+/**
+ * PostgREST filters are a comma-separated mini-language: a comma, parenthesis or
+ * quote inside a search term would shift the filter or fail the request. ILIKE
+ * wildcards go too, so a typed "%" searches for a literal percent instead of
+ * matching everything.
+ * @param {unknown} value
+ * @param {number} [maxLength]
+ * @returns {string}
+ */
+function sanitizeFilterTerm(value, maxLength = 60) {
+  const limit = Math.max(1, Math.trunc(Number(maxLength) || 60));
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f,()"\\*%_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+/**
+ * Bounds for one page of a list, as `range(from, to)` expects them.
+ * @param {unknown} page 1-based
+ * @param {unknown} pageSize
+ * @returns {{ page: number, pageSize: number, from: number, to: number }}
+ */
+function pageBounds(page, pageSize) {
+  const size = Math.max(1, Math.trunc(Number(pageSize) || 1));
+  const wanted = Math.max(1, Math.trunc(Number(page) || 1));
+  const from = (wanted - 1) * size;
+  return { page: wanted, pageSize: size, from, to: from + size - 1 };
 }
 
 /**

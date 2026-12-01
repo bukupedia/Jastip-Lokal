@@ -45,11 +45,13 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint, ORDER_STATUS_LABELS };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
   configCtx
 );
-const { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint } =
-  configCtx.__c;
+const {
+  calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint,
+  sanitizeFilterTerm, pageBounds,
+} = configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
 
@@ -452,6 +454,76 @@ check('the storefront points at the lookup page', () => {
   assert.ok(/successTrack/.test(appSrc), 'the success link must carry the order code');
   assert.ok(/searchParams\.set\('kode'/.test(blockAt(adminSrc, 'const buildContactLink = (order, digits) =>')), 
     'the admin WhatsApp message should link to the page');
+});
+
+/* ==========================================================================
+ * Admin order list — paging, filtering, and the filter string itself
+ * ==========================================================================*/
+section('admin orders');
+
+check('the order list pages instead of silently truncating', () => {
+  assert.ok(!/\.limit\(\s*200\s*\)/.test(adminSrc), 'the 200-row cap hid every order after the 200th');
+  assert.ok(/\.range\(from, to\)/.test(adminSrc), 'paging must come from range(), not a bigger limit');
+  assert.ok(/count: 'exact'/.test(adminSrc), 'without a count the panel cannot say how many there are');
+  assert.ok(/ORDER_PAGE_SIZE/.test(adminSrc), 'the page size must be one constant, not a number in three places');
+});
+
+check('the pending badge counts the whole table, not the page on screen', () => {
+  assert.ok(/head: true[\s\S]{0,80}PENDING_DP/.test(adminSrc), 'a slice-based count would shrink as orders age');
+  assert.ok(!/list\.filter\(\(order\) => order\.status === 'PENDING_DP'\)/.test(adminSrc),
+    'counting the loaded rows was the bug');
+});
+
+check('the search box cannot break the PostgREST filter', () => {
+  // PostgREST's or() is comma-separated: a comma or paren inside a value shifts
+  // the filter, and * % _ are ILIKE wildcards.
+  assert.equal(sanitizeFilterTerm('Budi, (x)"%*_'), 'Budi x');
+  assert.equal(sanitizeFilterTerm("Ma'ruf S."), "Ma'ruf S.", 'apostrophes are ordinary text');
+  assert.equal(sanitizeFilterTerm('  '), '');
+  assert.equal(sanitizeFilterTerm('a'.repeat(200)).length, 60, 'a pasted wall of text is capped');
+  assert.ok(adminSrc.includes("request.or(conditions.join(','))"), 'one or() of plain conditions');
+  assert.ok(/sanitizeFilterTerm\(query\.search\)/.test(adminSrc), 'the term must pass through it');
+});
+
+check('a phone typed as 08… still finds a 62… row', () => {
+  assert.ok(/replace\(\/\^0\+\/, ''\)/.test(adminSrc), 'numbers are stored as 62…, not 08…');
+  assert.ok(/customer_wa\.ilike/.test(adminSrc), 'the phone is searchable');
+  assert.ok(/order_code\.ilike/.test(adminSrc) && /customer_name\.ilike/.test(adminSrc),
+    'code and name are searchable too');
+});
+
+check('page bounds stay inside the list', () => {
+  // Spread first: the helper lives in another VM realm, so its objects carry a
+  // different prototype and deepEqual would reject them for the wrong reason.
+  assert.deepEqual({ ...pageBounds(1, 50) }, { page: 1, pageSize: 50, from: 0, to: 49 });
+  assert.deepEqual({ ...pageBounds(3, 50) }, { page: 3, pageSize: 50, from: 100, to: 149 });
+  assert.equal(pageBounds(0, 50).page, 1, 'page 0 must not ask for negative rows');
+  assert.equal(pageBounds(-4, 50).from, 0);
+  assert.equal(pageBounds('x', 'y').pageSize, 1, 'garbage must not produce NaN offsets');
+});
+
+check('a status change updates the filtered list, not just the row', () => {
+  const block = blockAt(adminSrc, 'const applyStatusLocally = (orderId, nextStatus) => {');
+  assert.ok(block, 'applyStatusLocally must exist');
+  assert.ok(/ordersQuery\.status !== 'ALL'/.test(block), 'a row that no longer matches the filter must leave');
+  assert.ok(/ordersTotal/.test(block) && /ordersPending/.test(block), 'the totals must follow');
+});
+
+check('the order panel ships the controls it renders into', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  ['orders-status', 'orders-search', 'orders-search-clear', 'orders-summary',
+   'orders-prev', 'orders-next', 'orders-page-info'].forEach((id) => {
+    assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
+  });
+  assert.equal(adminDoc.querySelectorAll('#orders-status option').length, 0,
+    'options are built in JS so the labels cannot drift from config.js');
+});
+
+check('.hidden actually hides, even on a .btn', () => {
+  // The custom block is emitted after the utilities, so .btn-ghost's inline-flex
+  // beat .hidden: the Reset button and the WhatsApp link both stayed visible.
+  assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(adminHtml), 'admin.html needs the guard');
+  assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(read('cek.html')), 'cek.html needs it too');
 });
 
 /* ==========================================================================

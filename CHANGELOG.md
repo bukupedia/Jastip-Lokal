@@ -11,6 +11,29 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- The admin order list pages, filters and searches. It asked for 200 rows and
+  said nothing, so order 201 onwards was simply invisible; it now asks for 50 at
+  a time with an exact count and says where you are ("Menampilkan 51–100 dari
+  123 pesanan", "Halaman 2 dari 3"). A status filter narrows the list, and one
+  search box covers the order code, the buyer's name and the WhatsApp number —
+  `0895…` finds a row stored as `62895…`. The number on the Pesanan tab is now a
+  real count of unpaid orders instead of a count of whatever happened to be
+  loaded. Search terms pass through `sanitizeFilterTerm()`: PostgREST's `or()` is
+  a comma-separated mini-language, so a comma, paren or quote in the box would
+  shift the filter or 400 the request, and `* % _` are ILIKE wildcards.
+
+### Fixed
+
+- A `hidden` class did nothing on an element that also carried a `@apply`-ed
+  button class: the custom CSS block is emitted after the Tailwind utilities, so
+  `.btn-ghost { display: inline-flex }` won. The orders panel's Reset button was
+  visible with no filter applied, and `cek.html`'s "Tanya admin" link would not
+  have hidden either. Both pages now carry
+  `.hidden { display: none !important }`.
+- Advancing an order while a status filter was active left the row in place
+  under a filter it no longer matched, with a stale total. The row now leaves
+  the list and both counts follow.
+
 - The PO closes itself at the date set in the admin panel, on every surface. The
   rule already lived in `submit_jastip_order()` (no order after `close_date`) and
   in the admin pill, but a page left open kept advertising "PO Dibuka" with live

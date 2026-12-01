@@ -161,14 +161,58 @@ const AdminApi = (() => {
     'dp_amount, remaining_amount, payment_scheme, status, created_at, ' +
     'order_items(id, product_id, quantity, notes, price_at_purchase, fee_at_purchase)';
 
-  const fetchOrders = async () => {
-    const { data, error } = await getClient()
-      .from('orders')
-      .select(ORDER_SELECT)
-      .order('created_at', { ascending: false })
-      .limit(200);
-    if (error) throw error;
-    return Array.isArray(data) ? data : [];
+  /** One screenful: enough to scan, small enough to stay quick on a phone. */
+  const ORDER_PAGE_SIZE = 50;
+
+  /**
+   * One page of orders, with the total for the current filter so the panel can
+   * say where you are. The old call pulled 200 rows with no count, so order 201
+   * onwards simply did not exist as far as the panel was concerned.
+   * @param {{ status?: string, search?: string, page?: number }} [query]
+   * @returns {Promise<{ rows: object[], total: number, pending: number }>}
+   */
+  const fetchOrders = async (query = {}) => {
+    const client = getClient();
+    const status = String(query.status ?? 'ALL');
+    const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
+
+    let request = client.from('orders').select(ORDER_SELECT, { count: 'exact' });
+    if (status !== 'ALL') request = request.eq('status', status);
+
+    const term = sanitizeFilterTerm(query.search);
+    if (term) {
+      const like = `*${term}*`;
+      const conditions = [
+        `order_code.ilike.${like}`,
+        `customer_name.ilike.${like}`,
+        `customer_wa.ilike.${like}`,
+      ];
+      // Stored numbers always start with 62, so someone typing 08… would never
+      // match; search the digits without their leading zeros as well.
+      const digits = term.replace(/\D/g, '').replace(/^0+/, '');
+      if (digits.length >= 3) conditions.push(`customer_wa.ilike.*${digits}*`);
+      request = request.or(conditions.join(','));
+    }
+
+    const [pageResult, pendingResult] = await Promise.all([
+      request
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false }) // stable tiebreak: no row may appear twice
+        .range(from, to),
+      // The badge used to count PENDING_DP among the loaded rows. Once a page is
+      // a slice, that number means nothing, so ask for the real total.
+      client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
+    ]);
+
+    if (pageResult.error) throw pageResult.error;
+    if (pendingResult.error) console.warn('[Admin] pending count failed', pendingResult.error);
+
+    const rows = Array.isArray(pageResult.data) ? pageResult.data : [];
+    return {
+      rows,
+      total: typeof pageResult.count === 'number' ? pageResult.count : rows.length,
+      pending: typeof pendingResult.count === 'number' ? pendingResult.count : 0,
+    };
   };
 
   /* The only write path for orders: the RPC compensates product quota and
@@ -187,7 +231,7 @@ const AdminApi = (() => {
     getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip,
     fetchProducts, createProduct, updateProduct, deleteProduct,
-    fetchOrders, setOrderStatus,
+    ORDER_PAGE_SIZE, fetchOrders, setOrderStatus,
   };
 })();
 
@@ -201,7 +245,10 @@ const AdminStore = (() => {
     session: null,
     trip: null,
     products: [],
-    orders: [],
+    orders: [],        // the rows on screen, not every order
+    ordersTotal: 0,    // rows matching the current status/search filter
+    ordersPending: 0,  // PENDING_DP across all pages
+    ordersQuery: { status: 'ALL', search: '', page: 1 },
     editingId: null,
     loaded: false,
   };
@@ -224,7 +271,18 @@ const AdminStore = (() => {
     return () => listeners.delete(listener);
   };
 
-  const reset = () => set({ session: null, trip: null, products: [], orders: [], editingId: null, loaded: false });
+  const reset = () =>
+    set({
+      session: null,
+      trip: null,
+      products: [],
+      orders: [],
+      ordersTotal: 0,
+      ordersPending: 0,
+      ordersQuery: { status: 'ALL', search: '', page: 1 },
+      editingId: null,
+      loaded: false,
+    });
 
   return { get, set, subscribe, reset };
 })();
@@ -258,6 +316,8 @@ const AdminUI = (() => {
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
+      'orders-status', 'orders-search', 'orders-search-clear', 'orders-summary',
+      'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
     ];
 
@@ -637,21 +697,78 @@ const AdminUI = (() => {
         : '';
   };
 
-  const renderOrders = (orders, products) => {
+  const ORDER_FILTER_ALL = 'ALL';
+
+  /** The status list is built once, from the same tables the rows use. */
+  const renderOrderFilterOptions = () => {
+    if (!els.ordersStatus || els.ordersStatus.dataset.ready === '1') return;
+    [ORDER_FILTER_ALL, ...ORDER_STATUS_ORDER].forEach((value) => {
+      const option = document.createElement('option');
+      option.value = value;
+      // A filter cannot know the payment scheme of every row it will match, so
+      // it uses the neutral wording rather than the DP or FULL one.
+      option.textContent = value === ORDER_FILTER_ALL ? 'Semua status' : (ORDER_STATUS_SHORT[value] ?? value);
+      els.ordersStatus.append(option);
+    });
+    els.ordersStatus.dataset.ready = '1';
+  };
+
+  /**
+   * @param {object[]} orders rows on this page
+   * @param {object[]} products
+   * @param {{ total: number, page: number, pending: number, status: string, search: string }} meta
+   */
+  const renderOrders = (orders, products, meta = {}) => {
     const list = Array.isArray(orders) ? orders : [];
     const productsById = new Map((products ?? []).map((product) => [product.id, product]));
 
-    els.ordersEmpty?.classList.toggle('hidden', list.length > 0);
+    const total = Math.max(0, Math.trunc(Number(meta.total) || 0));
+    const size = Math.max(1, Math.trunc(Number(AdminApi.ORDER_PAGE_SIZE) || 50));
+    const pages = Math.max(1, Math.ceil(total / size));
+    const page = Math.min(Math.max(1, Math.trunc(Number(meta.page) || 1)), pages);
+    const filtering = (meta.status ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL || Boolean(meta.search);
+
+    const pending = Math.max(0, Math.trunc(Number(meta.pending) || 0));
     if (els.ordersCount) {
-      const pending = list.filter((order) => order.status === 'PENDING_DP').length;
       els.ordersCount.textContent = String(pending);
       els.ordersCount.classList.toggle('hidden', pending === 0);
       els.ordersCount.title = `${pending} pesanan menunggu pembayaran`;
     }
 
+    if (els.ordersEmpty) {
+      const empty = list.length === 0;
+      els.ordersEmpty.classList.toggle('hidden', !empty);
+      els.ordersEmpty.textContent = filtering
+        ? 'Tidak ada pesanan yang cocok. Coba status lain atau kata kunci yang berbeda.'
+        : 'Belum ada pesanan masuk.';
+    }
+
+    if (els.ordersSummary) {
+      const first = total === 0 ? 0 : (page - 1) * size + 1;
+      const last = Math.min(total, page * size);
+      els.ordersSummary.textContent = total === 0
+        ? (filtering ? 'Tidak ada pesanan yang cocok dengan filter ini.' : 'Belum ada pesanan.')
+        : `Menampilkan ${first}–${last} dari ${total} pesanan${filtering ? ' (difilter)' : ''}.`;
+    }
+
+    if (els.ordersPageInfo) els.ordersPageInfo.textContent = `Halaman ${page} dari ${pages}`;
+    if (els.ordersPrev) els.ordersPrev.disabled = page <= 1;
+    if (els.ordersNext) els.ordersNext.disabled = page >= pages;
+
     const fragment = document.createDocumentFragment();
     list.forEach((order) => fragment.append(buildOrderRow(order, productsById)));
     els.ordersBody.replaceChildren(fragment);
+  };
+
+  /** Mirrors the query into the controls, so they always show what is on screen. */
+  const renderOrderQuery = (query = {}) => {
+    const status = String(query.status ?? ORDER_FILTER_ALL);
+    const search = String(query.search ?? '');
+    if (els.ordersStatus) els.ordersStatus.value = status;
+    if (els.ordersSearch && document.activeElement !== els.ordersSearch) {
+      els.ordersSearch.value = search;
+    }
+    els.ordersSearchClear?.classList.toggle('hidden', !search.trim() && status === ORDER_FILTER_ALL);
   };
 
   const showOrdersError = (message) => {
@@ -661,9 +778,16 @@ const AdminUI = (() => {
   };
 
   const setOrdersBusy = (busy) => {
-    if (!els.ordersRefresh) return;
-    els.ordersRefresh.disabled = busy;
-    els.ordersRefresh.setAttribute('aria-busy', String(busy));
+    if (els.ordersRefresh) {
+      els.ordersRefresh.disabled = busy;
+      els.ordersRefresh.setAttribute('aria-busy', String(busy));
+    }
+    // The search box stays usable mid-request: typing ahead is normal, and the
+    // debounce already collapses it into one query. Paging buttons are left to
+    // renderOrders(), which owns their enabled state — a second click while a
+    // request runs is absorbed by the busy flag in loadOrders().
+    if (els.ordersStatus) els.ordersStatus.disabled = busy;
+    els.ordersBody?.setAttribute('aria-busy', String(busy));
   };
 
   /** Wipes every rendered value; used on sign-out. */
@@ -677,6 +801,16 @@ const AdminUI = (() => {
     els.productsBody.replaceChildren();
     els.ordersBody.replaceChildren();
     els.ordersCount?.classList.add('hidden');
+    if (els.ordersStatus) {
+      els.ordersStatus.value = ORDER_FILTER_ALL;
+      els.ordersStatus.disabled = false;
+    }
+    if (els.ordersSearch) els.ordersSearch.value = '';
+    els.ordersSearchClear?.classList.add('hidden');
+    if (els.ordersSummary) els.ordersSummary.textContent = '';
+    if (els.ordersPageInfo) els.ordersPageInfo.textContent = '';
+    if (els.ordersPrev) els.ordersPrev.disabled = true;
+    if (els.ordersNext) els.ordersNext.disabled = true;
     els.productsCount.textContent = '';
     els.productsEmpty?.classList.add('hidden');
     els.ordersEmpty?.classList.add('hidden');
@@ -739,6 +873,8 @@ const AdminUI = (() => {
     setProductBusy,
     renderProducts,
     renderOrders,
+    renderOrderFilterOptions,
+    renderOrderQuery,
     syncStatusAction,
     showOrdersError,
     setOrdersBusy,
@@ -761,7 +897,13 @@ const AdminApp = (() => {
     if (!state.session) return; // signed out: nothing to paint
     AdminUI.setSessionEmail(state.session.user?.email);
     AdminUI.renderProducts(state.products);
-    AdminUI.renderOrders(state.orders, state.products);
+    AdminUI.renderOrders(state.orders, state.products, {
+      total: state.ordersTotal,
+      page: state.ordersQuery.page,
+      pending: state.ordersPending,
+      status: state.ordersQuery.status,
+      search: state.ordersQuery.search,
+    });
 
     const current = state.editingId ? state.products.find((product) => product.id === state.editingId) : null;
     if ((current?.id ?? '') !== AdminUI.editingId()) AdminUI.renderProductForm(current);
@@ -809,14 +951,18 @@ const AdminApp = (() => {
     const [tripResult, productsResult, ordersResult] = await Promise.allSettled([
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts(),
-      AdminApi.fetchOrders(),
+      AdminApi.fetchOrders(AdminStore.get().ordersQuery),
     ]);
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
+    const orders =
+      ordersResult.status === 'fulfilled' ? ordersResult.value : { rows: [], total: 0, pending: 0 };
     AdminStore.set({
       trip,
       products: productsResult.status === 'fulfilled' ? productsResult.value : [],
-      orders: ordersResult.status === 'fulfilled' ? ordersResult.value : [],
+      orders: orders.rows,
+      ordersTotal: orders.total,
+      ordersPending: orders.pending,
       loaded: true,
     });
 
@@ -832,6 +978,87 @@ const AdminApp = (() => {
     if (productsResult.status === 'rejected') {
       AdminUI.showToast(`Produk gagal dimuat: ${mapDbError(productsResult.reason)}`, 'error');
     }
+  };
+
+  /** One page of orders for the current status/search/page. */
+  const loadOrders = async ({ quiet = false } = {}) => {
+    if (busy.orders) return false;
+    busy.orders = true;
+    AdminUI.setOrdersBusy(true);
+    if (!quiet) AdminUI.showOrdersError('');
+
+    try {
+      let query = AdminStore.get().ordersQuery;
+      let result = await AdminApi.fetchOrders(query);
+
+      // A page can fall off the end: cancelling an order while the last page is
+      // open, or keeping a page number after a filter that matches less. Step
+      // back once instead of showing an empty list under "Halaman 4 dari 2".
+      const pages = Math.max(1, Math.ceil(result.total / AdminApi.ORDER_PAGE_SIZE));
+      if (result.rows.length === 0 && result.total > 0 && query.page > pages) {
+        query = { ...query, page: pages };
+        AdminStore.set({ ordersQuery: query });
+        result = await AdminApi.fetchOrders(query);
+      }
+
+      AdminStore.set({ orders: result.rows, ordersTotal: result.total, ordersPending: result.pending });
+      return true;
+    } catch (error) {
+      console.error('[Admin] load orders failed', error);
+      AdminUI.showOrdersError(mapDbError(error));
+      return false;
+    } finally {
+      busy.orders = false;
+      AdminUI.setOrdersBusy(false);
+    }
+  };
+
+  /** Reads the controls and reloads from page 1: a filter change makes the old page number meaningless. */
+  const applyOrderFilters = () => {
+    const status = String(els.ordersStatus?.value ?? 'ALL');
+    const search = String(els.ordersSearch?.value ?? '').trim();
+    AdminUI.renderOrderQuery({ status, search });
+    AdminStore.set({ ordersQuery: { status, search, page: 1 } });
+    loadOrders();
+  };
+
+  const goToOrdersPage = (delta) => {
+    const { ordersQuery, ordersTotal } = AdminStore.get();
+    const pages = Math.max(1, Math.ceil(ordersTotal / AdminApi.ORDER_PAGE_SIZE));
+    const page = Math.min(Math.max(1, ordersQuery.page + delta), pages);
+    if (page === ordersQuery.page) return;
+    AdminStore.set({ ordersQuery: { ...ordersQuery, page } });
+    loadOrders();
+  };
+
+  /** Typing should cost one request, not one per key. */
+  const queueOrderSearch = debounce(applyOrderFilters, 300);
+
+  /**
+   * Reflects a status change in the loaded page. When a status filter is on and
+   * the order no longer matches it, the row leaves — otherwise the list would
+   * show a "menunggu bayar" row under that very filter, and the totals would
+   * stay wrong until the next reload.
+   */
+  const applyStatusLocally = (orderId, nextStatus) => {
+    const { orders, ordersQuery, ordersTotal, ordersPending } = AdminStore.get();
+    const previous = orders.find((order) => order.id === orderId);
+    let rows = orders.map((order) => (order.id === orderId ? { ...order, status: nextStatus } : order));
+    let total = ordersTotal;
+
+    if (ordersQuery.status !== 'ALL' && nextStatus !== ordersQuery.status) {
+      rows = rows.filter((order) => order.id !== orderId);
+      total = Math.max(0, total - 1);
+    }
+
+    const pendingDelta =
+      (nextStatus === 'PENDING_DP' ? 1 : 0) - (previous?.status === 'PENDING_DP' ? 1 : 0);
+
+    AdminStore.set({
+      orders: rows,
+      ordersTotal: total,
+      ordersPending: Math.max(0, ordersPending + pendingDelta),
+    });
   };
 
   /* ------------------------------------------------------------------ auth */
@@ -918,6 +1145,8 @@ const AdminApp = (() => {
   const boot = async () => {
     AdminUI.cacheElements();
     AdminUI.renderCategoryOptions();
+    AdminUI.renderOrderFilterOptions();
+    AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
     AdminUI.selectTab('trip');
     bindEvents();
     AdminStore.subscribe(render);
@@ -1208,11 +1437,7 @@ const AdminApp = (() => {
     try {
       const result = await AdminApi.setOrderStatus(orderId, status);
       const nextStatusValue = result?.status ?? status;
-      AdminStore.set({
-        orders: AdminStore.get().orders.map((order) =>
-          order.id === orderId ? { ...order, status: nextStatusValue } : order
-        ),
-      });
+      applyStatusLocally(orderId, nextStatusValue);
 
       if (result?.changed === false) {
         AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
@@ -1233,23 +1458,20 @@ const AdminApp = (() => {
 
   const handleOrdersRefresh = async () => {
     if (busy.orders) return;
-    busy.orders = true;
-    AdminUI.setOrdersBusy(true);
     AdminUI.showOrdersError('');
 
+    // Cancelling an order moves stock, so a refresh has to bring the product
+    // list along; otherwise the quota column keeps showing pre-cancel numbers.
     try {
-      // Cancelling an order moves stock, so a refresh has to bring the product
-      // list along; otherwise the quota column keeps showing pre-cancel numbers.
-      const [orders, products] = await Promise.all([AdminApi.fetchOrders(), AdminApi.fetchProducts()]);
-      AdminStore.set({ orders, products });
-      AdminUI.showToast('Pesanan dan stok dimuat ulang.', 'success');
+      const products = await AdminApi.fetchProducts();
+      AdminStore.set({ products });
     } catch (error) {
-      console.error('[Admin] refresh failed', error);
-      AdminUI.showOrdersError(mapDbError(error));
-    } finally {
-      busy.orders = false;
-      AdminUI.setOrdersBusy(false);
+      console.error('[Admin] refresh products failed', error);
+      AdminUI.showToast(`Stok gagal dimuat: ${mapDbError(error)}`, 'error');
     }
+
+    const ok = await loadOrders({ quiet: true });
+    if (ok) AdminUI.showToast('Pesanan dan stok dimuat ulang.', 'success');
   };
 
   /* --------------------------------------------------------------- events */
@@ -1310,6 +1532,23 @@ const AdminApp = (() => {
     });
 
     els.ordersRefresh?.addEventListener('click', handleOrdersRefresh);
+
+    els.ordersStatus?.addEventListener('change', applyOrderFilters);
+    // 300 ms of quiet, so a six-letter name is one request, not six.
+    els.ordersSearch?.addEventListener('input', queueOrderSearch);
+    els.ordersSearch?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      applyOrderFilters();
+    });
+    els.ordersSearchClear?.addEventListener('click', () => {
+      if (els.ordersSearch) els.ordersSearch.value = '';
+      if (els.ordersStatus) els.ordersStatus.value = 'ALL';
+      applyOrderFilters();
+      els.ordersSearch?.focus();
+    });
+    els.ordersPrev?.addEventListener('click', () => goToOrdersPage(-1));
+    els.ordersNext?.addEventListener('click', () => goToOrdersPage(1));
   };
 
   return { boot };
