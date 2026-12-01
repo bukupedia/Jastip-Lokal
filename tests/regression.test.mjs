@@ -387,7 +387,10 @@ check('the lookup RPC requires both factors', () => {
     /where o\.order_code = v_code\s+and o\.customer_wa = v_wa/.test(lookupFn),
     'code and phone must be matched in one statement, so a code alone reveals nothing'
   );
-  assert.ok(/errcode = 'P0006'/.test(lookupFn), 'a miss must be a distinct, documented error');
+  assert.ok(
+    /if not found then\s+return null;/.test(lookupFn),
+    'a miss must return null, not an error: a customer typo is not a server fault'
+  );
   assert.ok(
     /grant execute on function public\.lookup_order\(text, text\) to anon/.test(sql),
     'the storefront calls it with the anon key'

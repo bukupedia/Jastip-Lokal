@@ -427,8 +427,9 @@ The buyer knows two things: the order code from the success screen, and the
 WhatsApp number they typed. `lookup_order(p_code, p_wa)` requires both in one
 `WHERE`, so a code that leaks — a screenshot, a shared phone — reveals nothing
 without the number, and the endpoint cannot be used to test whether a code
-exists because a wrong code and a wrong phone raise the same `P0006`
-`ORDER_NOT_FOUND`.
+exists because a wrong code and a wrong phone get the same answer: `null`. A miss
+returns null rather than raising, so a typo — the likeliest event on the page —
+does not show up as a 500 in the PostgREST log next to the errors that matter.
 
 The payload is deliberately smaller than the row: status, scheme, amounts,
 courier, timestamps, item names and the admin's number. No `customer_name`, no

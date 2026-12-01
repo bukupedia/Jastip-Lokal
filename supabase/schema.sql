@@ -950,14 +950,14 @@ grant execute on function public.release_expired_orders() to anon, authenticated
 --    amounts, item names, the admin contact — and never the name, address or
 --    phone: `anon` still has no SELECT on public.orders.
 --
---    A wrong code and a wrong phone raise the same ORDER_NOT_FOUND, so the
---    endpoint cannot be used to test whether a code exists. Anonymous callers
---    have no per-IP rate limit (PostgREST does not provide one); the pair of
---    factors is the barrier, and the code space is date + 6 hex.
+--    A miss returns null — the same answer for a wrong code and a wrong phone —
+--    so the response cannot be used to test whether a code exists, and a
+--    customer typo is not logged as a server error. Anonymous callers have no
+--    per-IP rate limit (PostgREST does not provide one); the pair of factors is
+--    the barrier, and the code space is date + 6 hex.
 --
---    Error codes:
+--    Error code:
 --      22023  VALIDATION_ERROR  malformed code or phone
---      P0006  ORDER_NOT_FOUND   no order matches both factors
 -- ----------------------------------------------------------------------------
 create or replace function public.lookup_order(p_code text, p_wa text)
 returns jsonb
@@ -993,11 +993,13 @@ begin
    where o.order_code = v_code
      and o.customer_wa = v_wa;
 
-  -- One error for a wrong code and for a wrong phone alike: the response must
-  -- not become a way to test whether a code exists.
+  -- A miss returns null instead of raising. A typo in the code or the phone is
+  -- the likeliest event on this page, and it is the customer's mistake, not a
+  -- server fault — a 500 there would bury real errors in the API log. One answer
+  -- for a wrong code and a wrong phone alike also keeps the response from
+  -- becoming a way to test whether a code exists.
   if not found then
-    raise exception 'Pesanan tidak ditemukan. Periksa kode dan nomor WhatsApp-nya.'
-      using errcode = 'P0006', hint = 'ORDER_NOT_FOUND';
+    return null;
   end if;
 
   return jsonb_build_object(
@@ -1024,7 +1026,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;

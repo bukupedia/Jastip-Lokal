@@ -219,10 +219,14 @@ const LookupApp = (() => {
   const MAX_CODE_LENGTH = 40;
   let isSubmitting = false;
 
+  const NOT_FOUND = 'Pesanan tidak ditemukan. Periksa kembali kode dan nomor WhatsApp-nya.';
+
   /** Server errors arrive with a stable code; the copy stays ours. */
   const messageFor = (error) => {
     const code = String(error?.code ?? '');
-    if (code === 'P0006') return 'Pesanan tidak ditemukan. Periksa kembali kode dan nomor WhatsApp-nya.';
+    // lookup_order() returns null on a miss; a project that has not re-run the
+    // 0.10.0 delta yet still raises this, so keep answering it.
+    if (code === 'P0006') return NOT_FOUND;
     if (code === '22023') return 'Kode atau nomor WhatsApp belum valid. Periksa lagi ya.';
     if (code === '42883' || code === 'PGRST202') {
       return 'Layanan cek pesanan belum aktif. Hubungi admin lewat WhatsApp dulu ya.';
@@ -276,7 +280,7 @@ const LookupApp = (() => {
     try {
       const order = await LookupApi.lookup(code, wa);
       if (!order) {
-        LookupUI.showError('Pesanan tidak ditemukan. Periksa kembali kode dan nomor WhatsApp-nya.');
+        LookupUI.showError(NOT_FOUND);
         return;
       }
       LookupUI.renderResult(order);

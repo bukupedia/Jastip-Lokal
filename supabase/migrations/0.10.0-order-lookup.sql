@@ -12,7 +12,8 @@
 
 -- The customer knows two things: the order code from the success screen, and the
 -- WhatsApp number they typed. Both must match, so a guessed code alone reveals
--- nothing. The response carries only what the buyer already knows — status,
+-- nothing, and a miss returns null rather than an error. The response
+-- carries only what the buyer already knows — status,
 -- amounts, item names — and never the name, address or phone, because `anon`
 -- still has no SELECT on public.orders.
 create or replace function public.lookup_order(p_code text, p_wa text)
@@ -49,11 +50,13 @@ begin
    where o.order_code = v_code
      and o.customer_wa = v_wa;
 
-  -- One error for a wrong code and for a wrong phone alike: the response must
-  -- not become a way to test whether a code exists.
+  -- A miss returns null instead of raising. A typo in the code or the phone is
+  -- the likeliest event on this page, and it is the customer's mistake, not a
+  -- server fault — a 500 there would bury real errors in the API log. One answer
+  -- for a wrong code and a wrong phone alike also keeps the response from
+  -- becoming a way to test whether a code exists.
   if not found then
-    raise exception 'Pesanan tidak ditemukan. Periksa kode dan nomor WhatsApp-nya.'
-      using errcode = 'P0006', hint = 'ORDER_NOT_FOUND';
+    return null;
   end if;
 
   return jsonb_build_object(
@@ -80,7 +83,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;

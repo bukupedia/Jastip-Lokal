@@ -120,8 +120,9 @@ must match, so a shared or guessed code reveals nothing on its own.
 The page calls one RPC, `lookup_order(p_code, p_wa)`. It returns the status,
 amounts, item names and your WhatsApp number — never the customer's name,
 address or phone, because `anon` still has no `SELECT` on `orders`. A wrong code
-and a wrong phone return the same `ORDER_NOT_FOUND`, so the endpoint cannot be
-used to test whether a code exists.
+and a wrong phone get the same answer — nothing, because the function returns
+null rather than raising, so a customer typo never lands in the API error log —
+which also means the endpoint cannot be used to test whether a code exists.
 
 The admin panel's WhatsApp messages include a link to this page with the code
 already filled in, so customers learn it exists. Until the migration above is

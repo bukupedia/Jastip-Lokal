@@ -30,11 +30,12 @@ Versions track the build phases: the minor number moves when a phase lands, and
   message to the admin required. Both factors must match, so a shared code
   reveals nothing; the RPC returns no name, address or phone.
 - `lookup_order(p_code, p_wa)`, `SECURITY DEFINER` with a pinned `search_path`,
-  callable by `anon` and granted to it alone. A wrong code and a wrong phone
-  raise the same `P0006` `ORDER_NOT_FOUND`, so the endpoint cannot be used to
-  test whether a code exists. Apply
-  `supabase/migrations/0.10.0-order-lookup.sql` before deploying; until then the
-  page says the service is not active instead of failing blank.
+  callable by `anon` and granted to it alone. A wrong code and a wrong phone get
+  the same answer — `null`, not an exception, so a customer typo is not logged
+  as a server error — which also means the endpoint cannot be used to test
+  whether a code exists. Apply `supabase/migrations/0.10.0-order-lookup.sql`
+  before deploying; until then the page says the service is not active instead
+  of failing blank.
 - The storefront links to the page from the header, the footer and the success
   screen (with the code pre-filled), and the admin's WhatsApp messages now carry
   a "Cek status" link with the code in it.
