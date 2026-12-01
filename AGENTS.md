@@ -374,6 +374,37 @@ bottom while the totals scroll underneath. Measured at 375×400 the panel scroll
 (512px of content in 331px) while the code chip and both buttons are on screen
 without scrolling.
 
+### The PO window closes on its own
+
+Ordering is open when the admin switch is on **and** the scheduled close has not
+passed. `isTripAccepting(trip)` in `config.js` is the single JavaScript copy of
+that rule, and it matches `submit_jastip_order()`, which raises `TRIP_CLOSED` on
+`not is_open` or `close_date <= now()` — the closing minute counts as closed, so
+the browser must not advertise one extra minute. `tripClosedBy()` returns
+`'switch'`, `'schedule'`, `'unknown'` or `null` so the banner and the admin pill
+can say which rule closed the shop instead of a vague "ditutup".
+
+Nothing writes the close to the database. `trip_settings.is_open` keeps whatever
+the admin set; the schedule is a computed window. That is deliberate — there is
+no cron to drift, no stale flag to re-open by hand, and moving the date forward
+reopens the shop in one save. If a future feature needs the stored flag itself to
+flip, that belongs in a server-side sweep with a migration, not in the browser.
+
+The window is watched, not just read at load. `App` arms a `setTimeout` for the
+exact deadline plus a 15 s interval and a `visibilitychange` re-check (background
+tabs get their timers throttled), and repaints only when the answer changes. A
+tab left open on the storefront used to advertise "PO Dibuka" and live "Tambah"
+buttons indefinitely after the deadline; the RPC still rejected the order, so the
+damage was a customer filling a cart they could not submit. `armTripWatch()` runs
+after every trip load, so an admin extending the date re-arms the timer without a
+reload.
+
+The admin panel follows the same rule: the pill reads "Ditutup otomatis" (amber)
+when the schedule is what closed it and "PO Ditutup" (rose) when the switch is
+off, re-checked every 15 s so an open panel does not lie. The form warns when the
+date typed in is already past, because the "PO dibuka" switch stays checked in
+that state — the date wins, and the hint is what stops that looking like a bug.
+
 ### Gotcha: `hidden` + `flex` on the drawer steps
 
 `setCartStep()` only toggles `hidden`. Each step panel therefore carries `flex`

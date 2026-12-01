@@ -2,8 +2,8 @@
  * js/config.js — configuration + shared, side-effect-free helpers
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
- * formatRelativeDays, safeImageUrl, normalizePhoneId, isValidWaNumber,
- * calcDp, clampInt, debounce.
+ * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose,
+ * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce.
  * ==========================================================================*/
 
 'use strict';
@@ -174,6 +174,44 @@ function formatRelativeDays(value) {
   if (days === 0) return 'Berakhir hari ini';
   if (days === 1) return 'Tersisa 1 hari';
   return `Tersisa ${days} hari`;
+}
+
+/**
+ * Whether the trip takes new orders right now. Mirrors the check in
+ * `submit_jastip_order()`: the switch must be on and the scheduled close must
+ * not have passed. The boundary counts as closed, exactly like the SQL
+ * (`close_date <= now()`).
+ * @param {{is_open?: boolean, close_date?: string|null}|null|undefined} trip
+ * @param {number} [now] epoch milliseconds, injectable for tests
+ * @returns {boolean}
+ */
+function isTripAccepting(trip, now = Date.now()) {
+  if (!trip || trip.is_open !== true) return false;
+  if (!trip.close_date) return true;
+  const closesAt = new Date(trip.close_date).getTime();
+  return Number.isFinite(closesAt) ? closesAt > now : true;
+}
+
+/**
+ * Why ordering is closed, so the banner and the admin pill can say it plainly.
+ * @returns {'switch'|'schedule'|'unknown'|null} null when the trip is open
+ */
+function tripClosedBy(trip, now = Date.now()) {
+  if (!trip) return 'unknown';
+  if (isTripAccepting(trip, now)) return null;
+  return trip.is_open === true ? 'schedule' : 'switch';
+}
+
+/**
+ * Milliseconds until the scheduled close, or null when there is none or it has
+ * already passed.
+ * @returns {number|null}
+ */
+function msUntilTripClose(trip, now = Date.now()) {
+  const closesAt = new Date(trip?.close_date ?? NaN).getTime();
+  if (!Number.isFinite(closesAt)) return null;
+  const ms = closesAt - now;
+  return ms > 0 ? ms : null;
 }
 
 /**

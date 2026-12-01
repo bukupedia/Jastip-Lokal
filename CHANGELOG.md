@@ -9,6 +9,19 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+### Added
+
+- The PO closes itself at the date set in the admin panel, on every surface. The
+  rule already lived in `submit_jastip_order()` (no order after `close_date`) and
+  in the admin pill, but a page left open kept advertising "PO Dibuka" with live
+  "Tambah" buttons until something happened to re-render. The storefront now arms
+  a timer for the exact deadline, re-checks every 15 s and on tab focus, and
+  repaints once when the window closes: badge, banner note ("Pemesanan ditutup
+  sesuai jadwal …"), product buttons and the cart CTA all follow. The admin pill
+  names the reason — "Ditutup otomatis" when the schedule closed it, "PO Ditutup"
+  when the switch is off — and the trip form warns when the date typed in is
+  already past.
+
 ### Fixed
 
 - The success screen pins its actions to the bottom of the drawer. On a 400px

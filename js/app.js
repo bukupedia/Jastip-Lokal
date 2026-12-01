@@ -223,13 +223,7 @@ const Store = (() => {
     });
   };
 
-  const isTripOpen = () => {
-    const trip = state.trip;
-    if (!trip || trip.is_open !== true) return false;
-    if (!trip.close_date) return true;
-    const closesAt = new Date(trip.close_date).getTime();
-    return Number.isFinite(closesAt) ? closesAt > Date.now() : true;
-  };
+  const isTripOpen = () => isTripAccepting(state.trip);
 
   const findProduct = (productId) => state.products.find((product) => product.id === productId) ?? null;
 
@@ -494,9 +488,18 @@ const UI = (() => {
     els.tripNote.classList.toggle('hidden', !showNote);
     els.tripNote.classList.toggle('flex', showNote);
     if (showNote) {
-      els.tripNoteText.textContent = !trip
-        ? 'Admin belum mengatur trip. Katalog tetap bisa dilihat, tetapi pemesanan belum dibuka.'
-        : 'Pemesanan untuk trip ini sudah ditutup. Kamu masih bisa melihat katalog dan menunggu trip berikutnya.';
+      const closedBy = tripClosedBy(trip);
+      if (closedBy === 'unknown') {
+        els.tripNoteText.textContent =
+          'Admin belum mengatur trip. Katalog tetap bisa dilihat, tetapi pemesanan belum dibuka.';
+      } else if (closedBy === 'schedule') {
+        els.tripNoteText.textContent =
+          `Pemesanan ditutup sesuai jadwal (${formatDateTimeId(trip.close_date)}). ` +
+          'Katalog tetap bisa dilihat, tunggu trip berikutnya.';
+      } else {
+        els.tripNoteText.textContent =
+          'Pemesanan untuk trip ini sudah ditutup. Kamu masih bisa melihat katalog dan menunggu trip berikutnya.';
+      }
     }
 
     if (city) document.title = `Jastip ${city} — Jastip Lokal Indonesia`;
@@ -1049,6 +1052,29 @@ const App = (() => {
     UI.renderCart(Store.getCartSummary(), state.trip, tripOpen);
   };
 
+  /**
+   * The window closes on its own: the RPC starts rejecting orders the moment
+   * `close_date` passes, but a page left open keeps advertising an open PO
+   * until something re-renders. Repaint once, at the moment the answer flips.
+   */
+  const tripWatch = { timer: 0, open: null };
+
+  const watchTripWindow = () => {
+    const open = Store.isTripOpen();
+    if (tripWatch.open === open) return;
+    tripWatch.open = open;
+    render(Store.getState());
+  };
+
+  /** A timer for the exact deadline; the interval covers sleep and clock drift. */
+  const armTripWatch = () => {
+    const trip = Store.getState().trip;
+    tripWatch.open = Store.isTripOpen();
+    window.clearTimeout(tripWatch.timer);
+    const ms = msUntilTripClose(trip);
+    if (ms !== null && ms <= 2_147_000_000) tripWatch.timer = window.setTimeout(watchTripWindow, ms + 250);
+  };
+
   const load = async () => {
     Store.setState({ status: 'loading', errorMessage: '' });
 
@@ -1079,6 +1105,7 @@ const App = (() => {
 
     Store.setState({ status: 'ready', trip, products, errorMessage: '' });
     Store.pruneCart();
+    armTripWatch();
 
     if (tripResult.status === 'rejected') {
       UI.showToast(
@@ -1374,6 +1401,10 @@ const App = (() => {
     UI.setCartStep('cart');
     bindEvents();
     Store.subscribe(render);
+    window.setInterval(watchTripWindow, 15_000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) watchTripWindow();
+    });
     load();
   };
 

@@ -272,7 +272,7 @@ const AdminUI = (() => {
       'login-form', 'login-email', 'login-password', 'login-toggle-password',
       'login-error', 'login-error-text', 'login-submit', 'login-submit-spinner', 'login-submit-label',
       'admin-app', 'admin-email', 'logout-button', 'orders-count', 'admin-main',
-      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close',
+      'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close', 'trip-close-hint',
       'trip-arrival', 'trip-wa', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
@@ -347,12 +347,39 @@ const AdminUI = (() => {
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
   };
 
+  const TRIP_STATE_STYLES = {
+    open: 'bg-emerald-50 text-emerald-700',
+    schedule: 'bg-amber-50 text-amber-700',
+    switch: 'bg-rose-50 text-rose-700',
+    unknown: 'bg-slate-100 text-slate-500',
+  };
+
+  const TRIP_STATE_LABELS = {
+    open: 'PO Dibuka',
+    schedule: 'Ditutup otomatis',
+    switch: 'PO Ditutup',
+    unknown: 'Belum diatur',
+  };
+
+  /** The pill reports the *effective* state: the schedule wins over the switch. */
   const renderTripState = (trip) => {
     if (!els.tripStatePill) return;
-    const closedByDate = trip?.close_date ? new Date(trip.close_date).getTime() <= Date.now() : false;
-    const open = Boolean(trip?.is_open) && !closedByDate;
-    els.tripStatePill.textContent = open ? 'PO Dibuka' : 'PO Ditutup';
-    els.tripStatePill.className = `badge ${open ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`;
+    const state = tripClosedBy(trip) ?? 'open';
+    els.tripStatePill.textContent = TRIP_STATE_LABELS[state];
+    els.tripStatePill.className = `badge ${TRIP_STATE_STYLES[state]}`;
+    els.tripStatePill.title =
+      state === 'schedule'
+        ? `Jadwal tutup ${formatDateTimeId(trip?.close_date)} sudah lewat, pemesanan ditutup otomatis.`
+        : state === 'switch'
+          ? 'Sakelar "PO dibuka" sedang dimatikan.'
+          : '';
+  };
+
+  /** Warns while the date typed into the form is already in the past. */
+  const syncCloseHint = () => {
+    if (!els.tripCloseHint) return;
+    const closesAt = new Date(String(els.tripClose?.value ?? '').trim() || NaN).getTime();
+    els.tripCloseHint.classList.toggle('hidden', !(Number.isFinite(closesAt) && closesAt <= Date.now()));
   };
 
   const fillTripForm = (trip) => {
@@ -364,6 +391,7 @@ const AdminUI = (() => {
     els.tripWa.value = String(trip.admin_whatsapp ?? '');
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
+    syncCloseHint();
   };
 
   const setTripBusy = (busy) => {
@@ -717,6 +745,7 @@ const AdminUI = (() => {
     setSessionEmail,
     fillTripForm,
     renderTripState,
+    syncCloseHint,
     setTripBusy,
     setTripSavedAt,
     renderCategoryOptions,
@@ -907,6 +936,10 @@ const AdminApp = (() => {
     AdminUI.selectTab('trip');
     bindEvents();
     AdminStore.subscribe(render);
+
+    // The schedule closes the PO on its own, so a panel left open has to follow.
+    els.tripClose?.addEventListener('input', AdminUI.syncCloseHint);
+    window.setInterval(() => AdminUI.renderTripState(AdminStore.get().trip), 15_000);
 
     if (!isConfigReady()) {
       AdminUI.showPhase('config');
