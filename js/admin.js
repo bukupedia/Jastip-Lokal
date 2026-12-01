@@ -182,7 +182,8 @@ const AdminApi = (() => {
 
   /* -------------------------------------------------------------- products */
   const PRODUCT_COLUMNS =
-    'id, name, category, store_location, price, jastip_fee, quota_available, image_url, description, created_at';
+    'id, name, category, store_location, price, jastip_fee, quota_available, quota_per_trip, ' +
+    'image_url, description, created_at';
 
   const fetchProducts = async () => {
     const { data, error } = await getClient()
@@ -203,14 +204,25 @@ const AdminApi = (() => {
     return data;
   };
 
-  const updateProduct = async (id, row) => {
-    const { data, error } = await getClient()
-      .from('products')
-      .update(row)
-      .eq('id', id)
-      .select(PRODUCT_COLUMNS)
-      .single();
+  /**
+   * @param {string} id
+   * @param {object} row
+   * @param {number} [expectedPerTrip] the allowance this form was opened with.
+   *   `quota_available` is written as a difference, so it is only correct if the
+   *   allowance has not moved since; matching on it makes that a condition
+   *   rather than a race.
+   */
+  const updateProduct = async (id, row, expectedPerTrip) => {
+    let request = getClient().from('products').update(row).eq('id', id);
+    if (Number.isFinite(expectedPerTrip)) request = request.eq('quota_per_trip', expectedPerTrip);
+
+    const { data, error } = await request.select(PRODUCT_COLUMNS).maybeSingle();
     if (error) throw error;
+    if (!data) {
+      const conflict = new Error('Kuota produk ini baru saja berubah. Daftar dimuat ulang — silakan coba lagi.');
+      conflict.code = 'KUOTA_BERUBAH';
+      throw conflict;
+    }
     return data;
   };
 
@@ -404,7 +416,7 @@ const AdminUI = (() => {
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
       'product-name', 'product-description', 'product-category', 'product-store', 'product-price', 'product-fee',
-      'product-quota', 'product-image', 'product-error', 'product-error-text',
+      'product-quota', 'product-quota-hint', 'product-image', 'product-error', 'product-error-text',
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
@@ -564,6 +576,10 @@ const AdminUI = (() => {
 
   const editingId = () => editingKey;
 
+  /** A row written before 0.12.0 has no allowance; its remainder is the best stand-in. */
+  const perTripQuota = (product) =>
+    Math.max(0, Math.trunc(Number(product?.quota_per_trip ?? product?.quota_available) || 0));
+
   const renderProductForm = (product) => {
     const editing = Boolean(product?.id);
     editingKey = editing ? String(product.id) : '';
@@ -579,8 +595,17 @@ const AdminUI = (() => {
     els.productStore.value = editing ? String(product.store_location ?? '') : '';
     els.productPrice.value = editing ? String(Math.trunc(Number(product.price) || 0)) : '';
     els.productFee.value = editing ? String(Math.trunc(Number(product.jastip_fee) || 0)) : '';
-    els.productQuota.value = editing ? String(Math.trunc(Number(product.quota_available) || 0)) : '';
+    // The form edits the allowance, not the remainder: saving a name change must
+    // not restock the product.
+    els.productQuota.value = editing ? String(perTripQuota(product)) : '';
     els.productImage.value = editing ? String(product.image_url ?? '') : '';
+
+    if (els.productQuotaHint) {
+      const left = Math.max(0, Math.trunc(Number(product?.quota_available) || 0));
+      els.productQuotaHint.textContent = editing
+        ? `Sisa trip ini: ${left} dari ${perTripQuota(product)}. Menaikkan kuota per trip menambah sisa, menurunkannya mengurangi sisa.`
+        : 'Berapa unit yang bisa dibawa di satu trip. Kuota ini dipakai lagi setiap trip baru.';
+    }
 
     showProductError('');
   };
@@ -621,9 +646,17 @@ const AdminUI = (() => {
     row.querySelector('[data-fee]').textContent = formatRupiah(product.jastip_fee);
 
     const quota = Math.max(0, Math.trunc(Number(product.quota_available) || 0));
+    const allowance = Number(product.quota_per_trip);
     const badge = row.querySelector('[data-quota]');
-    badge.textContent = String(quota);
+    // "left / allowance": the remainder alone cannot tell the admin whether 2
+    // means "2 of 20, nearly gone" or "2 of 2, untouched".
+    badge.textContent = Number.isFinite(allowance)
+      ? `${quota}/${Math.max(0, Math.trunc(allowance))}`
+      : String(quota);
     badge.dataset.state = quota === 0 ? 'empty' : quota <= 3 ? 'low' : 'ok';
+    if (Number.isFinite(allowance)) {
+      badge.title = `Sisa ${quota} dari ${Math.max(0, Math.trunc(allowance))} kuota per trip`;
+    }
 
     row.querySelector('[data-action="edit"]').setAttribute('aria-label', `Ubah ${name}`);
     row.querySelector('[data-action="delete"]').setAttribute('aria-label', `Hapus ${name}`);
@@ -634,8 +667,17 @@ const AdminUI = (() => {
     const list = Array.isArray(products) ? products : [];
     els.productsEmpty?.classList.toggle('hidden', list.length > 0);
     if (els.productsCount) {
+      const totals = list.reduce((acc, item) => {
+        acc.left += Math.max(0, Math.trunc(Number(item.quota_available) || 0));
+        const allowance = Number(item.quota_per_trip);
+        if (Number.isFinite(allowance)) {
+          acc.per += Math.max(0, Math.trunc(allowance));
+          acc.known = true;
+        }
+        return acc;
+      }, { left: 0, per: 0, known: false });
       els.productsCount.textContent = list.length
-        ? `${list.length} produk · ${list.reduce((sum, item) => sum + Math.max(0, Math.trunc(Number(item.quota_available) || 0)), 0)} kuota`
+        ? `${list.length} produk · ${totals.left}${totals.known ? ` dari ${totals.per}` : ''} kuota`
         : '';
     }
 
@@ -1520,6 +1562,9 @@ const AdminApp = (() => {
       });
 
       await refreshTrips();
+      // Every product was restocked to its per-trip allowance; the Produk tab
+      // would otherwise keep showing the old remainders.
+      await refreshProductQuotas();
       const mirror = await AdminApi.fetchTrip().catch(() => null);
       AdminStore.set({
         trip: mirror,
@@ -1528,8 +1573,10 @@ const AdminApp = (() => {
       if (mirror) AdminUI.fillTripForm(mirror);
       els.tripStartForm?.reset();
       AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
+      const restocked = Math.max(0, Math.trunc(Number(started?.restocked) || 0));
       AdminUI.showToast(
-        `Trip ${started?.city ?? city} dibuka. Pesanan lama tetap di trip sebelumnya.`,
+        `Trip ${started?.city ?? city} dibuka. ` +
+        `${restocked} produk diisi ulang ke kuota per trip; pesanan lama tetap di trip sebelumnya.`,
         'success'
       );
       await loadOrders({ quiet: true });
@@ -1572,7 +1619,7 @@ const AdminApp = (() => {
       return { ok: false, message: 'Jastip fee wajib diisi, angka ≥ 0.', focus: els.productFee };
     }
     if (!quotaRaw || !Number.isFinite(quota) || quota < 0) {
-      return { ok: false, message: 'Kuota wajib diisi, angka ≥ 0.', focus: els.productQuota };
+      return { ok: false, message: 'Kuota per trip wajib diisi, angka ≥ 0.', focus: els.productQuota };
     }
     if (imageUrl && !safeImageUrl(imageUrl)) {
       return { ok: false, message: 'URL gambar harus diawali http:// atau https://.', focus: els.productImage };
@@ -1587,7 +1634,7 @@ const AdminApp = (() => {
         store_location: store || null,
         price: Math.trunc(price),
         jastip_fee: Math.trunc(fee),
-        quota_available: Math.trunc(quota),
+        quota_per_trip: Math.trunc(quota),
         image_url: imageUrl || null,
       },
     };
@@ -1605,14 +1652,44 @@ const AdminApp = (() => {
     }
 
     const editingId = String(els.productId.value ?? '');
+    const previous = editingId
+      ? AdminStore.get().products.find((item) => item.id === editingId) ?? null
+      : null;
+    if (editingId && !previous) {
+      // Without the row on screen there is no remainder to adjust from, and
+      // guessing one would silently restock or empty the product.
+      AdminUI.showProductError('Produk ini tidak ada di daftar. Muat ulang halaman lalu coba lagi.');
+      refreshProductQuotas();
+      return;
+    }
+
     busy.product = true;
     AdminUI.showProductError('');
     AdminUI.setProductBusy(true);
 
     try {
-      const saved = editingId
-        ? await AdminApi.updateProduct(editingId, values.row)
-        : await AdminApi.createProduct(values.row);
+      let saved;
+      if (editingId) {
+        // The allowance is what the admin edits; the remainder follows the
+        // difference, so an unrelated edit changes neither number.
+        saved = await AdminApi.updateProduct(
+          editingId,
+          {
+            ...values.row,
+            quota_available: quotaAvailableForCapacity(
+              previous.quota_available,
+              previous.quota_per_trip,
+              values.row.quota_per_trip
+            ),
+          },
+          Number(previous.quota_per_trip)
+        );
+      } else {
+        saved = await AdminApi.createProduct({
+          ...values.row,
+          quota_available: values.row.quota_per_trip,
+        });
+      }
 
       const products = editingId
         ? AdminStore.get().products.map((product) => (product.id === saved.id ? saved : product))
@@ -1624,6 +1701,8 @@ const AdminApp = (() => {
       els.productName.focus();
     } catch (error) {
       console.error('[Admin] save product failed', error);
+      // The allowance moved under us, so the remainder we computed is stale.
+      if (error?.code === 'KUOTA_BERUBAH') await refreshProductQuotas();
       AdminUI.showProductError(mapDbError(error));
     } finally {
       busy.product = false;

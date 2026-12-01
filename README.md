@@ -13,8 +13,10 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    creates the tables, RLS policies, grants and the `submit_jastip_order()` /
    `admin_set_order_status()` / `lookup_order()` RPCs. Re-run it after upgrading:
    it is idempotent and drops the pre-0.5.0 write policies. Upgrading an existing
-   project that predates 0.10.0 also needs
-   `supabase/migrations/0.10.0-order-lookup.sql` (it adds `lookup_order()`).
+   project also needs the deltas it has not seen yet, in order:
+   `0.10.0-order-lookup.sql` (adds `lookup_order()`),
+   `0.11.0-trip-attribution.sql` (trips, and `orders.trip_id`) and
+   `0.12.0-trip-quotas.sql` (adds `products.quota_per_trip`).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -138,12 +140,15 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    in full.
    "Mulai trip baru" archives the current trip (closed, no longer accepting
    orders) and opens the next one. Orders keep the trip they were placed under,
-   so a finished trip stays readable as its own list. Product quotas are not
-   reset — restock them on the Produk tab if the new trip needs its own
-   allowance.
-2. **Produk** — add or edit products; set quota to `0` to hide a product from the
-   store while keeping past orders intact. Products already referenced by an
-   order cannot be deleted (foreign key) — retire them via quota instead.
+   so a finished trip stays readable as its own list. Every product is restocked
+   to its *kuota per trip*, so last trip's leftovers do not carry over.
+2. **Produk** — add or edit products. *Kuota per trip* is how many units you can
+   bring on one trip; the badge shows what is left of it (`7/10`). Raising the
+   number adds to what is left, so `+5` mid-trip means five more available, and
+   saving the form without touching the number changes nothing. Set it to `0` to
+   hide a product from the store while keeping past orders intact. Products
+   already referenced by an order cannot be deleted (foreign key) — retire them
+   via the quota instead.
    An optional description (500 characters) shows up in the storefront as a
    collapsible "Detail produk" panel on the product card.
 3. **Pesanan** — advance an order through

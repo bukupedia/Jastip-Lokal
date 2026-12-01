@@ -11,6 +11,18 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- A new trip is stocked from scratch. `quota_available` was the only number a
+  product had, and orders decrement it, so all it could ever say was what was
+  left — never what the product was stocked with. Starting a trip in Yogyakarta
+  inherited Bandung's remainders and the admin had to re-type every number.
+  `products.quota_per_trip` is that missing allowance: the Produk form edits it,
+  the badge reads `7/10`, and `admin_start_trip()` copies it back into
+  `quota_available` when a trip starts. The order path is untouched, so this
+  cannot change how stock is counted. Raising the allowance mid-trip adds the
+  difference to what is left; the write is guarded on the old value so two
+  sessions cannot lose stock. Existing products are seeded with their remainder,
+  the best guess the data allows — correct any that are wrong on the Produk tab.
+
 - Every order is now stamped with the trip it was placed under. `trip_settings`
   used to be the only description of "the trip", so editing the city or the PO
   close date silently rewrote the meaning of every past order — there was

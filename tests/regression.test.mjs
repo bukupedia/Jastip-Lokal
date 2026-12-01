@@ -45,12 +45,12 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
   configCtx
 );
 const {
   calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
-  statusLabel, statusHint, sanitizeFilterTerm, pageBounds,
+  quotaAvailableForCapacity, statusLabel, statusHint, sanitizeFilterTerm, pageBounds,
 } = configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
@@ -577,11 +577,18 @@ check('saving a trip writes the row and the storefront mirror together', () => {
   assert.match(start, /update public\.trip_settings/);
 });
 
-check('the 0.11.0 migration and schema.sql define the same functions', () => {
-  for (const name of ['submit_jastip_order', 'admin_save_trip', 'admin_start_trip']) {
+check('every migration and schema.sql define the same functions', () => {
+  // Each function is compared against the delta that defined it *last*: an
+  // older migration is history and must not be edited to keep a test happy.
+  const owners = {
+    submit_jastip_order: tripsMigration,
+    admin_save_trip: tripsMigration,
+    admin_start_trip: read('supabase/migrations/0.12.0-trip-quotas.sql'),
+  };
+  for (const [name, migration] of Object.entries(owners)) {
     const marker = `create or replace function public.${name}`;
-    assert.ok(sqlBlock(tripsMigration, marker), `the migration is missing ${name}`);
-    assert.equal(sqlBlock(tripsMigration, marker), sqlBlock(sql, marker), `${name} has drifted`);
+    assert.ok(sqlBlock(migration, marker), `${name} is missing from its migration`);
+    assert.equal(sqlBlock(migration, marker), sqlBlock(sql, marker), `${name} has drifted`);
   }
 });
 
@@ -623,6 +630,74 @@ check('orders can be filtered by trip', () => {
 check('the customer lookup learns nothing about trips', () => {
   const fn = sqlBlock(sql, 'create or replace function public.lookup_order');
   assert.ok(!/trip_id|trip_city/.test(fn), 'the public lookup must not expose trip internals');
+});
+
+/* ==========================================================================
+ * trip quotas (0.12.0)
+ * ==========================================================================*/
+section('trip quotas');
+
+const quotMigration = read('supabase/migrations/0.12.0-trip-quotas.sql');
+
+check('starting a trip restocks every product', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.admin_start_trip');
+  assert.match(fn, /update public\.products\s+set quota_available = quota_per_trip/);
+  // The order path must not have moved: this release only adds a second number.
+  const submit = sqlBlock(sql, 'create or replace function public.submit_jastip_order');
+  assert.match(submit, /set quota_available = quota_available - v_row\.quantity/, 'ordering still deducts');
+  assert.ok(!/quota_per_trip/.test(submit), 'ordering must not read the allowance');
+});
+
+check('the allowance survives a re-run and a fresh install', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', quotMigration]]) {
+    assert.match(src, /add column if not exists quota_per_trip int/, `${name}: no additive column`);
+    assert.match(
+      src,
+      /update public\.products set quota_per_trip = quota_available where quota_per_trip is null/,
+      `${name}: the backfill must be idempotent`
+    );
+    assert.match(src, /alter column quota_per_trip set not null/, `${name}: nullable allowance`);
+    assert.match(src, /check \(quota_per_trip >= 0\)/, `${name}: negative allowance allowed`);
+  }
+  assert.match(sql, /quota_per_trip   int         not null/, 'a fresh install needs the column too');
+});
+
+check('a new trip does not touch orders', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.admin_start_trip');
+  assert.ok(!/update public\.orders/.test(fn), 'starting a trip must not rewrite history');
+});
+
+check('changing the allowance moves what is left by the same amount', () => {
+  // Nothing taken yet, allowance 10 -> 15: five more available.
+  assert.equal(quotaAvailableForCapacity(10, 10, 15), 15);
+  // Three taken (10 left of 13), allowance 13 -> 10: takes three away.
+  assert.equal(quotaAvailableForCapacity(10, 13, 10), 7);
+  // Saving the form without touching the number changes nothing.
+  assert.equal(quotaAvailableForCapacity(7, 10, 10), 7);
+  // Lowering below what is already sold stops at zero, never negative.
+  assert.equal(quotaAvailableForCapacity(1, 10, 2), 0);
+  // Junk in, zero out — never NaN.
+  assert.equal(quotaAvailableForCapacity(undefined, null, '7'), 7);
+  assert.equal(quotaAvailableForCapacity(3, 3, undefined), 0);
+});
+
+check('the panel edits the allowance, not the remainder', () => {
+  assert.match(adminSrc, /quota_per_trip: Math\.trunc\(quota\)/, 'the form field writes quota_per_trip');
+  assert.match(adminSrc, /quotaAvailableForCapacity\(\s*previous\.quota_available/, 'the edit adjusts the remainder');
+  assert.match(adminSrc, /quota_available: values\.row\.quota_per_trip/, 'a new product starts full');
+  assert.match(adminHtml, /for="product-quota">Kuota per trip</, 'the label must say what the number is');
+});
+
+check('two admins editing the same allowance cannot lose stock', () => {
+  // The remainder is written as a difference, so it is only correct if the
+  // allowance it was computed from is still there.
+  assert.match(adminSrc, /if \(Number\.isFinite\(expectedPerTrip\)\) request = request\.eq\('quota_per_trip', expectedPerTrip\)/);
+  assert.match(adminSrc, /error\?\.code === 'KUOTA_BERUBAH'/);
+});
+
+check('the Produk tab is repainted after a restock', () => {
+  const start = blockAt(adminSrc, 'const handleStartTrip = async');
+  assert.match(start, /await refreshProductQuotas\(\)/, 'otherwise the quotas on screen are one trip old');
 });
 
 /* ==========================================================================

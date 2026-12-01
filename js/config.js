@@ -3,6 +3,7 @@
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
+ * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, statusLabel, statusHint,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -239,6 +240,23 @@ function tripLabel(trip) {
     return stamp === '—' ? city : `${city} · mulai ${stamp}`;
   }
   return city;
+}
+
+/**
+ * What is still available after the admin changes a product's per-trip
+ * allowance. "Capacity" is what they can bring per trip; "available" is what is
+ * left of it. Raising the allowance by 5 adds 5 available; lowering it by 5
+ * takes 5 away, never below zero.
+ * @param {number} available what is left now
+ * @param {number} previousCapacity the allowance before the edit
+ * @param {number} nextCapacity the allowance the admin typed
+ * @returns {number} whole units
+ */
+function quotaAvailableForCapacity(available, previousCapacity, nextCapacity) {
+  const left = Math.max(0, Math.trunc(Number(available) || 0));
+  const before = Math.max(0, Math.trunc(Number(previousCapacity) || 0));
+  const after = Math.max(0, Math.trunc(Number(nextCapacity) || 0));
+  return Math.max(0, left + (after - before));
 }
 
 function safeImageUrl(value) {

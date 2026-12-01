@@ -116,6 +116,9 @@ create table if not exists public.products (
   price            bigint      not null,
   jastip_fee       bigint      not null default 10000,
   quota_available  int         not null,
+  -- The allowance the admin sets per trip. quota_available is what is left of
+  -- it; admin_start_trip() copies this back into quota_available.
+  quota_per_trip   int         not null,
   image_url        text,
   description      text,
   created_at       timestamptz not null default now(),
@@ -124,6 +127,7 @@ create table if not exists public.products (
   constraint products_price_chk    check (price >= 0),
   constraint products_fee_chk      check (jastip_fee >= 0),
   constraint products_quota_chk    check (quota_available >= 0),
+  constraint products_quota_per_trip_chk check (quota_per_trip >= 0),
   constraint products_desc_chk     check (description is null or length(btrim(description)) <= 500)
 );
 
@@ -133,6 +137,17 @@ alter table public.products add column if not exists description text;
 alter table public.products drop constraint if exists products_desc_chk;
 alter table public.products add constraint products_desc_chk
   check (description is null or length(btrim(description)) <= 500);
+
+-- 0.12.0: the per-trip allowance. Orders decrement quota_available, so the
+-- remaining number could never say what the product was stocked with; a new
+-- trip inherited the previous trip's remainders. Existing products are seeded
+-- with their remainder — the only number the data has.
+alter table public.products add column if not exists quota_per_trip int;
+update public.products set quota_per_trip = quota_available where quota_per_trip is null;
+alter table public.products alter column quota_per_trip set not null;
+alter table public.products drop constraint if exists products_quota_per_trip_chk;
+alter table public.products add constraint products_quota_per_trip_chk
+  check (quota_per_trip >= 0);
 
 create index if not exists products_category_idx   on public.products (category);
 create index if not exists products_created_at_idx on public.products (created_at desc);
@@ -1157,9 +1172,10 @@ security definer
 set search_path = ''
 as $fn$
 declare
-  v_city text;
-  v_eta  text;
-  v_trip public.trips;
+  v_city      text;
+  v_eta       text;
+  v_trip      public.trips;
+  v_restocked int;
 begin
   perform public.assert_admin();
 
@@ -1193,6 +1209,14 @@ begin
          is_open          = true
    where id = 1;
 
+  -- A new trip is stocked from scratch: what the admin set per trip becomes
+  -- available again. Orders already placed belong to the archived trip and are
+  -- not touched. The `<>` guard only skips rows that already match.
+  update public.products
+     set quota_available = quota_per_trip
+   where quota_available <> quota_per_trip;
+  get diagnostics v_restocked = row_count;
+
   return jsonb_build_object(
     'id',               v_trip.id,
     'city',             v_trip.city,
@@ -1200,7 +1224,8 @@ begin
     'arrival_estimate', v_trip.arrival_estimate,
     'is_open',          v_trip.is_open,
     'is_active',        v_trip.is_active,
-    'created_at',       v_trip.created_at
+    'created_at',       v_trip.created_at,
+    'restocked',        v_restocked
   );
 
 exception
@@ -1215,7 +1240,7 @@ end;
 $fn$;
 
 comment on function public.admin_start_trip(text, timestamptz, text) is
-  'Archives the active trip and opens a new one. Existing orders keep their trip_id. Admins only.';
+  'Archives the active trip, opens a new one and restocks every product to quota_per_trip. Existing orders keep their trip_id. Admins only.';
 
 revoke all on function public.admin_start_trip(text, timestamptz, text)
   from public, anon, authenticated, service_role;

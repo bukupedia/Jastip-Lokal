@@ -118,6 +118,10 @@ Supabase project.
 
 `products.category` is one of `Kuliner | Oleh-oleh | Fashion | Kerajinan`.
 
+`products.quota_per_trip` is required (`>= 0`): the number the admin can bring on
+one trip. `quota_available` is what is left of it and is the only number the
+storefront and the order RPCs read.
+
 `products.description` is optional (≤ 500 characters, `products_desc_chk`) and
 is rendered only through `textContent` inside a `<details>` panel. It is part of
 the `PRODUCT_COLUMNS` / storefront select list, so **run the schema migration
@@ -154,8 +158,25 @@ behaviour as before.
 
 Orders placed before 0.11.0 are attributed to whatever trip was active when the
 migration ran. That is a guess and the docs say so — nothing older recorded the
-trip. Quotas are **not** reset by `admin_start_trip()`: whether a new trip should
-get a fresh allowance is a product decision that is still open.
+trip.
+
+### Quotas are per trip (0.12.0)
+
+`products.quota_available` is what is *left*, and orders decrement it, so it can
+never say what the product was stocked with. `products.quota_per_trip` is that
+allowance (`not null`, `>= 0`); `admin_start_trip()` copies it back into
+`quota_available` for every product in the same transaction, which is what makes
+"a new trip is stocked from scratch" true. **The order path never reads it** —
+`submit_jastip_order()` and the status moves still only touch `quota_available`,
+so attribution and restocking cannot change how stock is counted.
+
+The panel edits the allowance, not the remainder, and writes the remainder as a
+difference: `quota_available + (new − old)` clamped at zero, via
+`quotaAvailableForCapacity()` in `config.js`. That is why saving a name change
+cannot restock a product, and why `updateProduct()` also filters on the old
+`quota_per_trip` — if another session moved the allowance, the difference would
+be wrong, so the write matches 0 rows and the panel reloads instead of guessing
+(`KUOTA_BERUBAH`).
 
 ### RPC
 
@@ -329,8 +350,9 @@ Run these in order, and all of them are safe to re-run:
 
 1. `supabase/schema.sql`
 2. the deltas in `supabase/migrations/` the project has not seen yet (today:
-   `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`) — an existing
-   project needs these even though `schema.sql` already contains their objects
+   `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`,
+   `0.12.0-trip-quotas.sql`) — an existing project needs these even though
+   `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -349,6 +371,13 @@ panel therefore survives a frontend-first deploy, but nobody gets attribution
 until `0.11.0-trip-attribution.sql` runs. Both are safe to re-run: the backfill
 only touches `orders.trip_id is null`, and the trip insert only happens when no
 trip is active.
+
+0.12.0 has **no** such fallback, on purpose. The Produk tab selects
+`quota_per_trip`; on an older database that select fails whole and the panel says
+"Skema database belum diperbarui" instead of showing products whose allowance it
+cannot edit correctly. A silent fallback there would mean a Trip tab that claims
+to restock and a form that quietly writes a different column. Run the SQL first —
+the order list still works meanwhile, because its columns degrade one at a time.
 
 ### RLS summary
 
@@ -385,6 +414,26 @@ The v0.5.0 hardening was re-verified the same way from an empty database: direct
 `INSERT`/`UPDATE` on `orders`/`order_items` rejected for both roles, status RPC
 guards, quota compensation (no double restore on a repeated cancel), audit rows,
 and idempotent re-runs of `schema.sql`.
+
+No local Postgres here, and no root to install one. `@electric-sql/pglite`
+(Postgres in WASM, `npm i` in a scratch dir, no root needed) runs the real files
+end to end — worth the two minutes before shipping anything that touches stock:
+
+```js
+const db = await new PGlite();
+await db.exec(`create role anon; create role authenticated; create role service_role;
+  create schema auth; create table auth.users (id uuid primary key, email text);
+  create or replace function auth.uid() returns uuid language sql stable
+    as $$ select nullif(current_setting('test.uid', true), '')::uuid $$;`);
+await db.exec(read('supabase/schema.sql'));       // then re-run it: idempotent
+await db.exec(`set role authenticated; set test.uid = '<admin-uuid>';`);
+// … drive admin_start_trip(), submit_jastip_order() as `anon`, assert, `reset role`
+```
+
+That is how 0.11.0 and 0.12.0 were checked: an order is stamped with the active
+trip, `admin_start_trip()` restocks to `quota_per_trip` (and reports how many
+rows it touched), cancelling still returns stock, the storefront mirror follows,
+and the 0.12.0 delta upgrades a 0.11.0-era catalogue in place.
 
 ## Phase 3 — cart, DP calculator, Supabase + WhatsApp checkout
 

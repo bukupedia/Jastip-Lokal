@@ -268,8 +268,9 @@
             </summary>
             <p class="mt-2 text-xs leading-relaxed text-slate-500">
               Trip yang sedang aktif ditutup dan diarsipkan; trip baru langsung dibuka. Pesanan lama
-              tetap tercatat di trip lamanya, dan kuota produk
-              <span class="font-semibold text-slate-700">tidak</span> direset otomatis.
+              tetap tercatat di trip lamanya. Kuota setiap produk diisi ulang ke
+              <span class="font-semibold text-slate-700">kuota per trip</span>-nya, jadi sisa stok trip
+              sebelumnya tidak ikut terbawa.
             </p>
 
             <form id="trip-start-form" class="mt-4 grid gap-4 sm:grid-cols-2" novalidate>
@@ -336,8 +337,9 @@
                 <input id="product-fee" type="number" min="0" step="500" inputmode="numeric" class="field" placeholder="10000" />
               </div>
               <div>
-                <label class="label" for="product-quota">Kuota tersedia</label>
+                <label class="label" for="product-quota">Kuota per trip</label>
                 <input id="product-quota" type="number" min="0" step="1" inputmode="numeric" class="field" placeholder="10" />
+                <p id="product-quota-hint" class="mt-1 text-[11px] leading-snug text-slate-500"></p>
               </div>
               <div>
                 <label class="label" for="product-image">URL gambar (opsional)</label>
