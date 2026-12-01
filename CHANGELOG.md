@@ -11,6 +11,21 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- Every order is now stamped with the trip it was placed under. `trip_settings`
+  used to be the only description of "the trip", so editing the city or the PO
+  close date silently rewrote the meaning of every past order — there was
+  nothing to tell last month's list from this month's. Trips now have their own
+  table, exactly one row is active (a partial unique index, not a convention),
+  and `orders.trip_id` plus a `trip_city` snapshot keep old orders readable
+  after a rename. The Pesanan tab gains a trip filter and names the trip on each
+  row; the Trip tab gains "Mulai trip baru", which archives the current trip and
+  opens the next. `trip_settings` stays the storefront's read model and is
+  mirrored from the trip row in the same transaction, so `js/app.js` and any
+  cached copy of it keep working untouched. Orders placed before this release
+  are attributed to the trip that was active when the migration ran — a guess,
+  but the only one the data allows. Product quotas are deliberately not reset by
+  a new trip: that is a product decision, still open.
+
 - The admin order list pages, filters and searches. It asked for 200 rows and
   said nothing, so order 201 onwards was simply invisible; it now asks for 50 at
   a time with an exact count and says where you are ("Menampilkan 51–100 dari

@@ -130,6 +130,33 @@ before deploying frontend code that selects it** — otherwise PostgREST answers
 `orders` keeps the invariant `dp_amount + remaining_amount = total_amount`
 (`orders_amount_sum_chk`).
 
+### Trips and order attribution (0.11.0)
+
+`public.trips` is one row per jastip trip. Exactly one row has `is_active = true`
+— a partial unique index (`trips_one_active_idx`) enforces it, so there is no
+pointer column to drift. `orders.trip_id` (FK, `on delete restrict`) says which
+trip an order belonged to, and `orders.trip_city` is a snapshot of `trips.city`
+at order time so an old order still reads correctly after a rename.
+
+`trip_settings` did **not** go away: it stays the storefront's read model, and
+`admin_save_trip()` / `admin_start_trip()` mirror the active trip into it in the
+same transaction. That is why `js/app.js` and any cached copy of it need no
+change. The panel prefers the RPCs and falls back to the old direct `UPDATE` of
+`trip_settings` on `42883`/`PGRST202`, so a deploy that lands before the
+migration keeps working — the trip filter and the per-row trip label stay hidden
+behind a one-line note until the SQL is applied.
+
+`submit_jastip_order()` stamps the active trip and **refuses** to create an order
+when there is none (`P0005`, the same code it already used for an unconfigured
+trip): an unattributed order is the problem the column exists to prevent. The
+availability checks still read `trip_settings`, so a cached client sees the same
+behaviour as before.
+
+Orders placed before 0.11.0 are attributed to whatever trip was active when the
+migration ran. That is a guess and the docs say so — nothing older recorded the
+trip. Quotas are **not** reset by `admin_start_trip()`: whether a new trip should
+get a fresh allowance is a product decision that is still open.
+
 ### RPC
 
 ```js
@@ -302,8 +329,8 @@ Run these in order, and all of them are safe to re-run:
 
 1. `supabase/schema.sql`
 2. the deltas in `supabase/migrations/` the project has not seen yet (today:
-   `0.10.0-order-lookup.sql`) — an existing project needs these even though
-   `schema.sql` already contains their objects
+   `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`) — an existing
+   project needs these even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -315,11 +342,20 @@ to the legacy column list on `42703`/`PGRST204` so a wrong-order deploy degrades
 (the deadline hint disappears) instead of going down, and the admin panel maps
 those codes to "run schema.sql first". Don't rely on the fallback: migrate first.
 
+0.11.0 follows the same rule, with one more fallback on the admin side: the order
+list asks for `trip_id, trip_city`, and if PostgREST answers `42703` it retries
+without them (`ORDER_SELECT_BASE`), hides the trip filter and shows the note. The
+panel therefore survives a frontend-first deploy, but nobody gets attribution
+until `0.11.0-trip-attribution.sql` runs. Both are safe to re-run: the backfill
+only touches `orders.trip_id is null`, and the trip insert only happens when no
+trip is active.
+
 ### RLS summary
 
 | table          | anon           | admin (in `public.admins`) |
 |----------------|----------------|----------------------------|
 | trip_settings  | SELECT         | all                        |
+| trips          | —              | all                        |
 | products       | SELECT         | all                        |
 | orders         | —              | SELECT                     |
 | order_items    | —              | SELECT                     |
@@ -328,7 +364,9 @@ those codes to "run schema.sql first". Don't rely on the fallback: migrate first
 
 A signed-in non-admin can read `trip_settings` and `products` and nothing else:
 `orders`/`order_items`/`order_events` return 0 rows, writes hit 0 rows or the
-policy, and `admin_set_order_status()` answers `42501`.
+policy, and `admin_set_order_status()` answers `42501`. `trips` is admin-only on
+purpose — the storefront reads the mirror in `trip_settings`, so `anon` has no
+privilege on it at all and cannot enumerate past or upcoming trips.
 
 No client role holds `INSERT`/`UPDATE`/`DELETE` on `orders`, `order_items` or
 `order_events`; both RPCs are `SECURITY DEFINER` and write as the table owner.

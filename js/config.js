@@ -2,7 +2,7 @@
  * js/config.js — configuration + shared, side-effect-free helpers
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
- * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose,
+ * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, statusLabel, statusHint,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -221,6 +221,26 @@ function msUntilTripClose(trip, now = Date.now()) {
  * @param {unknown} value
  * @returns {string} empty string when the URL is unusable
  */
+/**
+ * One trip as one line of text. Two trips to the same city must stay
+ * distinguishable, so the close date (or the start date when no deadline is
+ * set) is part of the label.
+ * @param {{ city?: string, close_date?: string, created_at?: string }} trip
+ * @returns {string} e.g. "Bandung · tutup 12 Des 2026"
+ */
+function tripLabel(trip) {
+  const city = String(trip?.city ?? '').trim() || 'Trip tanpa kota';
+  if (trip?.close_date) {
+    const stamp = formatDateTimeId(trip.close_date, { withTime: false });
+    return stamp === '—' ? city : `${city} · tutup ${stamp}`;
+  }
+  if (trip?.created_at) {
+    const stamp = formatDateTimeId(trip.created_at, { withTime: false });
+    return stamp === '—' ? city : `${city} · mulai ${stamp}`;
+  }
+  return city;
+}
+
 function safeImageUrl(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';

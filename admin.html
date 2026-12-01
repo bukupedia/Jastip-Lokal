@@ -260,6 +260,39 @@
               <span id="trip-saved-at" class="text-xs text-slate-500"></span>
             </div>
           </form>
+
+          <details id="trip-start" class="card mt-4 p-5 sm:p-6">
+            <summary class="cursor-pointer text-sm font-extrabold text-slate-900">
+              <i class="fa-solid fa-plus mr-1 text-brand-600" aria-hidden="true"></i>
+              Mulai trip baru
+            </summary>
+            <p class="mt-2 text-xs leading-relaxed text-slate-500">
+              Trip yang sedang aktif ditutup dan diarsipkan; trip baru langsung dibuka. Pesanan lama
+              tetap tercatat di trip lamanya, dan kuota produk
+              <span class="font-semibold text-slate-700">tidak</span> direset otomatis.
+            </p>
+
+            <form id="trip-start-form" class="mt-4 grid gap-4 sm:grid-cols-2" novalidate>
+              <div class="sm:col-span-2">
+                <label class="label" for="trip-start-city">Kota tujuan</label>
+                <input id="trip-start-city" type="text" maxlength="80" class="field" placeholder="Contoh: Yogyakarta" />
+              </div>
+              <div>
+                <label class="label" for="trip-start-close">PO ditutup pada</label>
+                <input id="trip-start-close" type="datetime-local" class="field" />
+              </div>
+              <div>
+                <label class="label" for="trip-start-arrival">Estimasi tiba</label>
+                <input id="trip-start-arrival" type="text" maxlength="120" class="field" placeholder="±3 hari setelah PO ditutup" />
+              </div>
+              <div class="sm:col-span-2">
+                <button id="trip-start-submit" type="submit" class="btn-primary">
+                  <span id="trip-start-spinner" class="hidden"><i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i></span>
+                  <span id="trip-start-label">Mulai trip baru</span>
+                </button>
+              </div>
+            </form>
+          </details>
         </section>
 
         <!-- ---------------- PRODUK ---------------- -->
@@ -372,6 +405,11 @@
                 <label class="label" for="orders-status">Status</label>
                 <select id="orders-status" class="field"></select>
               </div>
+              <!-- 0.11.0: shown by js/admin.js once it knows trips are attributable. -->
+              <div id="orders-trip-field" class="w-56 hidden">
+                <label class="label" for="orders-trip">Trip</label>
+                <select id="orders-trip" class="field"></select>
+              </div>
               <div class="min-w-[13rem] flex-1">
                 <label class="label" for="orders-search">Cari pesanan</label>
                 <div class="relative">
@@ -385,6 +423,12 @@
                 <i class="fa-solid fa-xmark" aria-hidden="true"></i> Reset
               </button>
             </div>
+            <p id="orders-trip-note" class="mt-3 hidden text-[11px] font-medium text-amber-700">
+              <i class="fa-solid fa-circle-info mr-1" aria-hidden="true"></i>
+              Atribusi trip belum aktif. Jalankan
+              <code class="rounded bg-amber-50 px-1 py-0.5">supabase/migrations/0.11.0-trip-attribution.sql</code>
+              untuk menandai setiap pesanan dengan tripnya.
+            </p>
             <p id="orders-summary" class="mt-3 text-xs font-medium text-slate-500" role="status" aria-live="polite"></p>
           </div>
 
@@ -448,6 +492,7 @@
         <p data-code class="font-mono text-xs font-bold text-slate-800"></p>
         <p data-date class="text-[11px] text-slate-500"></p>
         <p data-courier class="text-[11px] text-slate-500"></p>
+        <p data-trip class="mt-0.5 hidden text-[11px] font-medium text-brand-700"></p>
       </td>
       <td class="px-3 py-3">
         <p data-customer class="text-sm font-semibold text-slate-800"></p>

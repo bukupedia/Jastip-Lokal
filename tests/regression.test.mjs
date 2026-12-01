@@ -45,12 +45,12 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
   configCtx
 );
 const {
-  calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint,
-  sanitizeFilterTerm, pageBounds,
+  calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
+  statusLabel, statusHint, sanitizeFilterTerm, pageBounds,
 } = configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
@@ -524,6 +524,105 @@ check('.hidden actually hides, even on a .btn', () => {
   // beat .hidden: the Reset button and the WhatsApp link both stayed visible.
   assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(adminHtml), 'admin.html needs the guard');
   assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(read('cek.html')), 'cek.html needs it too');
+});
+
+/* ==========================================================================
+ * trip attribution (0.11.0)
+ * ==========================================================================*/
+section('trip attribution');
+
+const tripsMigration = read('supabase/migrations/0.11.0-trip-attribution.sql');
+
+check('an order is stamped with the trip that was active', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.submit_jastip_order');
+  assert.match(fn, /from public\.trips t\s+where t\.is_active/, 'the RPC must look up the active trip');
+  assert.match(fn, /insert into public\.orders \([\s\S]*trip_id, trip_city/, 'the order row must carry the trip');
+  // No trip to belong to is a refusal, not a null column: an unattributed order
+  // is the exact problem this column exists to prevent.
+  assert.match(fn, /if v_trip_id is null then[\s\S]*TRIP_NOT_CONFIGURED/);
+});
+
+check('only one trip can be active at a time', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', tripsMigration]]) {
+    assert.match(
+      src,
+      /create unique index if not exists trips_one_active_idx\s+on public\.trips \(is_active\)\s+where is_active/,
+      `${name}: the partial unique index is what makes "active" unambiguous`
+    );
+  }
+});
+
+check('anon cannot read trips', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', tripsMigration]]) {
+    assert.match(src, /alter table public\.trips\s+enable row level security/, `${name}: RLS off is a leak`);
+  }
+  const policies = sql.slice(sql.indexOf('-- trips ---'), sql.indexOf('-- products ---'));
+  assert.ok(policies.length > 0, 'trips policies are missing');
+  assert.ok(!/to anon/.test(policies), 'trips must never be readable by anon');
+  assert.match(sql, /grant select, insert, update, delete on table public\.trips to authenticated;/);
+  assert.ok(!/grant[^;]*on table public\.trips[^;]*to anon/.test(sql));
+});
+
+check('saving a trip writes the row and the storefront mirror together', () => {
+  const save = sqlBlock(sql, 'create or replace function public.admin_save_trip');
+  assert.match(save, /perform public\.assert_admin\(\)/);
+  assert.match(
+    save,
+    /update public\.trip_settings[\s\S]*destination_city\s+= v_trip\.city/,
+    'the mirror is what keeps the banner and the cached storefront correct'
+  );
+  const start = sqlBlock(sql, 'create or replace function public.admin_start_trip');
+  assert.match(start, /perform public\.assert_admin\(\)/);
+  assert.match(start, /set is_active\s+= false[\s\S]*where is_active/, 'starting a trip archives the old one');
+  assert.match(start, /update public\.trip_settings/);
+});
+
+check('the 0.11.0 migration and schema.sql define the same functions', () => {
+  for (const name of ['submit_jastip_order', 'admin_save_trip', 'admin_start_trip']) {
+    const marker = `create or replace function public.${name}`;
+    assert.ok(sqlBlock(tripsMigration, marker), `the migration is missing ${name}`);
+    assert.equal(sqlBlock(tripsMigration, marker), sqlBlock(sql, marker), `${name} has drifted`);
+  }
+});
+
+check('the backfill attributes old orders once, never twice', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', tripsMigration]]) {
+    assert.match(src, /update public\.orders o\s+set trip_id\s+= t\.id/, `${name}: no backfill`);
+    assert.match(src, /and o\.trip_id is null/, `${name}: the backfill must be idempotent`);
+  }
+});
+
+check('two trips to the same city are distinguishable', () => {
+  const first = tripLabel({ city: 'Bandung', close_date: '2026-11-01T10:00:00Z' });
+  const second = tripLabel({ city: 'Bandung', close_date: '2026-12-01T10:00:00Z' });
+  assert.notEqual(first, second, 'same city, different trips, same label');
+  assert.match(first, /^Bandung/);
+  assert.equal(tripLabel(null), 'Trip tanpa kota');
+});
+
+check('the order list still renders without 0.11.0', () => {
+  // The column cannot be asked for before it exists: the list must survive the
+  // first request failing and come back without attribution.
+  assert.match(adminSrc, /const ORDER_SELECT_BASE =/);
+  assert.match(
+    adminSrc,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(false\)/,
+    'a missing column must retry, not blank the panel'
+  );
+  assert.match(adminSrc, /attribution: tripAttribution !== false/);
+});
+
+check('orders can be filtered by trip', () => {
+  assert.match(adminSrc, /if \(withTrip && trip !== 'ALL'\) request = request\.eq\('trip_id', trip\)/);
+  assert.match(adminHtml, /id="orders-trip"/);
+  assert.match(adminHtml, /id="orders-trip-field"/);
+  // The filter is hidden, not shown empty, when the schema is older.
+  assert.match(adminSrc, /els\.ordersTripField\?\.classList\.toggle\('hidden', !available\)/);
+});
+
+check('the customer lookup learns nothing about trips', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.lookup_order');
+  assert.ok(!/trip_id|trip_city/.test(fn), 'the public lookup must not expose trip internals');
 });
 
 /* ==========================================================================

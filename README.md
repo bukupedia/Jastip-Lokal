@@ -136,6 +136,11 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    the payment window controls when unpaid orders expire. The DP percentage is
    not editable: it is fixed at 50%, and buyers choose between that and paying
    in full.
+   "Mulai trip baru" archives the current trip (closed, no longer accepting
+   orders) and opens the next one. Orders keep the trip they were placed under,
+   so a finished trip stays readable as its own list. Product quotas are not
+   reset — restock them on the Produk tab if the new trip needs its own
+   allowance.
 2. **Produk** — add or edit products; set quota to `0` to hide a product from the
    store while keeping past orders intact. Products already referenced by an
    order cannot be deleted (foreign key) — retire them via quota instead.
@@ -148,6 +153,8 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    stored status is identical.
    The list pages 50 at a time and says where you are ("Menampilkan 51–100 dari
    123 pesanan"), so nothing disappears after the first screenful. Filter by
-   status, or search a code, a name or a WhatsApp number — `0895…` finds a row
-   stored as `62895…`. The number on the Pesanan tab is every order still waiting
-   for payment, not just the ones on screen.
+   status or by trip, or search a code, a name or a WhatsApp number — `0895…`
+   finds a row stored as `62895…`. Each row names the trip it was placed under,
+   so last month's orders cannot be mistaken for this month's. The number on the
+   Pesanan tab is every order still waiting for payment, not just the ones on
+   screen.

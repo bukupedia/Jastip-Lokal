@@ -59,10 +59,51 @@ alter table public.trip_settings
   add constraint trip_settings_expiry_chk
   check (pending_dp_expiry_minutes between 0 and 20160);
 
-insert into public.trip_settings (id) values (1) on conflict (id) do nothing;
+-- A brand-new project starts closed: until a trip exists there is nothing to
+-- sell against, and submit_jastip_order() refuses an unattributed order (P0005).
+-- The Trip tab creates the first trip and opens it. Existing rows keep their
+-- value — this insert does nothing on a re-run.
+insert into public.trip_settings (id, is_open) values (1, false) on conflict (id) do nothing;
 
 comment on table public.trip_settings is
-  'Single-row configuration of the currently active jastip trip.';
+  'Single-row configuration of the currently active jastip trip. It is the storefront read model; the trip itself lives in public.trips.';
+
+-- ----------------------------------------------------------------------------
+-- 1b. trips — one row per jastip trip (0.11.0)
+--
+--  trip_settings used to be the only description of "the trip", so editing the
+--  city or the close date quietly rewrote the meaning of every past order. A
+--  trip now has an identity and orders point at it. Exactly one row is active
+--  (partial unique index), and admin_save_trip()/admin_start_trip() mirror the
+--  active row into trip_settings so the storefront keeps reading what it always
+--  read.
+-- ----------------------------------------------------------------------------
+create table if not exists public.trips (
+  id               uuid        primary key default gen_random_uuid(),
+  city             text        not null,
+  close_date       timestamptz,
+  arrival_estimate text,
+  is_open          boolean     not null default true,
+  is_active        boolean     not null default true,
+  created_at       timestamptz not null default now(),
+  archived_at      timestamptz,
+  constraint trips_city_len_chk check (length(btrim(city)) between 1 and 80),
+  constraint trips_eta_len_chk  check (arrival_estimate is null or length(arrival_estimate) <= 120)
+);
+
+-- One active trip, enforced by the database rather than by the panel.
+create unique index if not exists trips_one_active_idx
+  on public.trips (is_active)
+  where is_active;
+
+create index if not exists trips_created_at_idx on public.trips (created_at desc);
+
+comment on table public.trips is
+  'One row per jastip trip. Exactly one row has is_active = true; new orders are stamped with it.';
+comment on column public.trips.is_active is
+  'The active trip. Archiving (admin_start_trip) sets this false and is_open false in the same statement.';
+comment on column public.trips.is_open is
+  'Whether the PO for this trip accepts orders. Mirrored into trip_settings.is_open.';
 
 -- ----------------------------------------------------------------------------
 -- 2. products — catalogue managed by the admin
@@ -131,6 +172,28 @@ alter table public.orders add constraint orders_scheme_chk
 comment on column public.orders.payment_scheme is
   'DP = 50% deposit now, balance on delivery; FULL = paid in full up front (dp_amount = total, remaining_amount = 0).';
 
+-- 0.11.0 — which trip this order belongs to. trip_city is a snapshot so an old
+-- order still reads correctly after the trip is renamed.
+alter table public.orders add column if not exists trip_id uuid;
+alter table public.orders add column if not exists trip_city text;
+
+do $do$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'orders_trip_fk') then
+    alter table public.orders
+      add constraint orders_trip_fk
+      foreign key (trip_id) references public.trips (id) on delete restrict;
+  end if;
+end;
+$do$;
+
+create index if not exists orders_trip_idx on public.orders (trip_id, created_at desc);
+
+comment on column public.orders.trip_id is
+  'The trip active when the order was placed. Nullable only for rows that predate the backfill below.';
+comment on column public.orders.trip_city is
+  'Snapshot of trips.city at order time, so an old order still reads correctly after a rename.';
+
 create index if not exists orders_status_idx     on public.orders (status);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
 create index if not exists orders_wa_idx         on public.orders (customer_wa);
@@ -138,6 +201,28 @@ create index if not exists orders_wa_idx         on public.orders (customer_wa);
 create index if not exists orders_pending_age_idx
   on public.orders (created_at)
   where status = 'PENDING_DP';
+
+-- 0.11.0 backfill, idempotent. An existing project's orders are attributed to
+-- the trip that is active now — the only guess available, since nothing older
+-- recorded which trip an order was placed under. A fresh install has no orders,
+-- so no trip is invented here: the Trip tab creates the first one on save.
+insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
+select coalesce(nullif(btrim(ts.destination_city), ''), 'Trip sebelumnya'),
+       ts.close_date,
+       ts.arrival_estimate,
+       coalesce(ts.is_open, false),
+       true
+  from public.trip_settings ts
+ where ts.id = 1
+   and not exists (select 1 from public.trips where is_active)
+   and exists (select 1 from public.orders);
+
+update public.orders o
+   set trip_id   = t.id,
+       trip_city = t.city
+  from public.trips t
+ where t.is_active
+   and o.trip_id is null;
 
 create table if not exists public.order_items (
   id                 uuid   primary key default gen_random_uuid(),
@@ -311,6 +396,7 @@ alter table public.products      enable row level security;
 alter table public.orders        enable row level security;
 alter table public.order_items   enable row level security;
 alter table public.order_events  enable row level security;
+alter table public.trips         enable row level security;
 
 -- trip_settings ---------------------------------------------------------------
 drop policy if exists trip_settings_public_read on public.trip_settings;
@@ -334,6 +420,33 @@ create policy trip_settings_admin_update
 drop policy if exists trip_settings_admin_delete on public.trip_settings;
 create policy trip_settings_admin_delete
   on public.trip_settings for delete
+  to authenticated
+  using (public.is_admin());
+
+-- trips -----------------------------------------------------------------------
+--  Admin only. The storefront never reads trips; it reads the mirror in
+--  trip_settings, so the customer-facing surface stays exactly as it was.
+drop policy if exists trips_admin_read on public.trips;
+create policy trips_admin_read
+  on public.trips for select
+  to authenticated
+  using (public.is_admin());
+
+drop policy if exists trips_admin_insert on public.trips;
+create policy trips_admin_insert
+  on public.trips for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists trips_admin_update on public.trips;
+create policy trips_admin_update
+  on public.trips for update
+  to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists trips_admin_delete on public.trips;
+create policy trips_admin_delete
+  on public.trips for delete
   to authenticated
   using (public.is_admin());
 
@@ -405,13 +518,15 @@ create policy order_events_admin_read
 --    order fail even if a policy were ever loosened by mistake.
 -- ----------------------------------------------------------------------------
 revoke all on table public.trip_settings, public.products, public.orders,
-                    public.order_items, public.order_events
+                    public.order_items, public.order_events, public.trips
   from anon, authenticated;
 
 grant select on table public.trip_settings, public.products to anon, authenticated;
 grant insert, update, delete on table public.trip_settings, public.products to authenticated;
 
 grant select on table public.orders, public.order_items, public.order_events to authenticated;
+-- trips: admin-only, like the roster. anon keeps no privilege at all.
+grant select, insert, update, delete on table public.trips to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6. RPC: submit_jastip_order(payload jsonb)
@@ -460,6 +575,8 @@ declare
   c_dp_pct    constant int := 50;
 
   v_settings   public.trip_settings;
+  v_trip_id    uuid;
+  v_trip_city  text;
   v_scheme     text;
   v_pct        int;
   v_name       text;
@@ -587,6 +704,18 @@ begin
       using errcode = 'P0004', hint = 'TRIP_CLOSED';
   end if;
 
+  -- ---- which trip is this? -------------------------------------------------
+  -- Every order must belong to a trip: an unattributed order is exactly the
+  -- problem this column exists to solve, so refuse rather than store null.
+  select t.id, t.city into v_trip_id, v_trip_city
+    from public.trips t
+   where t.is_active;
+
+  if v_trip_id is null then
+    raise exception 'Pengaturan trip belum dikonfigurasi oleh admin.'
+      using errcode = 'P0005', hint = 'TRIP_NOT_CONFIGURED';
+  end if;
+
   -- ---- products must exist -------------------------------------------------
   select count(*) into v_found from public.products p where p.id = any (v_seen);
   if v_found <> array_length(v_seen, 1) then
@@ -648,10 +777,12 @@ begin
     begin
       insert into public.orders (
         id, order_code, customer_name, customer_wa, shipping_address, courier,
-        total_amount, dp_amount, remaining_amount, payment_scheme, status
+        total_amount, dp_amount, remaining_amount, payment_scheme, status,
+        trip_id, trip_city
       ) values (
         v_order_id, v_order_code, v_name, v_wa, v_address, v_courier,
-        v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP'
+        v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP',
+        v_trip_id, v_trip_city
       );
       exit;
     exception when unique_violation then
@@ -701,7 +832,9 @@ begin
     'dp_percentage',    v_pct,
     'remaining_amount', v_remaining,
     'payment_scheme',   v_scheme,
-    'status',           'PENDING_DP'
+    'status',           'PENDING_DP',
+    'trip_id',          v_trip_id,
+    'trip_city',        v_trip_city
   );
 
 exception
@@ -873,6 +1006,220 @@ comment on function public.admin_set_order_status(uuid, text) is
 revoke all on function public.admin_set_order_status(uuid, text)
   from public, anon, authenticated, service_role;
 grant execute on function public.admin_set_order_status(uuid, text) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 6b. admin_save_trip / admin_start_trip — the Trip tab's write path (0.11.0)
+--
+--    Trip fields belong to the active row in public.trips; store-wide fields
+--    (admin_whatsapp, pending_dp_expiry_minutes) stay in trip_settings. Both
+--    RPCs mirror the active trip into trip_settings in the same transaction, so
+--    the storefront never sees a half-saved trip.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_save_trip(p_patch jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_trip  public.trips;
+  v_city  text;
+  v_open  boolean;
+  v_close timestamptz;
+  v_eta   text;
+  v_wa    text;
+  v_min   int;
+begin
+  perform public.assert_admin();
+
+  if p_patch is null or jsonb_typeof(p_patch) <> 'object' then
+    raise exception 'Data trip tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  -- Only the keys present are validated and written, so flipping one switch
+  -- cannot be blocked by an unrelated field the caller did not send.
+  if p_patch ? 'city' then
+    v_city := btrim(coalesce(p_patch ->> 'city', ''));
+    if length(v_city) < 1 or length(v_city) > 80 then
+      raise exception 'Kota tujuan harus 1-80 karakter.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  if p_patch ? 'is_open' then
+    if jsonb_typeof(p_patch -> 'is_open') <> 'boolean' then
+      raise exception 'Status PO tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_open := (p_patch ->> 'is_open')::boolean;
+  end if;
+
+  if p_patch ? 'close_date' then
+    v_close := nullif(btrim(coalesce(p_patch ->> 'close_date', '')), '')::timestamptz;
+  end if;
+
+  if p_patch ? 'arrival_estimate' then
+    v_eta := nullif(btrim(coalesce(p_patch ->> 'arrival_estimate', '')), '');
+    if v_eta is not null and length(v_eta) > 120 then
+      raise exception 'Estimasi tiba maksimal 120 karakter.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  if p_patch ? 'admin_whatsapp' then
+    v_wa := nullif(btrim(coalesce(p_patch ->> 'admin_whatsapp', '')), '');
+    if v_wa is not null and v_wa !~ '^[0-9]{8,20}$' then
+      raise exception 'Nomor WhatsApp admin tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  if p_patch ? 'pending_dp_expiry_minutes' then
+    if jsonb_typeof(p_patch -> 'pending_dp_expiry_minutes') <> 'number' then
+      raise exception 'Batas waktu pembayaran tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_min := (p_patch ->> 'pending_dp_expiry_minutes')::int;
+    if v_min < 0 or v_min > 20160 then
+      raise exception 'Batas waktu pembayaran harus 0-20160 menit.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  select * into v_trip from public.trips t where t.is_active for update;
+
+  if not found then
+    -- First save on a project that has never had a trip: the form creates one.
+    if v_city is null then
+      raise exception 'Isi kota tujuan untuk memulai trip.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
+    values (v_city, v_close, v_eta, coalesce(v_open, true), true)
+    returning * into v_trip;
+  else
+    update public.trips
+       set city             = coalesce(v_city, city),
+           close_date       = case when p_patch ? 'close_date' then v_close else close_date end,
+           arrival_estimate = case when p_patch ? 'arrival_estimate' then v_eta else arrival_estimate end,
+           is_open          = coalesce(v_open, is_open)
+     where id = v_trip.id
+    returning * into v_trip;
+  end if;
+
+  update public.trip_settings
+     set destination_city            = v_trip.city,
+         close_date                  = v_trip.close_date,
+         arrival_estimate            = v_trip.arrival_estimate,
+         is_open                     = v_trip.is_open,
+         admin_whatsapp              = case when p_patch ? 'admin_whatsapp'
+                                            then v_wa else admin_whatsapp end,
+         pending_dp_expiry_minutes   = coalesce(v_min, pending_dp_expiry_minutes)
+   where id = 1;
+
+  return jsonb_build_object(
+    'id',               v_trip.id,
+    'city',             v_trip.city,
+    'close_date',       v_trip.close_date,
+    'arrival_estimate', v_trip.arrival_estimate,
+    'is_open',          v_trip.is_open,
+    'is_active',        v_trip.is_active,
+    'created_at',       v_trip.created_at
+  );
+
+exception
+  when others then
+    if sqlstate in ('22023', '42501', '23505', '22007', '22008', '22P02', 'P0002') then
+      raise;
+    end if;
+    raise warning 'admin_save_trip failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menyimpan pengaturan trip. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_save_trip(jsonb) is
+  'Saves the active trip and the store-wide settings in one transaction, then mirrors the trip into trip_settings for the storefront. Admins only.';
+
+revoke all on function public.admin_save_trip(jsonb)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_save_trip(jsonb) to authenticated;
+
+create or replace function public.admin_start_trip(
+  p_city             text,
+  p_close_date       timestamptz default null,
+  p_arrival_estimate text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_city text;
+  v_eta  text;
+  v_trip public.trips;
+begin
+  perform public.assert_admin();
+
+  v_city := btrim(coalesce(p_city, ''));
+  if length(v_city) < 1 or length(v_city) > 80 then
+    raise exception 'Kota tujuan harus 1-80 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_eta := nullif(btrim(coalesce(p_arrival_estimate, '')), '');
+  if v_eta is not null and length(v_eta) > 120 then
+    raise exception 'Estimasi tiba maksimal 120 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  -- Archive first: the partial unique index allows only one active row.
+  update public.trips
+     set is_active   = false,
+         is_open     = false,
+         archived_at = now()
+   where is_active;
+
+  insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
+  values (v_city, p_close_date, v_eta, true, true)
+  returning * into v_trip;
+
+  update public.trip_settings
+     set destination_city = v_trip.city,
+         close_date       = v_trip.close_date,
+         arrival_estimate = v_trip.arrival_estimate,
+         is_open          = true
+   where id = 1;
+
+  return jsonb_build_object(
+    'id',               v_trip.id,
+    'city',             v_trip.city,
+    'close_date',       v_trip.close_date,
+    'arrival_estimate', v_trip.arrival_estimate,
+    'is_open',          v_trip.is_open,
+    'is_active',        v_trip.is_active,
+    'created_at',       v_trip.created_at
+  );
+
+exception
+  when others then
+    if sqlstate in ('22023', '42501', '23505', '22007', '22008', '22P02') then
+      raise;
+    end if;
+    raise warning 'admin_start_trip failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal memulai trip baru. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_start_trip(text, timestamptz, text) is
+  'Archives the active trip and opens a new one. Existing orders keep their trip_id. Admins only.';
+
+revoke all on function public.admin_start_trip(text, timestamptz, text)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_start_trip(text, timestamptz, text) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6c. release_expired_orders — public garbage collection

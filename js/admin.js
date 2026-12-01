@@ -105,15 +105,79 @@ const AdminApi = (() => {
     return data ?? null;
   };
 
-  const saveTrip = async (patch) => {
+  /** Columns of the trip entity itself (0.11.0), not the trip_settings mirror. */
+  const TRIP_LIST_COLUMNS = 'id, city, close_date, arrival_estimate, is_open, is_active, created_at';
+
+  /** Every trip, newest first. Admin-only by RLS; throws when 0.11.0 is not applied. */
+  const fetchTrips = async () => {
     const { data, error } = await getClient()
-      .from('trip_settings')
-      .update(patch)
-      .eq('id', CONFIG.TRIP_SETTINGS_ID)
-      .select(TRIP_COLUMNS)
-      .single();
+      .from('trips')
+      .select(TRIP_LIST_COLUMNS)
+      .order('created_at', { ascending: false });
     if (error) throw error;
-    return data;
+    return Array.isArray(data) ? data : [];
+  };
+
+  /** True when the error means "that table/column/function is not in the schema yet". */
+  const SCHEMA_ERROR_CODES = ['42703', '42P01', '42883', 'PGRST202', 'PGRST204', 'PGRST205'];
+  const isMissingSchema = (error) => SCHEMA_ERROR_CODES.includes(String(error?.code ?? ''));
+
+  /**
+   * Saves the whole Trip tab in one transaction (0.11.0). The RPC writes the
+   * trip row, the store-wide fields and the trip_settings mirror together; the
+   * old direct UPDATE stays as a fallback for a database without the migration,
+   * where the panel must keep working even if trips cannot be attributed yet.
+   * @param {object} patch trip fields (city, close_date, arrival_estimate, is_open)
+   *   plus store-wide fields (admin_whatsapp, pending_dp_expiry_minutes)
+   */
+  const saveTrip = async (patch) => {
+    const tripFields = {
+      city: patch.destination_city,
+      close_date: patch.close_date ?? null,
+      arrival_estimate: patch.arrival_estimate ?? null,
+      is_open: Boolean(patch.is_open),
+    };
+
+    const { error } = await getClient().rpc('admin_save_trip', {
+      p_patch: {
+        ...tripFields,
+        admin_whatsapp: patch.admin_whatsapp ?? null,
+        pending_dp_expiry_minutes: patch.pending_dp_expiry_minutes,
+      },
+    });
+
+    if (error && !isMissingSchema(error)) throw error;
+
+    if (error) {
+      // Pre-0.11.0 database: keep the old behaviour, and say so once.
+      console.warn('[Admin] admin_save_trip missing — run supabase/migrations/0.11.0-trip-attribution.sql');
+      const { data, error: legacyError } = await getClient()
+        .from('trip_settings')
+        .update(patch)
+        .eq('id', CONFIG.TRIP_SETTINGS_ID)
+        .select(TRIP_COLUMNS)
+        .single();
+      if (legacyError) throw legacyError;
+      return data;
+    }
+
+    // The mirror is now written; read it back so the form and the banner agree.
+    return fetchTrip();
+  };
+
+  /**
+   * Archives the active trip and opens a new one. Orders keep the trip they
+   * were placed under. Product quotas are deliberately untouched.
+   * @param {{ city: string, close_date?: string|null, arrival_estimate?: string|null }} trip
+   */
+  const startTrip = async (trip) => {
+    const { data, error } = await getClient().rpc('admin_start_trip', {
+      p_city: trip.city,
+      p_close_date: trip.close_date ?? null,
+      p_arrival_estimate: trip.arrival_estimate ?? null,
+    });
+    if (error) throw error;
+    return data ?? null;
   };
 
   /* -------------------------------------------------------------- products */
@@ -156,10 +220,17 @@ const AdminApi = (() => {
   };
 
   /* ---------------------------------------------------------------- orders */
-  const ORDER_SELECT =
+  const ORDER_SELECT_BASE =
     'id, order_code, customer_name, customer_wa, shipping_address, courier, total_amount, ' +
     'dp_amount, remaining_amount, payment_scheme, status, created_at, ' +
     'order_items(id, product_id, quantity, notes, price_at_purchase, fee_at_purchase)';
+
+  /** 0.11.0 attribution, asked for separately so a database without it still lists orders. */
+  const ORDER_SELECT_TRIP = ', trip_id, trip_city';
+  const ORDER_SELECT = ORDER_SELECT_BASE + ORDER_SELECT_TRIP;
+
+  /** null until the first answer; false once the API says the columns are missing. */
+  let tripAttribution = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 50;
@@ -168,41 +239,59 @@ const AdminApi = (() => {
    * One page of orders, with the total for the current filter so the panel can
    * say where you are. The old call pulled 200 rows with no count, so order 201
    * onwards simply did not exist as far as the panel was concerned.
-   * @param {{ status?: string, search?: string, page?: number }} [query]
-   * @returns {Promise<{ rows: object[], total: number, pending: number }>}
+   * @param {{ status?: string, search?: string, trip?: string, page?: number }} [query]
+   * @returns {Promise<{ rows: object[], total: number, pending: number, attribution: boolean }>}
    */
   const fetchOrders = async (query = {}) => {
     const client = getClient();
     const status = String(query.status ?? 'ALL');
+    const trip = String(query.trip ?? 'ALL');
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
-
-    let request = client.from('orders').select(ORDER_SELECT, { count: 'exact' });
-    if (status !== 'ALL') request = request.eq('status', status);
-
     const term = sanitizeFilterTerm(query.search);
-    if (term) {
-      const like = `*${term}*`;
-      const conditions = [
-        `order_code.ilike.${like}`,
-        `customer_name.ilike.${like}`,
-        `customer_wa.ilike.${like}`,
-      ];
-      // Stored numbers always start with 62, so someone typing 08… would never
-      // match; search the digits without their leading zeros as well.
-      const digits = term.replace(/\D/g, '').replace(/^0+/, '');
-      if (digits.length >= 3) conditions.push(`customer_wa.ilike.*${digits}*`);
-      request = request.or(conditions.join(','));
-    }
 
-    const [pageResult, pendingResult] = await Promise.all([
-      request
+    const buildPage = (withTrip) => {
+      let request = client
+        .from('orders')
+        .select(withTrip ? ORDER_SELECT : ORDER_SELECT_BASE, { count: 'exact' });
+      if (status !== 'ALL') request = request.eq('status', status);
+      if (withTrip && trip !== 'ALL') request = request.eq('trip_id', trip);
+
+      if (term) {
+        const like = `*${term}*`;
+        const conditions = [
+          `order_code.ilike.${like}`,
+          `customer_name.ilike.${like}`,
+          `customer_wa.ilike.${like}`,
+        ];
+        // Stored numbers always start with 62, so someone typing 08… would never
+        // match; search the digits without their leading zeros as well.
+        const digits = term.replace(/\D/g, '').replace(/^0+/, '');
+        if (digits.length >= 3) conditions.push(`customer_wa.ilike.*${digits}*`);
+        request = request.or(conditions.join(','));
+      }
+
+      return request
         .order('created_at', { ascending: false })
         .order('id', { ascending: false }) // stable tiebreak: no row may appear twice
-        .range(from, to),
+        .range(from, to);
+    };
+
+    const wantTrip = tripAttribution !== false;
+    const [firstPage, pendingResult] = await Promise.all([
+      buildPage(wantTrip),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
     ]);
+
+    let pageResult = firstPage;
+    if (pageResult.error && wantTrip && isMissingSchema(pageResult.error)) {
+      // 0.11.0 not applied yet: attribution is unavailable, but the list is not.
+      tripAttribution = false;
+      pageResult = await buildPage(false);
+    } else if (!pageResult.error && wantTrip) {
+      tripAttribution = true;
+    }
 
     if (pageResult.error) throw pageResult.error;
     if (pendingResult.error) console.warn('[Admin] pending count failed', pendingResult.error);
@@ -212,6 +301,7 @@ const AdminApi = (() => {
       rows,
       total: typeof pageResult.count === 'number' ? pageResult.count : rows.length,
       pending: typeof pendingResult.count === 'number' ? pendingResult.count : 0,
+      attribution: tripAttribution !== false,
     };
   };
 
@@ -229,7 +319,7 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip,
+    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     ORDER_PAGE_SIZE, fetchOrders, setOrderStatus,
   };
@@ -243,12 +333,13 @@ const AdminStore = (() => {
 
   const state = {
     session: null,
-    trip: null,
+    trip: null,        // the active trip as the storefront sees it (trip_settings mirror)
+    trips: [],         // every trip, newest first (0.11.0; empty until the migration runs)
     products: [],
     orders: [],        // the rows on screen, not every order
-    ordersTotal: 0,    // rows matching the current status/search filter
+    ordersTotal: 0,    // rows matching the current status/search/trip filter
     ordersPending: 0,  // PENDING_DP across all pages
-    ordersQuery: { status: 'ALL', search: '', page: 1 },
+    ordersQuery: { status: 'ALL', search: '', trip: 'ALL', page: 1 },
     editingId: null,
     loaded: false,
   };
@@ -275,11 +366,12 @@ const AdminStore = (() => {
     set({
       session: null,
       trip: null,
+      trips: [],
       products: [],
       orders: [],
       ordersTotal: 0,
       ordersPending: 0,
-      ordersQuery: { status: 'ALL', search: '', page: 1 },
+      ordersQuery: { status: 'ALL', search: '', trip: 'ALL', page: 1 },
       editingId: null,
       loaded: false,
     });
@@ -316,9 +408,12 @@ const AdminUI = (() => {
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
-      'orders-status', 'orders-search', 'orders-search-clear', 'orders-summary',
+      'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note',
+      'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
+      'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
+      'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
     ];
 
     ids.forEach((id) => {
@@ -429,6 +524,16 @@ const AdminUI = (() => {
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
     syncCloseHint();
+  };
+
+  /** The "start a new trip" form has its own switch: it writes a different row. */
+  const setStartTripBusy = (busy) => {
+    if (els.tripStartSubmit) {
+      els.tripStartSubmit.disabled = busy;
+      els.tripStartSubmit.setAttribute('aria-busy', String(busy));
+    }
+    els.tripStartSpinner?.classList.toggle('hidden', !busy);
+    if (els.tripStartLabel) els.tripStartLabel.textContent = busy ? 'Memproses…' : 'Mulai trip baru';
   };
 
   const setTripBusy = (busy) => {
@@ -585,13 +690,23 @@ const AdminUI = (() => {
     return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
   };
 
-  const buildOrderRow = (order, productsById) => {
+  const buildOrderRow = (order, productsById, tripsById = new Map()) => {
     const row = els.tplOrderRow.content.firstElementChild.cloneNode(true);
     row.dataset.id = String(order.id);
 
     row.querySelector('[data-code]').textContent = String(order.order_code ?? '—');
     row.querySelector('[data-date]').textContent = formatDateTimeId(order.created_at);
     row.querySelector('[data-courier]').textContent = `Kurir: ${String(order.courier ?? '—')}`;
+
+    // Which trip this order was placed under. Falls back to the snapshot when
+    // the trips list is unavailable, so the line still means something.
+    const tripEl = row.querySelector('[data-trip]');
+    if (tripEl) {
+      const trip = tripsById.get(String(order.trip_id ?? ''))
+        ?? (order.trip_city ? { city: order.trip_city } : null);
+      tripEl.textContent = trip ? tripLabel(trip) : '';
+      tripEl.classList.toggle('hidden', !trip);
+    }
     row.querySelector('[data-customer]').textContent = String(order.customer_name ?? '—');
     row.querySelector('[data-address]').textContent = String(order.shipping_address ?? '');
 
@@ -714,19 +829,61 @@ const AdminUI = (() => {
   };
 
   /**
+   * Rebuilds the trip filter. Options are rebuilt rather than appended because
+   * starting a new trip adds one while the panel is open.
+   * @param {object[]} trips newest first
+   */
+  const renderTripFilterOptions = (trips) => {
+    if (!els.ordersTrip) return;
+    const list = Array.isArray(trips) ? trips : [];
+    const previous = els.ordersTrip.value || ORDER_FILTER_ALL;
+
+    const all = document.createElement('option');
+    all.value = ORDER_FILTER_ALL;
+    all.textContent = 'Semua trip';
+
+    const fragment = document.createDocumentFragment();
+    fragment.append(all);
+    list.forEach((trip) => {
+      const option = document.createElement('option');
+      option.value = String(trip?.id ?? '');
+      option.textContent = `${tripLabel(trip)}${trip?.is_active ? ' · aktif' : ''}`;
+      fragment.append(option);
+    });
+    els.ordersTrip.replaceChildren(fragment);
+
+    const values = [ORDER_FILTER_ALL, ...list.map((trip) => String(trip?.id ?? ''))];
+    els.ordersTrip.value = values.includes(previous) ? previous : ORDER_FILTER_ALL;
+  };
+
+  /**
+   * Before 0.11.0 there is no trips table and no orders.trip_id: the filter is
+   * hidden rather than shown empty, and one line says what to run.
+   * @param {boolean} available
+   */
+  const setTripAttributionAvailable = (available) => {
+    els.ordersTripField?.classList.toggle('hidden', !available);
+    els.ordersTripNote?.classList.toggle('hidden', available);
+  };
+
+  /**
    * @param {object[]} orders rows on this page
    * @param {object[]} products
-   * @param {{ total: number, page: number, pending: number, status: string, search: string }} meta
+   * @param {{ total: number, page: number, pending: number, status: string, search: string,
+   *           trip?: string, trips?: object[] }} meta
    */
   const renderOrders = (orders, products, meta = {}) => {
     const list = Array.isArray(orders) ? orders : [];
     const productsById = new Map((products ?? []).map((product) => [product.id, product]));
+    const tripsById = new Map((meta.trips ?? []).map((trip) => [String(trip.id), trip]));
 
     const total = Math.max(0, Math.trunc(Number(meta.total) || 0));
     const size = Math.max(1, Math.trunc(Number(AdminApi.ORDER_PAGE_SIZE) || 50));
     const pages = Math.max(1, Math.ceil(total / size));
     const page = Math.min(Math.max(1, Math.trunc(Number(meta.page) || 1)), pages);
-    const filtering = (meta.status ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL || Boolean(meta.search);
+    const filtering = (meta.status ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
+      || (meta.trip ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
+      || Boolean(meta.search);
 
     const pending = Math.max(0, Math.trunc(Number(meta.pending) || 0));
     if (els.ordersCount) {
@@ -756,7 +913,7 @@ const AdminUI = (() => {
     if (els.ordersNext) els.ordersNext.disabled = page >= pages;
 
     const fragment = document.createDocumentFragment();
-    list.forEach((order) => fragment.append(buildOrderRow(order, productsById)));
+    list.forEach((order) => fragment.append(buildOrderRow(order, productsById, tripsById)));
     els.ordersBody.replaceChildren(fragment);
   };
 
@@ -764,11 +921,16 @@ const AdminUI = (() => {
   const renderOrderQuery = (query = {}) => {
     const status = String(query.status ?? ORDER_FILTER_ALL);
     const search = String(query.search ?? '');
+    const trip = String(query.trip ?? ORDER_FILTER_ALL);
     if (els.ordersStatus) els.ordersStatus.value = status;
+    if (els.ordersTrip) els.ordersTrip.value = trip;
     if (els.ordersSearch && document.activeElement !== els.ordersSearch) {
       els.ordersSearch.value = search;
     }
-    els.ordersSearchClear?.classList.toggle('hidden', !search.trim() && status === ORDER_FILTER_ALL);
+    els.ordersSearchClear?.classList.toggle(
+      'hidden',
+      !search.trim() && status === ORDER_FILTER_ALL && trip === ORDER_FILTER_ALL
+    );
   };
 
   const showOrdersError = (message) => {
@@ -801,11 +963,13 @@ const AdminUI = (() => {
     els.productsBody.replaceChildren();
     els.ordersBody.replaceChildren();
     els.ordersCount?.classList.add('hidden');
+    if (els.ordersCount) els.ordersCount.textContent = '';
     if (els.ordersStatus) {
       els.ordersStatus.value = ORDER_FILTER_ALL;
       els.ordersStatus.disabled = false;
     }
     if (els.ordersSearch) els.ordersSearch.value = '';
+    if (els.ordersTrip) els.ordersTrip.value = ORDER_FILTER_ALL;
     els.ordersSearchClear?.classList.add('hidden');
     if (els.ordersSummary) els.ordersSummary.textContent = '';
     if (els.ordersPageInfo) els.ordersPageInfo.textContent = '';
@@ -866,6 +1030,7 @@ const AdminUI = (() => {
     renderTripState,
     syncCloseHint,
     setTripBusy,
+    setStartTripBusy,
     setTripSavedAt,
     renderCategoryOptions,
     renderProductForm,
@@ -874,6 +1039,8 @@ const AdminUI = (() => {
     renderProducts,
     renderOrders,
     renderOrderFilterOptions,
+    renderTripFilterOptions,
+    setTripAttributionAvailable,
     renderOrderQuery,
     syncStatusAction,
     showOrdersError,
@@ -889,7 +1056,7 @@ const AdminUI = (() => {
  * ==========================================================================*/
 const AdminApp = (() => {
   const { els } = AdminUI;
-  const busy = { login: false, trip: false, product: false, orders: false };
+  const busy = { login: false, trip: false, startTrip: false, product: false, orders: false };
   let authSubscription = null;
 
   /* ------------------------------------------------------------ rendering */
@@ -903,6 +1070,8 @@ const AdminApp = (() => {
       pending: state.ordersPending,
       status: state.ordersQuery.status,
       search: state.ordersQuery.search,
+      trip: state.ordersQuery.trip,
+      trips: state.trips,
     });
 
     const current = state.editingId ? state.products.find((product) => product.id === state.editingId) : null;
@@ -948,17 +1117,25 @@ const AdminApp = (() => {
 
   /* ------------------------------------------------------------------ data */
   const loadAll = async () => {
-    const [tripResult, productsResult, ordersResult] = await Promise.allSettled([
+    const [tripResult, productsResult, ordersResult, tripsResult] = await Promise.allSettled([
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts(),
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
+      AdminApi.fetchTrips(),
     ]);
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const orders =
-      ordersResult.status === 'fulfilled' ? ordersResult.value : { rows: [], total: 0, pending: 0 };
+      ordersResult.status === 'fulfilled'
+        ? ordersResult.value
+        : { rows: [], total: 0, pending: 0, attribution: true };
+    const trips = tripsResult.status === 'fulfilled' ? tripsResult.value : [];
+    // Both must hold: the columns on orders, and the table to label them with.
+    const attribution = orders.attribution !== false && tripsResult.status === 'fulfilled';
+
     AdminStore.set({
       trip,
+      trips: attribution ? trips : [],
       products: productsResult.status === 'fulfilled' ? productsResult.value : [],
       orders: orders.rows,
       ordersTotal: orders.total,
@@ -967,6 +1144,8 @@ const AdminApp = (() => {
     });
 
     if (trip) AdminUI.fillTripForm(trip);
+    AdminUI.setTripAttributionAvailable(attribution);
+    if (attribution) AdminUI.renderTripFilterOptions(trips);
 
     AdminUI.showOrdersError(
       ordersResult.status === 'rejected' ? mapDbError(ordersResult.reason) : ''
@@ -977,6 +1156,9 @@ const AdminApp = (() => {
     }
     if (productsResult.status === 'rejected') {
       AdminUI.showToast(`Produk gagal dimuat: ${mapDbError(productsResult.reason)}`, 'error');
+    }
+    if (tripsResult.status === 'rejected' && !AdminApi.isMissingSchema(tripsResult.reason)) {
+      AdminUI.showToast(`Daftar trip gagal dimuat: ${mapDbError(tripsResult.reason)}`, 'error');
     }
   };
 
@@ -1016,10 +1198,25 @@ const AdminApp = (() => {
   /** Reads the controls and reloads from page 1: a filter change makes the old page number meaningless. */
   const applyOrderFilters = () => {
     const status = String(els.ordersStatus?.value ?? 'ALL');
+    const trip = String(els.ordersTrip?.value ?? 'ALL');
     const search = String(els.ordersSearch?.value ?? '').trim();
-    AdminUI.renderOrderQuery({ status, search });
-    AdminStore.set({ ordersQuery: { status, search, page: 1 } });
+    AdminUI.renderOrderQuery({ status, search, trip });
+    AdminStore.set({ ordersQuery: { status, search, trip, page: 1 } });
     loadOrders();
+  };
+
+  /** Re-reads the trip list and repaints the filter. Follow-up work: never throws. */
+  const refreshTrips = async () => {
+    try {
+      const trips = await AdminApi.fetchTrips();
+      AdminStore.set({ trips });
+      AdminUI.renderTripFilterOptions(trips);
+      AdminUI.setTripAttributionAvailable(true);
+      return trips;
+    } catch (error) {
+      if (!AdminApi.isMissingSchema(error)) console.error('[Admin] refresh trips failed', error);
+      return [];
+    }
   };
 
   const goToOrdersPage = (delta) => {
@@ -1251,12 +1448,97 @@ const AdminApp = (() => {
       AdminUI.fillTripForm(saved);
       AdminUI.setTripSavedAt(new Date());
       AdminUI.showToast('Pengaturan trip disimpan.', 'success');
+      // The city or the close date may have changed the filter's labels.
+      refreshTrips();
     } catch (error) {
       console.error('[Admin] saveTrip failed', error);
       AdminUI.showToast(mapDbError(error), 'error');
     } finally {
       busy.trip = false;
       AdminUI.setTripBusy(false);
+    }
+  };
+
+  /* ------------------------------------------------------- new trip (0.11.0) */
+  const armStartTrip = () => {
+    const button = els.tripStartSubmit;
+    if (!button) return;
+    button.dataset.armed = '1';
+    if (els.tripStartLabel) els.tripStartLabel.textContent = 'Yakin? Klik lagi';
+    window.setTimeout(() => {
+      if (button.isConnected && button.dataset.armed === '1') {
+        button.dataset.armed = '';
+        if (els.tripStartLabel) els.tripStartLabel.textContent = 'Mulai trip baru';
+      }
+    }, 4000);
+  };
+
+  /**
+   * Opens the next trip: the current one is archived and closed, a new one takes
+   * over. Orders keep the trip they were placed under, which is the point.
+   */
+  const handleStartTrip = async (event) => {
+    event.preventDefault();
+    if (busy.startTrip) return;
+
+    const city = String(els.tripStartCity?.value ?? '').trim();
+    const closeRaw = String(els.tripStartClose?.value ?? '').trim();
+    const eta = String(els.tripStartArrival?.value ?? '').trim();
+
+    if (city.length < 1 || city.length > 80) {
+      AdminUI.showToast('Kota tujuan trip baru wajib diisi, maksimal 80 karakter.', 'error');
+      els.tripStartCity?.focus();
+      return;
+    }
+    if (closeRaw && Number.isNaN(new Date(closeRaw).getTime())) {
+      AdminUI.showToast('Tanggal tutup PO tidak valid.', 'error');
+      els.tripStartClose?.focus();
+      return;
+    }
+    if (eta.length > 120) {
+      AdminUI.showToast('Estimasi tiba maksimal 120 karakter.', 'error');
+      els.tripStartArrival?.focus();
+      return;
+    }
+
+    // This closes the trip that is currently taking orders: two clicks, like
+    // deleting a product.
+    if (els.tripStartSubmit?.dataset.armed !== '1') {
+      armStartTrip();
+      return;
+    }
+    els.tripStartSubmit.dataset.armed = '';
+
+    busy.startTrip = true;
+    AdminUI.setStartTripBusy(true);
+
+    try {
+      const started = await AdminApi.startTrip({
+        city,
+        close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
+        arrival_estimate: eta || null,
+      });
+
+      await refreshTrips();
+      const mirror = await AdminApi.fetchTrip().catch(() => null);
+      AdminStore.set({
+        trip: mirror,
+        ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
+      });
+      if (mirror) AdminUI.fillTripForm(mirror);
+      els.tripStartForm?.reset();
+      AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
+      AdminUI.showToast(
+        `Trip ${started?.city ?? city} dibuka. Pesanan lama tetap di trip sebelumnya.`,
+        'success'
+      );
+      await loadOrders({ quiet: true });
+    } catch (error) {
+      console.error('[Admin] startTrip failed', error);
+      AdminUI.showToast(mapDbError(error), 'error');
+    } finally {
+      busy.startTrip = false;
+      AdminUI.setStartTripBusy(false);
     }
   };
 
@@ -1497,6 +1779,7 @@ const AdminApp = (() => {
     });
 
     els.tripForm?.addEventListener('submit', handleTripSubmit);
+    els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.productForm?.addEventListener('submit', handleProductSubmit);
     els.productCancel?.addEventListener('click', cancelEditProduct);
 
@@ -1534,6 +1817,7 @@ const AdminApp = (() => {
     els.ordersRefresh?.addEventListener('click', handleOrdersRefresh);
 
     els.ordersStatus?.addEventListener('change', applyOrderFilters);
+    els.ordersTrip?.addEventListener('change', applyOrderFilters);
     // 300 ms of quiet, so a six-letter name is one request, not six.
     els.ordersSearch?.addEventListener('input', queueOrderSearch);
     els.ordersSearch?.addEventListener('keydown', (event) => {
@@ -1544,6 +1828,7 @@ const AdminApp = (() => {
     els.ordersSearchClear?.addEventListener('click', () => {
       if (els.ordersSearch) els.ordersSearch.value = '';
       if (els.ordersStatus) els.ordersStatus.value = 'ALL';
+      if (els.ordersTrip) els.ordersTrip.value = 'ALL';
       applyOrderFilters();
       els.ordersSearch?.focus();
     });
