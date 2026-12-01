@@ -66,6 +66,8 @@ js/app.js             # Phase 2-3: ApiService / Store / UI / App modules
 admin.html            # Phase 4: admin panel shell (login + dashboard markup)
 js/admin.js           # Phase 4: AdminApi / AdminStore / AdminUI / AdminApp
 CHANGELOG.md          # Keep a Changelog + SemVer; one entry per phase
+tests/regression.test.mjs  # npm test — the regressions that have actually bitten us
+package.json          # dev-only: jsdom + `npm test`. No build step, nothing ships from it.
 ```
 
 `CHANGELOG.md` is the release-facing record. Add an entry under `[Unreleased]`
@@ -279,9 +281,15 @@ curl -s -X POST "$URL/rest/v1/rpc/apply_order_status" -H "apikey: $ANON" \
 curl -s "$URL/rest/v1/admins?select=user_id" -H "apikey: $ANON"   # permission denied
 ```
 
-Suites (scratch DBs, not versioned): 23/23 regression, 30/30 expiry, 40/40
-`admin_role` (a non-admin sees no orders, cannot write, cannot self-promote,
-and `grant_admin`/`revoke_admin` round-trip).
+Browser-level regressions live in `tests/regression.test.mjs` and run with
+`npm test` (dev-only `jsdom`; `node_modules/` is ignored). Keep it focused: each
+check names a bug that shipped, so a failure is a regression and not a style
+opinion. It loads the real `config.js`, the `admin.js` constants and both HTML
+files — no mocks of our own code, and no Supabase calls.
+
+DB-level suites stay scratch, run by hand against a throwaway project: 23/23
+regression, 30/30 expiry, 40/40 `admin_role` (a non-admin sees no orders, cannot
+write, cannot self-promote, and `grant_admin`/`revoke_admin` round-trip).
 
 ### Deployment order
 

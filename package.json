@@ -1,0 +1,12 @@
+{
+  "name": "jastip-lokal",
+  "private": true,
+  "description": "Static storefront and admin panel. No build step — this file only carries the dev-only test harness.",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/regression.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^27.0.0"
+  }
+}

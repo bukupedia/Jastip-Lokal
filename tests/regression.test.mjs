@@ -1,0 +1,381 @@
+/**
+ * tests/regression.test.mjs — the regressions that have actually bitten us.
+ *
+ * Run with `npm test`. Each check names the bug it prevents, so a failure reads
+ * as "we broke this again" rather than "an assertion moved".
+ *
+ * The storefront and the admin panel ship as plain files, so the suite loads the
+ * real ones: config.js and the admin.js constants run in a VM context (they are
+ * global scripts, not modules), and the two HTML files are parsed with jsdom.
+ * Nothing here touches Supabase — DB-level suites stay scratch, run by hand.
+ */
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const read = (path) => fs.readFileSync(`${ROOT}${path}`, 'utf8');
+
+const failures = [];
+let passed = 0;
+
+const check = (name, fn) => {
+  try {
+    fn();
+    passed += 1;
+    console.log(`  ok  ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.log(`FAIL  ${name}\n      ${error.message}`);
+  }
+};
+
+const section = (title) => console.log(`\n${title}`);
+
+/* ==========================================================================
+ * Load the real sources
+ * ==========================================================================*/
+const configSrc = read('js/config.js');
+const adminSrc = read('js/admin.js');
+const appSrc = read('js/app.js');
+const html = read('index.html');
+const adminHtml = read('admin.html');
+
+const configCtx = vm.createContext({ console });
+vm.runInContext(
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose };`,
+  configCtx
+);
+const { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose } = configCtx.__c;
+
+// statusLabel lives in admin.js next to the ORDER_STATUS_* tables, above the
+// first IIFE — that slice runs on its own without a DOM.
+const labelStart = adminSrc.indexOf('const ORDER_STATUS_LABELS');
+const labelEnd = adminSrc.indexOf('/* =====', labelStart);
+const labelCtx = vm.createContext({});
+vm.runInContext(`${adminSrc.slice(labelStart, labelEnd)}\n;globalThis.__l = { statusLabel };`, labelCtx);
+const { statusLabel } = labelCtx.__l;
+
+const doc = new JSDOM(html).window.document;
+
+/** Extracts a block by brace matching, so a source guard cannot be fooled by nesting. */
+const blockAt = (src, marker) => {
+  const start = src.indexOf(marker);
+  if (start < 0) return '';
+  const open = src.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  return '';
+};
+
+/* ==========================================================================
+ * Money — integers only, and the browser must agree with Postgres
+ * ==========================================================================*/
+section('money');
+
+/** The SQL expression from submit_jastip_order(), evaluated literally. */
+const sqlAmount = (total, pct) => Math.min(Math.ceil((total * pct) / 10000) * 100, total);
+
+check('DP on a round total is half', () => {
+  assert.equal(calcDp(100000, 50), 50000);
+});
+
+check('DP rounds up to the nearest Rp 100, never down', () => {
+  // Truncating first made the browser charge less than the server asked for.
+  assert.equal(calcDp(55050, 50), 27600);
+  assert.equal(calcDp(55001, 50), 27600);
+  assert.equal(calcDp(55099, 50), 27600);
+});
+
+check('DP is capped at the total for tiny amounts', () => {
+  assert.equal(calcDp(150, 50), 100);
+  assert.equal(calcDp(1, 50), 1);
+});
+
+check('client DP equals the SQL expression for 1..200000 step 7', () => {
+  for (let total = 1; total <= 200000; total += 7) {
+    assert.equal(calcDp(total, 50), sqlAmount(total, 50), `total=${total}`);
+  }
+});
+
+check('full payment is always the whole total', () => {
+  for (const total of [1, 150, 28000, 55050, 999999]) {
+    assert.equal(calcAmountDue(total, PAYMENT.FULL), total);
+    assert.equal(calcAmountDue(total, PAYMENT.FULL), sqlAmount(total, 100));
+  }
+});
+
+check('anything that is not FULL falls back to DP', () => {
+  assert.equal(calcAmountDue(40000, 'FULL'), 40000);
+  assert.equal(calcAmountDue(40000, 'DP'), 20000);
+  assert.equal(calcAmountDue(40000, undefined), 20000);
+  assert.equal(calcAmountDue(40000, 'dpp'), 20000);
+});
+
+check('dp + remaining always equals the total', () => {
+  for (const total of [1, 199, 200, 28000, 55050, 999999]) {
+    const dp = calcDp(total, 50);
+    assert.equal(dp + (total - dp), total);
+    assert.ok(dp <= total, `dp ${dp} must not exceed ${total}`);
+  }
+});
+
+/* ==========================================================================
+ * Status wording — a full-payment order has no deposit step
+ * ==========================================================================*/
+section('status labels');
+
+check('DP orders keep the deposit wording', () => {
+  assert.equal(statusLabel('PENDING_DP', 'DP'), 'Menunggu DP');
+  assert.equal(statusLabel('DP_PAID', 'DP'), 'DP Dikonfirmasi');
+});
+
+check('full-payment orders say paid, not deposit', () => {
+  assert.equal(statusLabel('PENDING_DP', 'FULL'), 'Menunggu Pembayaran');
+  assert.equal(statusLabel('DP_PAID', 'FULL'), 'Lunas');
+});
+
+check('shared statuses read the same for both schemes', () => {
+  for (const status of ['PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED']) {
+    assert.equal(statusLabel(status, 'DP'), statusLabel(status, 'FULL'), status);
+  }
+});
+
+check('unknown status falls back to the raw value', () => {
+  assert.equal(statusLabel('SOMETHING_NEW', 'DP'), 'SOMETHING_NEW');
+});
+
+/* ==========================================================================
+ * Trip window — closes on its own schedule
+ * ==========================================================================*/
+section('trip window');
+
+const HOUR = 3_600_000;
+
+check('a trip accepts orders only while the switch is on and the date is ahead', () => {
+  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const ahead = new Date(now + HOUR).toISOString();
+  const behind = new Date(now - HOUR).toISOString();
+
+  assert.equal(isTripAccepting({ is_open: true, close_date: null }, now), true);
+  assert.equal(isTripAccepting({ is_open: true, close_date: ahead }, now), true);
+  assert.equal(isTripAccepting({ is_open: true, close_date: behind }, now), false);
+  assert.equal(isTripAccepting({ is_open: false, close_date: ahead }, now), false);
+  assert.equal(isTripAccepting({ is_open: false, close_date: null }, now), false);
+  assert.equal(isTripAccepting(null, now), false);
+});
+
+check('the closing minute is already closed, like the SQL check', () => {
+  // submit_jastip_order raises TRIP_CLOSED on `close_date <= now()`, so the
+  // browser must not advertise one extra minute of ordering.
+  const closesAt = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const trip = { is_open: true, close_date: new Date(closesAt).toISOString() };
+  assert.equal(isTripAccepting(trip, closesAt - 1), true);
+  assert.equal(isTripAccepting(trip, closesAt), false);
+  assert.equal(isTripAccepting(trip, closesAt + 1), false);
+});
+
+check('a broken date never closes the shop by accident', () => {
+  assert.equal(isTripAccepting({ is_open: true, close_date: 'bukan tanggal' }, 0), true);
+  assert.equal(msUntilTripClose({ close_date: 'bukan tanggal' }, 0), null);
+});
+
+check('the closed reason tells the schedule apart from the switch', () => {
+  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const behind = new Date(now - HOUR).toISOString();
+  const ahead = new Date(now + HOUR).toISOString();
+
+  assert.equal(tripClosedBy({ is_open: true, close_date: ahead }, now), null);
+  assert.equal(tripClosedBy({ is_open: true, close_date: behind }, now), 'schedule');
+  assert.equal(tripClosedBy({ is_open: false, close_date: ahead }, now), 'switch');
+  assert.equal(tripClosedBy(null, now), 'unknown');
+});
+
+check('the deadline timer only arms for a future close', () => {
+  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+  assert.equal(msUntilTripClose({ close_date: new Date(now + 5_000).toISOString() }, now), 5_000);
+  assert.equal(msUntilTripClose({ close_date: new Date(now).toISOString() }, now), null);
+  assert.equal(msUntilTripClose({ close_date: null }, now), null);
+});
+
+check('the storefront repaints when the window closes', () => {
+  // Guards are evaluated per click, so a stale page cannot create an order —
+  // but the banner and the product buttons have to stop advertising one.
+  assert.ok(
+    /const isTripOpen = \(\) => isTripAccepting\(state\.trip\);/.test(appSrc),
+    'Store.isTripOpen() should use the shared rule'
+  );
+  assert.ok(/const watchTripWindow = /.test(appSrc), 'missing the trip-window watcher');
+  assert.ok(/window\.setInterval\(watchTripWindow/.test(appSrc), 'the watcher needs a periodic check');
+  assert.ok(/addEventListener\('visibilitychange'/.test(appSrc), 'a backgrounded tab must re-check on return');
+  assert.ok(/armTripWatch\(\)/.test(appSrc), 'the exact deadline timer must be armed after the trip loads');
+  assert.ok(/tripClosedBy\(trip\)/.test(appSrc), 'the banner should say whether the schedule or the switch closed it');
+});
+
+/* ==========================================================================
+ * Storefront markup
+ * ==========================================================================*/
+section('storefront markup');
+
+check('exactly two payment options exist', () => {
+  const inputs = [...doc.querySelectorAll('input[name="payment_scheme"]')];
+  assert.deepEqual(inputs.map((input) => input.value), ['DP', 'FULL']);
+  inputs.forEach((input) => {
+    assert.equal(input.type, 'radio');
+    assert.ok(input.closest('label'), 'each option must sit inside its label');
+  });
+});
+
+check('DP is preselected', () => {
+  assert.equal(doc.getElementById('pay-dp').checked, true);
+  assert.equal(doc.getElementById('pay-full').checked, false);
+});
+
+check('no element renders untrusted data with innerHTML', () => {
+  assert.ok(!/\.innerHTML\s*=/.test(appSrc), 'app.js must not assign innerHTML');
+  assert.ok(!/\.innerHTML\s*=/.test(adminSrc), 'admin.js must not assign innerHTML');
+  assert.ok(!/insertAdjacentHTML/.test(appSrc), 'app.js must not use insertAdjacentHTML');
+});
+
+check('the drawer sizes to the visible viewport', () => {
+  // 100vh alone measures the tallest mobile state, so the footer hides under
+  // the URL bar or the keyboard.
+  assert.ok(/\.cart-drawer\s*{[^}]*100dvh/.test(html), 'the drawer should use dvh, not vh alone');
+});
+
+check('every cart step is a flex column when shown', () => {
+  // setCartStep only toggles `hidden`; a panel without `flex` in its base
+  // classes renders as display:block and its footer scrolls out of reach.
+  for (const id of ['cart-step-cart', 'cart-step-checkout', 'cart-step-success']) {
+    const match = new RegExp(`id="${id}"[^>]*class="([^"]*)"`).exec(html);
+    assert.ok(match, `missing #${id}`);
+    const classes = match[1].split(/\s+/);
+    assert.ok(classes.includes('flex'), `#${id} must carry flex (got: ${match[1]})`);
+    assert.ok(classes.includes('flex-col'), `#${id} must carry flex-col`);
+  }
+});
+
+check('the success actions are pinned, not buried', () => {
+  const footer = doc.getElementById('cart-step-success').lastElementChild;
+  assert.ok(footer.className.includes('sticky'), 'the action block must be sticky');
+  assert.ok(footer.className.includes('bottom-0'), 'it must stick to the bottom edge');
+  assert.ok(footer.className.includes('bg-white'), 'it needs an opaque background to cover the scroll');
+  assert.ok(footer.querySelector('#success-wa'), 'the WhatsApp link lives in the footer');
+  assert.ok(footer.querySelector('#success-close'), 'the close button lives in the footer');
+  assert.ok(/wa\.me/.test(appSrc), 'the WhatsApp deep link is built at runtime');
+});
+
+/* ==========================================================================
+ * Admin panel
+ * ==========================================================================*/
+section('admin panel');
+
+check('the admin pill reports the schedule, not just the switch', () => {
+  assert.ok(/const state = tripClosedBy\(trip\) \?\? 'open';/.test(adminSrc), 'pill must use the shared rule');
+  assert.ok(/schedule: 'Ditutup otomatis'/.test(adminSrc), 'the pill should name the automatic close');
+  assert.ok(
+    /window\.setInterval\(\(\) => AdminUI\.renderTripState/.test(adminSrc),
+    'an open panel must follow the schedule'
+  );
+  assert.ok(/trip-close-hint/.test(adminSrc) && /trip-close-hint/.test(adminHtml), 'the form needs the past-date hint');
+});
+
+check('final orders cannot be moved by a stray click', () => {
+  assert.ok(
+    /const ORDER_STATUS_TERMINAL = Object\.freeze\(\['COMPLETED', 'CANCELLED'\]\)/.test(adminSrc),
+    'terminal statuses should be declared explicitly'
+  );
+  assert.ok(/select\.disabled = final/.test(adminSrc), 'the status select is not locked on final orders');
+});
+
+check('a native select change never writes to the database', () => {
+  // Chromium fires `change` on every arrow key, so writing from the change
+  // handler let one stray keypress move a live order.
+  const changeBlock = blockAt(adminSrc, "els.ordersBody?.addEventListener('change'");
+  assert.ok(changeBlock, 'missing the orders change listener');
+  assert.ok(!/applyStatus\(/.test(changeBlock), 'the change listener must not call applyStatus');
+  assert.ok(/syncStatusAction\(/.test(changeBlock), 'the change listener must re-point the action button');
+
+  const clickBlock = blockAt(adminSrc, "els.ordersBody?.addEventListener('click'");
+  assert.ok(clickBlock, 'missing the orders click listener');
+  assert.ok(/applyStatus\(/.test(clickBlock), 'the action button must be the thing that writes');
+});
+
+check('the action button follows the staged choice', () => {
+  const src = blockAt(adminSrc, 'const syncStatusAction = (row, scheme) =>');
+  assert.ok(src, 'missing syncStatusAction');
+
+  const ctx = vm.createContext({
+    nextStatus: (status) => ({ PENDING_DP: 'DP_PAID', DP_PAID: 'PURCHASED', SHIPPED: 'COMPLETED' })[status] ?? '',
+    statusLabel: (value) =>
+      ({ PENDING_DP: 'Menunggu DP', DP_PAID: 'DP Dikonfirmasi', CANCELLED: 'Dibatalkan' })[value] ?? value,
+  });
+  vm.runInContext(`${src}\n;globalThis.__sync = syncStatusAction;`, ctx);
+  const sync = ctx.__sync;
+
+  const buildRow = () => {
+    const dom = new JSDOM(`<table><tbody><tr data-id="o1"><td>
+      <select data-status data-previous="PENDING_DP">
+        <option value="PENDING_DP">Menunggu DP</option>
+        <option value="DP_PAID">DP Dikonfirmasi</option>
+        <option value="CANCELLED">Dibatalkan</option>
+        <option value="COMPLETED">Selesai</option>
+      </select>
+      <button data-next type="button">Langkah berikutnya →</button>
+    </td></tr></tbody></table>`);
+    const row = dom.window.document.querySelector('[data-id]');
+    return { row, select: row.querySelector('[data-status]'), button: row.querySelector('[data-next]') };
+  };
+
+  // untouched select: the button still offers the next happy-path step
+  const fresh = buildRow();
+  sync(fresh.row, 'DP');
+  assert.equal(fresh.button.dataset.next, 'DP_PAID');
+  assert.equal(fresh.button.textContent, 'DP Dikonfirmasi →');
+  assert.equal(fresh.button.disabled, false);
+  assert.equal(fresh.button.dataset.pending, '0');
+
+  // a staged choice takes over the button, and is marked as unsaved
+  const staged = buildRow();
+  staged.select.value = 'CANCELLED';
+  sync(staged.row, 'DP');
+  assert.equal(staged.button.dataset.next, 'CANCELLED');
+  assert.equal(staged.button.textContent, 'Dibatalkan →');
+  assert.equal(staged.button.disabled, false);
+  assert.equal(staged.button.dataset.pending, '1');
+  assert.match(staged.button.title, /menyimpan/i);
+
+  // picking the stored value again clears the pending state
+  staged.select.value = 'PENDING_DP';
+  sync(staged.row, 'DP');
+  assert.equal(staged.button.dataset.next, 'DP_PAID');
+  assert.equal(staged.button.dataset.pending, '0');
+
+  // terminal orders expose no action at all
+  const done = buildRow();
+  done.select.dataset.previous = 'COMPLETED';
+  done.select.value = 'COMPLETED';
+  sync(done.row, 'DP');
+  assert.equal(done.button.dataset.next, '');
+  assert.equal(done.button.disabled, true);
+  assert.equal(done.button.textContent, '—');
+});
+
+/* ==========================================================================
+ * Summary
+ * ==========================================================================*/
+if (failures.length > 0) {
+  console.log(`\n${passed} passed, ${failures.length} failed:`);
+  failures.forEach((name) => console.log(`  - ${name}`));
+  process.exitCode = 1;
+} else {
+  console.log(`\n${passed} checks passed`);
+}

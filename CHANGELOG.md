@@ -22,6 +22,14 @@ Versions track the build phases: the minor number moves when a phase lands, and
   when the switch is off — and the trip form warns when the date typed in is
   already past.
 
+### Changed
+
+- The browser regression suite lives in the repo as `tests/regression.test.mjs`
+  (`npm test`, dev-only `jsdom`). It had been kept in `/tmp`, so it vanished with
+  every container restart and was rebuilt by hand. Each check names the bug it
+  prevents; it loads the real `config.js`, `admin.js` constants and both HTML
+  files, and makes no network calls.
+
 ### Fixed
 
 - The success screen pins its actions to the bottom of the drawer. On a 400px
@@ -34,6 +42,14 @@ Versions track the build phases: the minor number moves when a phase lands, and
   test order went from "Menunggu DP" to "Dikirim" without a confirmation. The
   select now stages a choice and the row's button, which turns solid while a
   choice is pending, is the only thing that writes.
+
+### Not yet done
+
+- Admin login has no rate limiting of its own; Supabase Auth's built-in limits
+  are the only brake on password guessing.
+- `tests/regression.test.mjs` covers the browser logic. The SQL layer — RLS
+  matrix, RPC validation, concurrency — is still verified by hand against a
+  throwaway database.
 
 ## [0.9.0] — 2026-12-01
 
@@ -204,26 +220,6 @@ Security hardening: the database now rejects writes that the UI never allowed.
 - `mapDbError` now maps `P0002` (order gone), `P0003` (sold-out
   re-activation) and `PGRST202` (schema.sql not yet re-run) to actionable
   Indonesian messages.
-
-## [Unreleased]
-
-### Added
-
-- Nothing pending — see *Not yet done* below for known gaps.
-
-### Not yet done
-
-- `js/config.js` points at the real project (`jnqpvvftuodmtgdtxooq`) and
-  `schema.sql` is applied there — verified with the anon key: `admin_set_order_status()`
-  raises `42501`, and anon is denied SELECT/INSERT on `orders`.
-- GitHub Pages still builds from `feat/phase1-supabase-schema-rls` (identical
-  to `main` at `10937dc`). Flip Settings → Pages → Source to `main` once; the
-  API token in CI does not carry `pages:write`.
-- No automated test suite is committed. Each phase was verified manually in a
-  headless browser against a mocked Supabase client, and Phase 1 was verified
-  against PostgreSQL 17 with `anon` / `authenticated` roles.
-- Admin login has no rate limiting of its own; Supabase Auth's built-in limits
-  are the only brake on password guessing.
 
 ## [0.4.0] — 2026-11-27
 
