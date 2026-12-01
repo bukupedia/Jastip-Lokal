@@ -20,31 +20,8 @@
 
 'use strict';
 
-/* Must mirror the CHECK constraint on public.orders.status. */
-const ORDER_STATUS_LABELS = Object.freeze({
-  PENDING_DP: 'Menunggu DP',
-  DP_PAID: 'DP Dikonfirmasi',
-  PURCHASED: 'Barang Dibeli',
-  SHIPPED: 'Dikirim',
-  COMPLETED: 'Selesai',
-  CANCELLED: 'Dibatalkan',
-});
-
-/**
- * A full-payment order has no deposit step, so its two payment statuses read
- * differently. Only the wording changes — the stored enum stays the same, so no
- * migration is needed and both schemes walk the same workflow.
- * @param {string} status
- * @param {string} scheme  'DP' | 'FULL'
- * @returns {string}
- */
-const statusLabel = (status, scheme) => {
-  if (scheme === 'FULL') {
-    if (status === 'PENDING_DP') return 'Menunggu Pembayaran';
-    if (status === 'DP_PAID') return 'Lunas';
-  }
-  return ORDER_STATUS_LABELS[status] ?? String(status ?? '');
-};
+/* ORDER_STATUS_LABELS and statusLabel() live in js/config.js: the storefront's
+   "Cek pesanan" page describes the same statuses, and one copy cannot drift. */
 
 /** Primary happy path shown by the "next step" button. */
 const ORDER_STATUS_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED']);
@@ -535,6 +512,14 @@ const AdminUI = (() => {
         break;
       default:
         message = `Halo ${firstName}, kami ingin mengonfirmasi pesanan ${code}.`;
+    }
+
+    // Point the customer at the lookup page, so "how far along is my order?"
+    // stops arriving as a chat message. Absolute URL: it is opened from WhatsApp.
+    if (order.status !== 'COMPLETED') {
+      const lookup = new URL('cek.html', window.location.href);
+      lookup.searchParams.set('kode', code);
+      message += `\n\nCek status kapan saja: ${lookup.href}`;
     }
 
     return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;

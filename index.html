@@ -115,8 +115,14 @@
         </span>
       </a>
 
+      <a href="cek.html" aria-label="Cek pesanan"
+         class="ml-auto inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-slate-600 transition hover:border-brand-300 hover:text-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
+        <i class="fa-solid fa-magnifying-glass text-xs" aria-hidden="true"></i>
+        <span class="hidden text-xs font-semibold sm:inline">Cek pesanan</span>
+      </a>
+
       <button id="cart-button" type="button"
-              class="relative ml-auto grid h-10 w-10 place-items-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:border-brand-300 hover:text-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600"
+              class="relative grid h-10 w-10 place-items-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:border-brand-300 hover:text-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600"
               aria-label="Buka keranjang" aria-haspopup="dialog" aria-controls="cart-drawer" aria-expanded="false">
         <i class="fa-solid fa-cart-shopping" aria-hidden="true"></i>
         <span id="cart-count"
@@ -244,6 +250,9 @@
     <div class="mx-auto max-w-6xl px-4 py-8 text-center text-xs text-slate-500 sm:px-6">
       <p class="font-semibold text-slate-700">Jastip Lokal Indonesia</p>
       <p class="mt-1">Titip beli produk lokal langsung dari kota tujuan. Bayar DP 50% atau lunas di muka.</p>
+      <p class="mt-2">
+        <a href="cek.html" class="font-semibold text-brand-700 hover:underline">Cek status pesanan</a>
+      </p>
     </div>
   </footer>
 
@@ -429,6 +438,10 @@
             <i class="fa-regular fa-copy" aria-hidden="true"></i><span>Salin kode</span>
           </button>
         </div>
+        <p class="mt-2 text-[11px] text-slate-500">
+          Pantau status kapan saja di
+          <a id="success-track" href="cek.html" class="font-semibold text-brand-700 hover:underline">halaman cek pesanan</a>.
+        </p>
       </div>
 
       <dl class="mt-4 space-y-1.5 rounded-2xl bg-slate-50 p-4 text-sm ring-1 ring-inset ring-slate-200">

@@ -450,6 +450,7 @@ const UI = (() => {
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
+      'success-track',
       'success-deadline', 'success-deadline-text',
       'success-wa-note', 'success-close', 'toast-region',
     ];
@@ -898,6 +899,9 @@ const UI = (() => {
   const renderSuccess = (order, trip) => {
     resetCopyButton();
     if (els.successCode) els.successCode.textContent = order.code || '—';
+    if (els.successTrack) {
+      els.successTrack.href = order.code ? `cek.html?kode=${encodeURIComponent(order.code)}` : 'cek.html';
+    }
     if (els.successTotal) els.successTotal.textContent = formatRupiah(order.total);
     if (els.successDue) els.successDue.textContent = formatRupiah(order.due);
     if (els.successRemaining) els.successRemaining.textContent = formatRupiah(order.remaining);

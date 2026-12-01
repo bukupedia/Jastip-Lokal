@@ -11,8 +11,10 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
 
 1. Create a project, then run `supabase/schema.sql` in the SQL editor. It
    creates the tables, RLS policies, grants and the `submit_jastip_order()` /
-   `admin_set_order_status()` RPCs. Re-run it after upgrading: it is idempotent
-   and drops the pre-0.5.0 write policies.
+   `admin_set_order_status()` / `lookup_order()` RPCs. Re-run it after upgrading:
+   it is idempotent and drops the pre-0.5.0 write policies. Upgrading an existing
+   project that predates 0.10.0 also needs
+   `supabase/migrations/0.10.0-order-lookup.sql` (it adds `lookup_order()`).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -108,6 +110,23 @@ minutes): once it passes, the order is cancelled automatically and its stock
 returns to the catalogue. The storefront triggers that tidy-up on load, before
 it reads the catalogue, so a burst of unpaid orders cannot leave a product
 showing "Stok habis". Set the window to `0` to keep orders open indefinitely.
+
+## Customer order lookup
+
+`cek.html` lets a buyer check an order without messaging you. It needs the order
+code from the success screen **and** the WhatsApp number typed at checkout; both
+must match, so a shared or guessed code reveals nothing on its own.
+
+The page calls one RPC, `lookup_order(p_code, p_wa)`. It returns the status,
+amounts, item names and your WhatsApp number — never the customer's name,
+address or phone, because `anon` still has no `SELECT` on `orders`. A wrong code
+and a wrong phone return the same `ORDER_NOT_FOUND`, so the endpoint cannot be
+used to test whether a code exists.
+
+The admin panel's WhatsApp messages include a link to this page with the code
+already filled in, so customers learn it exists. Until the migration above is
+applied the page shows "Layanan cek pesanan belum aktif" rather than a blank
+error — PostgREST answers `PGRST202` for a function that is not there.
 
 ## Admin workflow
 

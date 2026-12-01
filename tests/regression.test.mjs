@@ -45,18 +45,11 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint, ORDER_STATUS_LABELS };`,
   configCtx
 );
-const { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose } = configCtx.__c;
-
-// statusLabel lives in admin.js next to the ORDER_STATUS_* tables, above the
-// first IIFE — that slice runs on its own without a DOM.
-const labelStart = adminSrc.indexOf('const ORDER_STATUS_LABELS');
-const labelEnd = adminSrc.indexOf('/* =====', labelStart);
-const labelCtx = vm.createContext({});
-vm.runInContext(`${adminSrc.slice(labelStart, labelEnd)}\n;globalThis.__l = { statusLabel };`, labelCtx);
-const { statusLabel } = labelCtx.__l;
+const { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, statusLabel, statusHint } =
+  configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
 
@@ -367,6 +360,95 @@ check('the action button follows the staged choice', () => {
   assert.equal(done.button.dataset.next, '');
   assert.equal(done.button.disabled, true);
   assert.equal(done.button.textContent, '—');
+});
+
+/* ==========================================================================
+ * Order lookup ("Cek pesanan")
+ * ==========================================================================*/
+section('order lookup');
+
+const sql = read('supabase/schema.sql');
+
+/** SQL functions end at `$fn$;`, so brace matching does not apply. */
+const sqlBlock = (src, marker) => {
+  const start = src.indexOf(marker);
+  if (start < 0) return '';
+  const end = src.indexOf('$fn$;', start);
+  return end < 0 ? '' : src.slice(start, end + 5);
+};
+
+const lookupFn = sqlBlock(sql, 'create or replace function public.lookup_order');
+
+check('the lookup RPC requires both factors', () => {
+  assert.ok(lookupFn, 'missing public.lookup_order() in schema.sql');
+  assert.ok(/security definer/.test(lookupFn), 'the RPC must bypass RLS itself');
+  assert.ok(/set search_path = ''/.test(lookupFn), 'a definer function must pin search_path');
+  assert.ok(
+    /where o\.order_code = v_code\s+and o\.customer_wa = v_wa/.test(lookupFn),
+    'code and phone must be matched in one statement, so a code alone reveals nothing'
+  );
+  assert.ok(/errcode = 'P0006'/.test(lookupFn), 'a miss must be a distinct, documented error');
+  assert.ok(
+    /grant execute on function public\.lookup_order\(text, text\) to anon/.test(sql),
+    'the storefront calls it with the anon key'
+  );
+});
+
+check('the lookup payload carries no customer PII', () => {
+  // The buyer already knows their own name, address and phone. Echoing them
+  // back turns a guessed code into a disclosure.
+  for (const field of ['customer_name', 'shipping_address', 'customer_wa']) {
+    assert.ok(!new RegExp(`'${field}'`).test(lookupFn), `the payload must not return ${field}`);
+  }
+});
+
+check('the migration and schema.sql define the same function', () => {
+  const migration = sqlBlock(
+    read('supabase/migrations/0.10.0-order-lookup.sql'),
+    'create or replace function public.lookup_order'
+  );
+  assert.ok(migration, 'missing the 0.10.0 migration');
+  assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
+});
+
+check('status wording has exactly one home', () => {
+  assert.ok(/const ORDER_STATUS_LABELS = Object\.freeze/.test(configSrc), 'config.js owns the labels');
+  assert.ok(/const statusLabel = /.test(configSrc));
+  assert.ok(!/const ORDER_STATUS_LABELS/.test(adminSrc), 'admin.js must not redefine the labels');
+  assert.ok(!/const statusLabel = /.test(adminSrc), 'admin.js must not redefine statusLabel');
+});
+
+check('the customer hint names the next action, not the workflow', () => {
+  assert.match(statusHint('PENDING_DP', 'DP'), /transfer DP/);
+  assert.match(statusHint('PENDING_DP', 'FULL'), /transfer lunas/);
+  assert.match(statusHint('SHIPPED', 'DP'), /perjalanan/);
+  assert.match(statusHint('CANCELLED', 'DP'), /dibatalkan/);
+  assert.match(statusHint('DP_PAID', 'DP'), /DP sudah diterima/);
+});
+
+check('the lookup page asks for a code and a phone, nothing else', () => {
+  const lookupDoc = new JSDOM(read('cek.html')).window.document;
+  const inputs = [...lookupDoc.querySelectorAll('#lookup-form input')];
+  assert.equal(inputs.length, 2, 'extra fields would invite collecting more than needed');
+  assert.deepEqual(inputs.map((input) => input.name), ['code', 'wa']);
+  assert.ok(lookupDoc.getElementById('lookup-error')?.getAttribute('role') === 'alert');
+});
+
+check('the lookup page validates before it calls the server', () => {
+  const src = read('js/cek.js');
+  assert.ok(!/\.innerHTML\s*=/.test(src), 'cek.js must not assign innerHTML');
+  assert.ok(/isValidWaNumber\(wa\)/.test(src), 'the phone is checked in the browser too');
+  assert.ok(/isSubmitting/.test(src), 'double submits must be blocked');
+  assert.ok(/rpc\('lookup_order'/.test(src), 'one call, through the RPC');
+  assert.ok(/PGRST202/.test(src) && /42883/.test(src), 'an unapplied migration must explain itself');
+});
+
+check('the storefront points at the lookup page', () => {
+  assert.ok(/href="cek\.html"/.test(html), 'the header or footer needs a way in');
+  assert.ok(/id="success-track"/.test(html), 'the success screen is where the code is shown');
+  assert.ok(/successTrack/.test(appSrc), 'the success link must carry the order code');
+  assert.ok(/searchParams\.set\('kode'/.test(blockAt(adminSrc, 'const buildContactLink = (order, digits) =>')), 
+    'the admin WhatsApp message should link to the page');
 });
 
 /* ==========================================================================

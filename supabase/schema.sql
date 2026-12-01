@@ -940,6 +940,95 @@ revoke all on function public.release_expired_orders()
   from public, anon, authenticated;
 grant execute on function public.release_expired_orders() to anon, authenticated;
 
+-- ----------------------------------------------------------------------------
+-- 9. RPC: lookup_order(p_code text, p_wa text)
+--
+--    Customer-facing order status, for the storefront's "Cek pesanan" page. The
+--    buyer supplies the order code from the success screen plus the WhatsApp
+--    number typed at checkout; both must match, so a guessed code alone reveals
+--    nothing. The response carries only what the buyer already knows — status,
+--    amounts, item names, the admin contact — and never the name, address or
+--    phone: `anon` still has no SELECT on public.orders.
+--
+--    A wrong code and a wrong phone raise the same ORDER_NOT_FOUND, so the
+--    endpoint cannot be used to test whether a code exists. Anonymous callers
+--    have no per-IP rate limit (PostgREST does not provide one); the pair of
+--    factors is the barrier, and the code space is date + 6 hex.
+--
+--    Error codes:
+--      22023  VALIDATION_ERROR  malformed code or phone
+--      P0006  ORDER_NOT_FOUND   no order matches both factors
+-- ----------------------------------------------------------------------------
+create or replace function public.lookup_order(p_code text, p_wa text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_code  text;
+  v_wa    text;
+  v_order public.orders;
+begin
+  v_code := upper(btrim(coalesce(p_code, '')));
+  if length(v_code) < 6 or length(v_code) > 40 then
+    raise exception 'Kode pesanan tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  -- Same normalisation as submit_jastip_order(), so 08…, 628… and +62… all match.
+  v_wa := regexp_replace(coalesce(p_wa, ''), '\D', '', 'g');
+  if v_wa like '0%' then
+    v_wa := '62' || substr(v_wa, 2);
+  elsif v_wa not like '62%' then
+    v_wa := '62' || v_wa;
+  end if;
+  if length(v_wa) < 10 or length(v_wa) > 15 then
+    raise exception 'Nomor WhatsApp tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select * into v_order
+    from public.orders o
+   where o.order_code = v_code
+     and o.customer_wa = v_wa;
+
+  -- One error for a wrong code and for a wrong phone alike: the response must
+  -- not become a way to test whether a code exists.
+  if not found then
+    raise exception 'Pesanan tidak ditemukan. Periksa kode dan nomor WhatsApp-nya.'
+      using errcode = 'P0006', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  return jsonb_build_object(
+    'order_code',       v_order.order_code,
+    'status',           v_order.status,
+    'payment_scheme',   v_order.payment_scheme,
+    'total_amount',     v_order.total_amount,
+    'dp_amount',        v_order.dp_amount,
+    'remaining_amount', v_order.remaining_amount,
+    'courier',          v_order.courier,
+    'created_at',       v_order.created_at,
+    'updated_at',       v_order.updated_at,
+    'items', coalesce((
+      select jsonb_agg(jsonb_build_object('name', p.name, 'quantity', oi.quantity) order by p.name)
+        from public.order_items oi
+        join public.products p on p.id = oi.product_id
+       where oi.order_id = v_order.id
+    ), '[]'::jsonb),
+    -- The admin's number is already public on the storefront; carrying it here
+    -- keeps the page to one round trip.
+    'admin_whatsapp', (select ts.admin_whatsapp from public.trip_settings ts where ts.id = 1)
+  );
+end;
+$fn$;
+
+comment on function public.lookup_order(text, text) is
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII. Callable by anon.';
+
+revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
+grant execute on function public.lookup_order(text, text) to anon, authenticated;
+
 commit;
 
 -- ============================================================================

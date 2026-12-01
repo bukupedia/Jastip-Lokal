@@ -3,6 +3,7 @@
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose,
+ * ORDER_STATUS_LABELS, statusLabel, statusHint,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce.
  * ==========================================================================*/
 
@@ -283,6 +284,67 @@ function calcAmountDue(total, scheme) {
   const amount = Math.max(0, Math.trunc(Number(total) || 0));
   if (scheme === PAYMENT.FULL) return amount;
   return calcDp(amount, PAYMENT.DP_PERCENTAGE);
+}
+
+/**
+ * Order status wording, shared by the admin panel and the "Cek pesanan" page so
+ * the two can never describe the same order differently.
+ * Must mirror the CHECK constraint on public.orders.status.
+ */
+const ORDER_STATUS_LABELS = Object.freeze({
+  PENDING_DP: 'Menunggu DP',
+  DP_PAID: 'DP Dikonfirmasi',
+  PURCHASED: 'Barang Dibeli',
+  SHIPPED: 'Dikirim',
+  COMPLETED: 'Selesai',
+  CANCELLED: 'Dibatalkan',
+});
+
+/**
+ * A full-payment order has no deposit step, so its two payment statuses read
+ * differently. Only the wording changes — the stored enum stays the same, so no
+ * migration is needed and both schemes walk the same workflow.
+ * @param {string} status
+ * @param {string} scheme  'DP' | 'FULL'
+ * @returns {string}
+ */
+const statusLabel = (status, scheme) => {
+  if (scheme === 'FULL') {
+    if (status === 'PENDING_DP') return 'Menunggu Pembayaran';
+    if (status === 'DP_PAID') return 'Lunas';
+  }
+  return ORDER_STATUS_LABELS[status] ?? String(status ?? '');
+};
+
+/**
+ * What the buyer should do next, in their words. The admin panel does not use
+ * this — an operator needs the workflow, a customer needs the next action.
+ * @param {string} status
+ * @param {string} scheme
+ * @returns {string}
+ */
+function statusHint(status, scheme) {
+  const isFull = scheme === 'FULL';
+  switch (status) {
+    case 'PENDING_DP':
+      return isFull
+        ? 'Pesanan sudah kami terima. Mohon transfer lunas, lalu kirim bukti transfernya ke admin lewat WhatsApp.'
+        : 'Pesanan sudah kami terima. Mohon transfer DP, lalu kirim bukti transfernya ke admin lewat WhatsApp.';
+    case 'DP_PAID':
+      return isFull
+        ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan.'
+        : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan, sisa pelunasan dibayar setelah barang tiba.';
+    case 'PURCHASED':
+      return 'Barang sudah dibeli dan sedang disiapkan untuk dikirim.';
+    case 'SHIPPED':
+      return 'Paket sedang dalam perjalanan ke alamatmu.';
+    case 'COMPLETED':
+      return 'Pesanan selesai. Terima kasih sudah titip beli di Jastip Lokal!';
+    case 'CANCELLED':
+      return 'Pesanan ini dibatalkan. Hubungi admin lewat WhatsApp kalau kamu merasa ini keliru.';
+    default:
+      return 'Hubungi admin lewat WhatsApp untuk kabar terbaru pesanan ini.';
+  }
 }
 
 /**

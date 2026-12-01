@@ -65,6 +65,9 @@ js/config.js          # CONFIG, CATEGORIES, escapeHTML, formatRupiah, …
 js/app.js             # Phase 2-3: ApiService / Store / UI / App modules
 admin.html            # Phase 4: admin panel shell (login + dashboard markup)
 js/admin.js           # Phase 4: AdminApi / AdminStore / AdminUI / AdminApp
+cek.html              # Customer order lookup ("Cek pesanan")
+js/cek.js             # LookupApi / LookupUI / LookupApp
+supabase/migrations/  # per-version deltas for an existing project
 CHANGELOG.md          # Keep a Changelog + SemVer; one entry per phase
 tests/regression.test.mjs  # npm test — the regressions that have actually bitten us
 package.json          # dev-only: jsdom + `npm test`. No build step, nothing ships from it.
@@ -83,6 +86,8 @@ Supabase project.
 - All money is `bigint`/integer Rupiah. No `parseFloat` on prices.
 - Order creation goes through the RPC `submit_jastip_order(payload jsonb)`,
   never through direct table inserts. Prices and quotas are resolved server-side.
+- `lookup_order()` never returns customer PII — no name, address or phone. It is
+  reachable with the anon key, so anything it returns is effectively public.
 
 ## Frontend notes (Phase 2)
 
@@ -293,12 +298,15 @@ write, cannot self-promote, and `grant_admin`/`revoke_admin` round-trip).
 
 ### Deployment order
 
-Both run in this order, and both migrations are safe to re-run:
+Run these in order, and all of them are safe to re-run:
 
 1. `supabase/schema.sql`
-2. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
+2. the deltas in `supabase/migrations/` the project has not seen yet (today:
+   `0.10.0-order-lookup.sql`) — an existing project needs these even though
+   `schema.sql` already contains their objects
+3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
-3. deploy the frontend
+4. deploy the frontend
 
 Run `supabase/schema.sql` **before** deploying the frontend. The storefront
 selects `pending_dp_expiry_minutes`; an un-migrated project would reject the
@@ -412,6 +420,43 @@ when the schedule is what closed it and "PO Ditutup" (rose) when the switch is
 off, re-checked every 15 s so an open panel does not lie. The form warns when the
 date typed in is already past, because the "PO dibuka" switch stays checked in
 that state — the date wins, and the hint is what stops that looking like a bug.
+
+### Customer order lookup (`cek.html`)
+
+The buyer knows two things: the order code from the success screen, and the
+WhatsApp number they typed. `lookup_order(p_code, p_wa)` requires both in one
+`WHERE`, so a code that leaks — a screenshot, a shared phone — reveals nothing
+without the number, and the endpoint cannot be used to test whether a code
+exists because a wrong code and a wrong phone raise the same `P0006`
+`ORDER_NOT_FOUND`.
+
+The payload is deliberately smaller than the row: status, scheme, amounts,
+courier, timestamps, item names and the admin's number. No `customer_name`, no
+`shipping_address`, no `customer_wa`. The buyer already knows those; echoing them
+back turns a guessed code into a disclosure. `anon` still has no `SELECT` on
+`orders`, and the function is `SECURITY DEFINER` with `set search_path = ''` like
+every other RPC here.
+
+`admin_whatsapp` rides along in the same payload even though it is trip config,
+not order data. It is already public on the storefront, and carrying it here
+keeps the page to a single round trip instead of a lookup plus a settings read
+that can fail on its own.
+
+There is no per-IP rate limit: PostgREST does not offer one, and Supabase's
+edge protection is not a substitute. The barrier is the factor pair — the code
+is date plus six hex, and the phone must match exactly. If abuse ever shows up,
+the fix is a `lookup_attempts` table with a window, or a signed token issued at
+checkout, not a sleep in the function (which would hold a connection).
+
+Before the 0.10.0 migration is applied, PostgREST answers `PGRST202` and the page
+says the service is not active yet. That is the intended pre-deploy state, not a
+bug — the same reason `cek.js` maps `42883` too (a direct Postgres call says
+"function does not exist").
+
+Status wording moved to `config.js` (`ORDER_STATUS_LABELS`, `statusLabel`,
+`statusHint`) because two pages now describe the same enum. `statusLabel` is the
+operator's wording; `statusHint` is the buyer's next action. Both are plain
+globals shared by `admin.js` and `cek.js`, so neither page can drift.
 
 ### Gotcha: `hidden` + `flex` on the drawer steps
 

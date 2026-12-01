@@ -22,6 +22,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
   when the switch is off — and the trip form warns when the date typed in is
   already past.
 
+### Added
+
+- "Cek pesanan" (`cek.html`): the buyer checks an order with the order code and
+  the WhatsApp number used at checkout, and sees the status, a five-step
+  progress trail, the amounts, the item list and the last update — no WhatsApp
+  message to the admin required. Both factors must match, so a shared code
+  reveals nothing; the RPC returns no name, address or phone.
+- `lookup_order(p_code, p_wa)`, `SECURITY DEFINER` with a pinned `search_path`,
+  callable by `anon` and granted to it alone. A wrong code and a wrong phone
+  raise the same `P0006` `ORDER_NOT_FOUND`, so the endpoint cannot be used to
+  test whether a code exists. Apply
+  `supabase/migrations/0.10.0-order-lookup.sql` before deploying; until then the
+  page says the service is not active instead of failing blank.
+- The storefront links to the page from the header, the footer and the success
+  screen (with the code pre-filled), and the admin's WhatsApp messages now carry
+  a "Cek status" link with the code in it.
+
 ### Changed
 
 - The browser regression suite lives in the repo as `tests/regression.test.mjs`
@@ -37,6 +54,9 @@ Versions track the build phases: the minor number moves when a phase lands, and
   the transfer instructions, so both were a scroll away on the one screen where
   the buyer needs them. The action block is `sticky bottom-0` inside the panel
   that scrolls, which also keeps it tight under the copy on a tall viewport.
+- Status wording has one home. `ORDER_STATUS_LABELS`, `statusLabel` and the new
+  buyer-facing `statusHint` moved from `js/admin.js` into `js/config.js`, because
+  "Cek pesanan" describes the same enum. Two pages, one definition.
 - The admin status `<select>` no longer writes on `change`. A native select fires
   `change` on every arrow key, so one stray keypress moved a live order — a
   test order went from "Menunggu DP" to "Dikirim" without a confirmation. The
