@@ -483,7 +483,7 @@ const UI = (() => {
     els.tripCountdown.textContent = trip?.close_date ? formatRelativeDays(trip.close_date) : '';
     els.tripArrival.textContent = String(trip?.arrival_estimate ?? '').trim() || 'Belum ditentukan';
 
-    els.tripDp.textContent = `DP ${PAYMENT.DP_PERCENTAGE}% atau lunas`;
+    els.tripDp.textContent = `DP ${PAYMENT.DP_PERCENTAGE}% / Full Payment`;
 
     const showNote = !trip || !open;
     els.tripNote.classList.toggle('hidden', !showNote);
