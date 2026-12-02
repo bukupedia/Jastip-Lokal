@@ -37,38 +37,42 @@ const ApiService = (() => {
 
   // dp_percentage is retired: checkout prices from a server constant, so the
   // storefront has no reason to read it.
-  const TRIP_COLUMNS =
+  //
+  // Newest first. A project that has not run a migration rejects the whole
+  // select over one unknown column, which would blank the trip banner and close
+  // the shop, so each older list is a fallback: the DP deadline hint and the
+  // footer tagline stay empty until an admin applies supabase/schema.sql.
+  const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
-    'admin_whatsapp, pending_dp_expiry_minutes';
-  const TRIP_COLUMNS_LEGACY =
-    'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp';
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline',
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
+      'admin_whatsapp, pending_dp_expiry_minutes',
+    'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp',
+  ];
 
   /**
-   * A project that has not run the 0.6.0 migration rejects the whole select for
-   * one unknown column, which would blank the trip banner and close the shop.
-   * Degrade to the old column list so the store keeps selling; the DP deadline
-   * hint simply stays hidden until an admin applies supabase/schema.sql.
    * @returns {Promise<object|null>} the singleton trip row, or null if unset
    */
   const fetchTripSettings = async () => {
-    const read = (columns) => getClient()
-      .from('trip_settings')
-      .select(columns)
-      .eq('id', CONFIG.TRIP_SETTINGS_ID)
-      .maybeSingle();
+    let error = null;
 
-    let { data, error } = await read(TRIP_COLUMNS);
-    if (error && ['42703', 'PGRST204'].includes(String(error.code ?? ''))) {
-      console.warn('[ApiService] trip_settings lacks pending_dp_expiry_minutes — run supabase/schema.sql');
-      ({ data, error } = await read(TRIP_COLUMNS_LEGACY));
+    for (const columns of TRIP_COLUMN_SETS) {
+      const result = await getClient()
+        .from('trip_settings')
+        .select(columns)
+        .eq('id', CONFIG.TRIP_SETTINGS_ID)
+        .maybeSingle();
+
+      if (!result.error) return result.data ?? null;
+
+      error = result.error;
+      if (!['42703', 'PGRST204'].includes(String(error.code ?? ''))) break;
+      console.warn('[ApiService] trip_settings is missing a column — run supabase/schema.sql');
     }
 
-    if (error) {
-      // PostgREST messages can leak schema details — log them, show a generic one.
-      console.error('[ApiService] fetchTripSettings failed', error);
-      throw new Error('Informasi trip gagal dimuat. Periksa koneksi internet lalu coba lagi.');
-    }
-    return data ?? null;
+    // PostgREST messages can leak schema details — log them, show a generic one.
+    console.error('[ApiService] fetchTripSettings failed', error);
+    throw new Error('Informasi trip gagal dimuat. Periksa koneksi internet lalu coba lagi.');
   };
 
   /** @returns {Promise<Array<object>>} */
@@ -749,7 +753,7 @@ const UI = (() => {
         ? ''
         : !tripOpen
           ? 'PO sudah ditutup. Pesanan baru tidak bisa dibuat.'
-          : 'Pilih DP 50% atau lunas di langkah berikutnya. Harga dan kuota dihitung ulang oleh server.';
+          : 'Pilih DP 50% / Full Payment di langkah berikutnya. Harga dan kuota dihitung ulang oleh server.';
     }
 
     const onSuccess = Boolean(els.cartStepSuccess) && !els.cartStepSuccess.classList.contains('hidden');
@@ -1099,6 +1103,10 @@ const App = (() => {
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
+
+    // The footer is site copy, not catalogue data: paint it even when the
+    // catalogue request failed.
+    renderFooterTagline(trip?.footer_tagline);
 
     if (productsResult.status === 'rejected') {
       const message =

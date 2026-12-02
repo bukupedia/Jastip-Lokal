@@ -242,6 +242,15 @@
               </div>
 
               <div class="sm:col-span-2">
+                <label class="label" for="trip-tagline">Teks footer</label>
+                <input id="trip-tagline" name="footer_tagline" type="text" maxlength="200" class="field" placeholder="Titip beli produk lokal langsung dari kota tujuan." />
+                <p class="mt-1 text-[11px] text-slate-500">Tampil di footer toko dan halaman cek pesanan. Kosongkan untuk menyembunyikannya.</p>
+                <p id="trip-tagline-note" class="mt-1 hidden text-xs font-medium text-amber-700">
+                  Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.13.0-footer-tagline.sql</code>.
+                </p>
+              </div>
+
+              <div class="sm:col-span-2">
                 <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3">
                   <input id="trip-open" name="is_open" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-brand-600" />
                   <span>

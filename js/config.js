@@ -272,6 +272,20 @@ function safeImageUrl(value) {
 }
 
 /**
+ * Paints the admin-editable footer line. Blank or missing renders nothing: the
+ * element stays hidden rather than falling back to a hard-coded sentence.
+ * Shared by index.html and cek.html so the two footers cannot drift.
+ * @param {unknown} value trip_settings.footer_tagline
+ */
+function renderFooterTagline(value) {
+  const el = document.getElementById('footer-tagline');
+  if (!el) return;
+  const text = String(value ?? '').trim();
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+
+/**
  * Normalises an Indonesian phone number to the wa.me format (62…, digits only).
  * "0812-3456-7890" -> "6281234567890"
  * @param {unknown} value

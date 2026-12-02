@@ -178,6 +178,29 @@ cannot restock a product, and why `updateProduct()` also filters on the old
 be wrong, so the write matches 0 rows and the panel reloads instead of guessing
 (`KUOTA_BERUBAH`).
 
+### The footer line is site copy (0.13.0)
+
+`trip_settings` is the settings singleton, not just the trip mirror: the banner
+fields, the WhatsApp number, the DP window and `footer_tagline` all live on row
+1. The tagline is read by both `index.html` and `cek.html` through
+`renderFooterTagline()` in `config.js` — one helper so the two footers cannot
+drift — and edited on the Trip tab.
+
+Blank means blank. The value is trimmed, stored as `NULL`, and the element keeps
+its `hidden` class; there is no fallback sentence in the JavaScript and none in
+the markup (the `<p>` ships empty). If you are tempted to add one, that is the
+behaviour the feature was asked for.
+
+It is **not** written through `admin_save_trip()`. That RPC keeps `trips` and the
+`trip_settings` mirror in step; the tagline is not trip state, so the panel
+writes it with a plain `update` under the existing admin policy. That also means
+this migration does not have to restate the RPC body, and a tagline failure
+cannot roll back a trip save.
+
+The migration carries the sentence the pages used to hard-code into the column,
+but only when it is *adding* the column (guarded by `information_schema`). A
+re-run must not resurrect a tagline an admin cleared.
+
 ### RPC
 
 ```js
@@ -351,8 +374,8 @@ Run these in order, and all of them are safe to re-run:
 1. `supabase/schema.sql`
 2. the deltas in `supabase/migrations/` the project has not seen yet (today:
    `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`,
-   `0.12.0-trip-quotas.sql`) — an existing project needs these even though
-   `schema.sql` already contains their objects
+   `0.12.0-trip-quotas.sql`, `0.13.0-footer-tagline.sql`) — an existing project
+   needs these even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -371,6 +394,12 @@ panel therefore survives a frontend-first deploy, but nobody gets attribution
 until `0.11.0-trip-attribution.sql` runs. Both are safe to re-run: the backfill
 only touches `orders.trip_id is null`, and the trip insert only happens when no
 trip is active.
+
+0.13.0 degrades in three places instead of failing: the storefront tries the
+newest column list and falls back twice (the tagline, then the DP window), the
+`cek.html` read catches its own error, and the panel disables the field with a
+note. The cost of a frontend-first deploy is a footer with no tagline, not a
+broken page — the migration puts the old sentence back.
 
 0.12.0 has **no** such fallback, on purpose. The Produk tab selects
 `quota_per_trip`; on an older database that select fails whole and the panel says

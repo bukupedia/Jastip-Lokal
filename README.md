@@ -15,8 +15,9 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    it is idempotent and drops the pre-0.5.0 write policies. Upgrading an existing
    project also needs the deltas it has not seen yet, in order:
    `0.10.0-order-lookup.sql` (adds `lookup_order()`),
-   `0.11.0-trip-attribution.sql` (trips, and `orders.trip_id`) and
-   `0.12.0-trip-quotas.sql` (adds `products.quota_per_trip`).
+   `0.11.0-trip-attribution.sql` (trips, and `orders.trip_id`),
+   `0.12.0-trip-quotas.sql` (adds `products.quota_per_trip`) and
+   `0.13.0-footer-tagline.sql` (adds `trip_settings.footer_tagline`).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.

@@ -701,6 +701,99 @@ check('the Produk tab is repainted after a restock', () => {
 });
 
 /* ==========================================================================
+ * Footer tagline — admin-editable, and blank means nothing (0.13.0)
+ * ==========================================================================*/
+section('footer tagline');
+
+const cekHtml = read('cek.html');
+const cekSrc = read('js/cek.js');
+const schemaSql = read('supabase/schema.sql');
+const taglineMigration = read('supabase/migrations/0.13.0-footer-tagline.sql');
+
+const footerDoc = new JSDOM('<footer><p id="footer-tagline" class="mt-1 hidden"></p></footer>').window.document;
+const footerCtx = vm.createContext({
+  console,
+  document: footerDoc,
+  window: { location: { href: 'https://example.test/' } },
+});
+vm.runInContext(`${configSrc}\n;globalThis.__paintFooter = renderFooterTagline;`, footerCtx);
+const paintFooter = footerCtx.__paintFooter;
+const footerEl = footerDoc.getElementById('footer-tagline');
+
+check('the footer line comes from the database, not from the markup', () => {
+  for (const [name, page] of [['index.html', html], ['cek.html', cekHtml]]) {
+    assert.match(page, /<p id="footer-tagline" class="[^"]*hidden[^"]*"><\/p>/, `${name} needs an empty, hidden slot`);
+    assert.doesNotMatch(page, /Titip beli produk lokal langsung dari kota tujuan\. Bayar/, `${name} must not hard-code the sentence`);
+  }
+});
+
+check('a blank tagline renders nothing at all', () => {
+  for (const blank of [null, undefined, '', '   ', '\n\t ']) {
+    paintFooter(blank);
+    assert.equal(footerEl.classList.contains('hidden'), true, `"${blank}" must hide the element`);
+    assert.equal(footerEl.textContent, '', 'and leave nothing behind');
+  }
+});
+
+check('a tagline is painted as text, never as markup', () => {
+  paintFooter('  Titip dari Bandung  ');
+  assert.equal(footerEl.classList.contains('hidden'), false, 'visible once there is text');
+  assert.equal(footerEl.textContent, 'Titip dari Bandung', 'trimmed before display');
+
+  paintFooter('<img src=x onerror=alert(1)>');
+  assert.equal(footerEl.querySelector('img'), null, 'markup must not become elements');
+  assert.equal(footerEl.textContent, '<img src=x onerror=alert(1)>');
+});
+
+check('the storefront reads the tagline with the rest of the settings', () => {
+  assert.match(appSrc, /pending_dp_expiry_minutes, footer_tagline/, 'the select must ask for it');
+  assert.match(appSrc, /renderFooterTagline\(trip\?\.footer_tagline\)/);
+});
+
+check('cek.html reads the tagline without risking the lookup', () => {
+  const api = blockAt(cekSrc, 'const fetchFooterTagline = async');
+  assert.match(api, /select\('footer_tagline'\)/);
+  assert.match(api, /catch \(error\)[\s\S]*return null/, 'a missing column must not throw');
+  assert.match(cekSrc, /LookupApi\.fetchFooterTagline\(\)\.then\(renderFooterTagline\)/);
+});
+
+check('the panel saves the tagline without blocking a trip save', () => {
+  const save = blockAt(adminSrc, 'const saveTrip = async');
+  assert.match(save, /footer_tagline: tagline, \.\.\.legacyPatch/, 'kept out of the legacy table update');
+  assert.match(save, /if \(taglineSupported\) \{/, 'skipped when 0.13.0 is absent');
+  assert.match(save, /update\(\{ footer_tagline: tagline \?\? null \}\)/);
+  assert.match(adminSrc, /footer_tagline: tagline \|\| null/, 'blank is stored as null');
+});
+
+check('the panel hides the field on a database without the column', () => {
+  const fetchBlock = blockAt(adminSrc, 'const fetchTrip = async');
+  assert.match(fetchBlock, /if \(!error\) taglineSupported = true;/);
+  assert.match(fetchBlock, /else if \(isMissingSchema\(error\)\) \{/, 'only a schema error disables it');
+  assert.match(fetchBlock, /isMissingSchema\(error\)[\s\S]*TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
+  assert.match(adminSrc, /setTaglineAvailable\(AdminApi\.supportsTagline\(\)\)/);
+  assert.match(adminHtml, /id="trip-tagline"[^>]*maxlength="200"/);
+  assert.match(adminHtml, /id="trip-tagline-note"/);
+});
+
+check('the column and its one-time carry-over are in the SQL', () => {
+  assert.match(schemaSql, /footer_tagline\s+text/);
+  assert.match(schemaSql, /trip_settings_tagline_len_chk check \(footer_tagline is null or length\(btrim\(footer_tagline\)\) <= 200\)/);
+  assert.match(
+    schemaSql,
+    /if not exists \([\s\S]*column_name  = 'footer_tagline'[\s\S]*add column footer_tagline text;/,
+    'the backfill must only run when the column is new'
+  );
+  assert.match(taglineMigration, /if not exists \(/);
+  assert.match(taglineMigration, /add column footer_tagline text/);
+});
+
+check('the buyer reads "Full Payment" in the cart and at checkout', () => {
+  assert.match(appSrc, /Pilih DP 50% \/ Full Payment di langkah berikutnya/);
+  assert.match(html, />Full Payment</, 'the checkout radio label');
+  assert.doesNotMatch(html, /Lunas 100%/, 'the old label must be gone');
+});
+
+/* ==========================================================================
  * Summary
  * ==========================================================================*/
 if (failures.length > 0) {

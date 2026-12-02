@@ -37,10 +37,13 @@ create table if not exists public.trip_settings (
   -- Unpaid PENDING_DP orders are auto-cancelled after this many minutes and
   -- their quota returns to the catalog. 0 disables the sweep.
   pending_dp_expiry_minutes int not null default 120,
+  -- Footer line on the storefront and cek.html. Null or blank renders nothing.
+  footer_tagline    text,
   constraint trip_settings_singleton_chk check (id = 1),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
   constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
-  constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80)
+  constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80),
+  constraint trip_settings_tagline_len_chk check (footer_tagline is null or length(btrim(footer_tagline)) <= 200)
 );
 
 -- Deprecated in 0.9.0: buyers choose 50% DP or 100% full, and the percentage is
@@ -58,6 +61,32 @@ alter table public.trip_settings
 alter table public.trip_settings
   add constraint trip_settings_expiry_chk
   check (pending_dp_expiry_minutes between 0 and 20160);
+
+-- 0.13.0: footer tagline. The guard carries the sentence the storefront used to
+-- hard-code over to the column exactly once, so upgrading does not blink the
+-- footer out. A re-run must not resurrect a tagline an admin cleared on purpose.
+do $fn$
+begin
+  if not exists (
+    select 1
+      from information_schema.columns
+     where table_schema = 'public'
+       and table_name   = 'trip_settings'
+       and column_name  = 'footer_tagline'
+  ) then
+    alter table public.trip_settings add column footer_tagline text;
+    update public.trip_settings
+       set footer_tagline = 'Titip beli produk lokal langsung dari kota tujuan. Bayar DP 50% atau lunas di muka.'
+     where id = 1;
+  end if;
+end
+$fn$;
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_tagline_len_chk;
+alter table public.trip_settings
+  add constraint trip_settings_tagline_len_chk
+  check (footer_tagline is null or length(btrim(footer_tagline)) <= 200);
 
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).

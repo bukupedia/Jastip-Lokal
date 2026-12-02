@@ -91,16 +91,36 @@ const AdminApi = (() => {
   /* ------------------------------------------------------------------ trip */
   // dp_percentage is deliberately absent: pricing is fixed at 50% DP or 100%
   // full inside submit_jastip_order(), so the panel must not offer it.
-  const TRIP_COLUMNS =
+  const TRIP_COLUMNS_BASE =
     'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp, ' +
     'pending_dp_expiry_minutes';
+  const TRIP_COLUMNS = `${TRIP_COLUMNS_BASE}, footer_tagline`;
 
+  /** False until 0.13.0 adds footer_tagline; the form hides the field then. */
+  let taglineSupported = false;
+  const supportsTagline = () => taglineSupported;
+
+  /**
+   * Reads the settings singleton. A database without the 0.13.0 column would
+   * reject the whole select for one unknown name, so it degrades to the old
+   * list instead of blanking the Trip tab.
+   */
   const fetchTrip = async () => {
-    const { data, error } = await getClient()
+    const read = (columns) => getClient()
       .from('trip_settings')
-      .select(TRIP_COLUMNS)
+      .select(columns)
       .eq('id', CONFIG.TRIP_SETTINGS_ID)
       .maybeSingle();
+
+    let { data, error } = await read(TRIP_COLUMNS);
+    // A network blip must not disable the field: only a schema error means the
+    // column is really absent.
+    if (!error) taglineSupported = true;
+    else if (isMissingSchema(error)) {
+      taglineSupported = false;
+      console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
+      ({ data, error } = await read(TRIP_COLUMNS_BASE));
+    }
     if (error) throw error;
     return data ?? null;
   };
@@ -138,6 +158,8 @@ const AdminApi = (() => {
       is_open: Boolean(patch.is_open),
     };
 
+    const { footer_tagline: tagline, ...legacyPatch } = patch;
+
     const { error } = await getClient().rpc('admin_save_trip', {
       p_patch: {
         ...tripFields,
@@ -151,17 +173,24 @@ const AdminApi = (() => {
     if (error) {
       // Pre-0.11.0 database: keep the old behaviour, and say so once.
       console.warn('[Admin] admin_save_trip missing — run supabase/migrations/0.11.0-trip-attribution.sql');
-      const { data, error: legacyError } = await getClient()
+      const { error: legacyError } = await getClient()
         .from('trip_settings')
-        .update(patch)
-        .eq('id', CONFIG.TRIP_SETTINGS_ID)
-        .select(TRIP_COLUMNS)
-        .single();
+        .update(legacyPatch)
+        .eq('id', CONFIG.TRIP_SETTINGS_ID);
       if (legacyError) throw legacyError;
-      return data;
     }
 
-    // The mirror is now written; read it back so the form and the banner agree.
+    // The tagline is site copy, not trip state: it is written on its own, so a
+    // trip save is never blocked by it, and skipped when 0.13.0 is absent.
+    if (taglineSupported) {
+      const { error: taglineError } = await getClient()
+        .from('trip_settings')
+        .update({ footer_tagline: tagline ?? null })
+        .eq('id', CONFIG.TRIP_SETTINGS_ID);
+      if (taglineError) throw taglineError;
+    }
+
+    // Read it back so the form and the banner agree.
     return fetchTrip();
   };
 
@@ -331,7 +360,7 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema,
+    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     ORDER_PAGE_SIZE, fetchOrders, setOrderStatus,
   };
@@ -424,6 +453,7 @@ const AdminUI = (() => {
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
+      'trip-tagline', 'trip-tagline-note',
       'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
     ];
@@ -533,6 +563,7 @@ const AdminUI = (() => {
     els.tripClose.value = toLocalInput(trip.close_date);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
     els.tripWa.value = String(trip.admin_whatsapp ?? '');
+    if (els.tripTagline) els.tripTagline.value = String(trip.footer_tagline ?? '');
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
     syncCloseHint();
@@ -908,6 +939,15 @@ const AdminUI = (() => {
     els.ordersTripNote?.classList.toggle('hidden', available);
   };
 
+  /** Without 0.13.0 the tagline column is not there: disable it and say what to run. */
+  const setTaglineAvailable = (available) => {
+    if (els.tripTagline) {
+      els.tripTagline.disabled = !available;
+      els.tripTagline.classList.toggle('opacity-60', !available);
+    }
+    els.tripTaglineNote?.classList.toggle('hidden', available);
+  };
+
   /**
    * @param {object[]} orders rows on this page
    * @param {object[]} products
@@ -1083,6 +1123,7 @@ const AdminUI = (() => {
     renderOrderFilterOptions,
     renderTripFilterOptions,
     setTripAttributionAvailable,
+    setTaglineAvailable,
     renderOrderQuery,
     syncStatusAction,
     showOrdersError,
@@ -1186,6 +1227,7 @@ const AdminApp = (() => {
     });
 
     if (trip) AdminUI.fillTripForm(trip);
+    AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
 
@@ -1439,6 +1481,7 @@ const AdminApp = (() => {
     const closeRaw = String(els.tripClose.value ?? '').trim();
     const arrival = String(els.tripArrival.value ?? '').trim();
     const wa = String(els.tripWa.value ?? '').trim();
+    const tagline = String(els.tripTagline?.value ?? '').trim();
 
     if (city.length < 1 || city.length > 80) {
       return { ok: false, message: 'Kota tujuan wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
@@ -1456,6 +1499,9 @@ const AdminApp = (() => {
     if (wa && !isValidWaNumber(wa)) {
       return { ok: false, message: 'Nomor WhatsApp admin tidak valid (contoh: 08123456789).', focus: els.tripWa };
     }
+    if (tagline.length > 200) {
+      return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.tripTagline };
+    }
 
     return {
       ok: true,
@@ -1465,6 +1511,7 @@ const AdminApp = (() => {
         close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
         arrival_estimate: arrival || null,
         admin_whatsapp: wa ? normalizePhoneId(wa) : null,
+        footer_tagline: tagline || null,
         is_open: Boolean(els.tripOpen.checked),
       },
     };

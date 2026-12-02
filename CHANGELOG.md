@@ -11,6 +11,22 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- The footer line is now the admin's to write. It was hard-coded in
+  `index.html` and `cek.html`, so changing a word meant a commit and a deploy.
+  `trip_settings.footer_tagline` feeds both pages, and the Trip tab edits it.
+  Blank stores `NULL` and the storefront hides the element — there is no
+  fallback sentence in the JavaScript, so clearing it really does clear it. The
+  column is written on its own, straight to the table, rather than through
+  `admin_save_trip()`: the tagline is site copy, not trip state, and a save that
+  cannot write it must not fail the trip update. Upgrading carries the sentence
+  the pages used to ship with into the column once; a re-run will not resurrect
+  a tagline the admin cleared.
+
+- `supabase/seed.sql` was inserting products without `quota_per_trip`, which
+  0.12.0 made `not null` — the documented dev setup (`schema.sql` then
+  `seed.sql`) failed on the first product. Each demo product now starts its trip
+  full: allowance equals what is on the shelf.
+
 - A new trip is stocked from scratch. `quota_available` was the only number a
   product had, and orders decrement it, so all it could ever say was what was
   left — never what the product was stocked with. Starting a trip in Yogyakarta
@@ -91,6 +107,9 @@ Versions track the build phases: the minor number moves when a phase lands, and
   a "Cek status" link with the code in it.
 
 ### Changed
+
+- The buyer sees "Full Payment" instead of "Lunas 100%" at checkout, and the
+  cart note reads "DP 50% / Full Payment".
 
 - The browser regression suite lives in the repo as `tests/regression.test.mjs`
   (`npm test`, dev-only `jsdom`). It had been kept in `/tmp`, so it vanished with

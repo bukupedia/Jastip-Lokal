@@ -8,9 +8,11 @@
  *   3. LookupApp — validation, event wiring, URL prefill
  *
  * Security notes:
- *   - Only the anon key is used, and the only call is the SECURITY DEFINER RPC
- *     lookup_order(code, wa). It returns status, amounts, item names and the
+ *   - Only the anon key is used. The one RPC is the SECURITY DEFINER
+ *     lookup_order(code, wa): it returns status, amounts, item names and the
  *     admin contact — never the customer's name, address or phone.
+ *   - The only table read is trip_settings.footer_tagline, which is public by
+ *     design (RLS: anyone may read row 1). It feeds the footer and nothing else.
  *   - Both factors are required by the RPC, so a leaked code alone reveals
  *     nothing.
  *   - Every value from the database is written with textContent. No innerHTML.
@@ -43,7 +45,28 @@ const LookupApi = (() => {
     return data ?? null;
   };
 
-  return { lookup };
+  /**
+   * The footer line the admin edits. Public by design, and never fatal: a
+   * database without the 0.13.0 column, or a flaky network, just leaves the
+   * footer hidden.
+   * @returns {Promise<string|null>}
+   */
+  const fetchFooterTagline = async () => {
+    try {
+      const { data, error } = await getClient()
+        .from('trip_settings')
+        .select('footer_tagline')
+        .eq('id', CONFIG.TRIP_SETTINGS_ID)
+        .maybeSingle();
+      if (error) throw error;
+      return data?.footer_tagline ?? null;
+    } catch (error) {
+      console.warn('[Lookup] footer tagline unavailable', error);
+      return null;
+    }
+  };
+
+  return { lookup, fetchFooterTagline };
 })();
 
 const LookupUI = (() => {
@@ -344,6 +367,7 @@ const LookupApp = (() => {
 
     bind();
     prefill();
+    LookupApi.fetchFooterTagline().then(renderFooterTagline);
   };
 
   return { init };
