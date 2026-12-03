@@ -512,7 +512,7 @@ check('a status change updates the filtered list, not just the row', () => {
 
 check('the order panel ships the controls it renders into', () => {
   const adminDoc = new JSDOM(adminHtml).window.document;
-  ['orders-status', 'orders-sort', 'orders-search', 'orders-search-clear', 'orders-summary',
+  ['orders-status', 'orders-kurir', 'orders-sort', 'orders-search', 'orders-search-clear', 'orders-summary',
    'orders-prev', 'orders-next', 'orders-page-info'].forEach((id) => {
     assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
   });
@@ -520,32 +520,67 @@ check('the order panel ships the controls it renders into', () => {
     'options are built in JS so the labels cannot drift from config.js');
 });
 
-check('the order list sorts by courier in the query, not on the page', () => {
+check('the order list sorts in the query, not on the page', () => {
   const adminDoc = new JSDOM(adminHtml).window.document;
   const sort = adminDoc.getElementById('orders-sort');
   assert.ok(sort, '#orders-sort is missing from admin.html');
   assert.equal(sort.options.length, 0, 'options are built in JS from AdminApi.ORDER_SORTS');
-  assert.equal(adminDoc.querySelectorAll('#orders-sort option').length, 0);
 
   assert.ok(/const ORDER_SORT_DEFAULT = 'NEWEST'/.test(adminSrc), 'Terbaru stays the default order');
-  assert.ok(/\{ value: 'COURIER_ASC', label: 'Kurir A\u2013Z' \}/.test(adminSrc), 'A–Z option');
-  assert.ok(/\{ value: 'COURIER_DESC', label: 'Kurir Z\u2013A' \}/.test(adminSrc), 'Z–A option');
+  [['NEWEST', 'Terbaru'], ['OLDEST', 'Terlama'],
+   ['TOTAL_DESC', 'Tagihan tertinggi'], ['TOTAL_ASC', 'Tagihan terendah']].forEach(([value, label]) => {
+    assert.ok(adminSrc.includes(`{ value: '${value}', label: '${label}', by:`), `${label} option`);
+  });
+  assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
   // Re-sorting the loaded rows would order 50 of N; the request must do it.
   const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
-  assert.ok(/order\('courier', \{ ascending: true \}\)/.test(pageBlock), 'A–Z must reach PostgREST');
-  assert.ok(/order\('courier', \{ ascending: false \}\)/.test(pageBlock), 'Z–A too');
-  assert.ok(/order\('id', \{ ascending: false \}\)/.test(pageBlock), 'the id tiebreak keeps pages stable');
+  assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
+
+  // Every sort ends with an id tiebreak, or a page boundary can repeat a row.
+  const sorts = [...adminSrc.matchAll(/\{ value: '(\w+)', label: '[^']+', by: \[(.*?)\] \}/g)];
+  assert.equal(sorts.length, 4, 'four sorts: newest, oldest, highest and lowest total');
+  sorts.forEach(([, value, by]) => {
+    assert.ok(/\['id', (true|false)\]$/.test(by), `${value} needs an id tiebreak`);
+  });
+});
+
+check('the courier filter narrows the query', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  assert.ok(adminDoc.getElementById('orders-kurir'), '#orders-kurir is missing from admin.html');
+  assert.equal(adminDoc.querySelectorAll('#orders-kurir option').length, 0, 'options are built in JS');
+
+  // The menu comes from COURIERS, so it cannot offer a label the shop never writes.
+  const builder = blockAt(adminSrc, 'const renderCourierFilterOptions = () => {');
+  assert.ok(/COURIERS\.forEach/.test(builder), 'the options must come from COURIERS');
+  assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
+
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
+  assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
+    'the filter must narrow the request, not the rows on screen');
+  assert.ok(/const courier = String\(query\.courier \?\? 'ALL'\)/.test(adminSrc), 'read from the query');
+
+  // Filtering, not sorting: the summary and the empty state must say so.
+  assert.ok(/\(meta\.courier \?\? ORDER_FILTER_ALL\) !== ORDER_FILTER_ALL/.test(adminSrc),
+    'a courier filter counts as filtering for the "(difilter)" summary');
+
+  const applyBlock = blockAt(adminSrc, 'const applyOrderFilters = () => {');
+  assert.ok(/els\.ordersKurir\?\.value/.test(applyBlock), 'the control feeds the query');
+  assert.ok(/ordersQuery: \{ status, search, trip, courier, sort, page: 1 \}/.test(applyBlock),
+    'and it is kept alongside the other filters');
+  assert.ok(/els\.ordersKurir\?\.addEventListener\('change', applyOrderFilters\)/.test(adminSrc),
+    'the control must be wired like status and trip');
 });
 
 check('a filter change keeps the chosen sort', () => {
   const block = blockAt(adminSrc, 'const applyOrderFilters = () => {');
   assert.ok(/normalizeOrderSort\(els\.ordersSort\?\.value\)/.test(block), 'the sort is read from the control');
-  assert.ok(/ordersQuery: \{ status, search, trip, sort, page: 1 \}/.test(block),
+  assert.ok(/ordersQuery: \{ status, search, trip, courier, sort, page: 1 \}/.test(block),
     'a filter change must not drop the sort');
-  assert.ok(/renderOrderQuery\(\{ status, search, trip, sort \}\)/.test(block), 'and the control must keep showing it');
+  assert.ok(/renderOrderQuery\(\{ status, search, trip, courier, sort \}\)/.test(block),
+    'and the control must keep showing it');
   assert.ok(/els\.ordersSort\?\.addEventListener\('change', applyOrderFilters\)/.test(adminSrc),
     'the control must be wired to the same handler as status and trip');
 });

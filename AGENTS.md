@@ -699,11 +699,19 @@ panel was concerned.
 
 - Status filter: `eq('status', …)`. Search: one `or()` over `order_code`,
   `customer_name`, `customer_wa`.
-- Sort: `Terbaru` (default) or courier A–Z/Z–A, from `AdminApi.ORDER_SORTS`. A
-  courier sort is a `.order('courier')` in the request — never a sort of the
-  loaded rows, which would order 50 of N — followed by `created_at desc, id desc`
-  so the page boundary stays stable. `normalizeOrderSort()` is the only place an
-  unknown value becomes `NEWEST`.
+- Courier filter: `eq('courier', …)`, options built from `COURIERS` in
+  `config.js`. Exact match on purpose — every label the storefront writes comes
+  from that menu, so `eq` counts what the filter claims. An order carrying a
+  legacy free-text label (`JNE REG`) matches only "Semua kurir"; switch to
+  `ilike('courier', '*…*')` if such rows ever appear.
+- Sort: `AdminApi.ORDER_SORTS` maps each choice to a list of
+  `[column, ascending]` pairs that ends with an `id` tiebreak — `NEWEST`,
+  `OLDEST`, `TOTAL_DESC`, `TOTAL_ASC`. It is applied in the request, never to the
+  loaded rows, which would order 50 of N. `normalizeOrderSort()` /
+  `findOrderSort()` are the only places an unknown value becomes `NEWEST`.
+- Filtering and sorting are separate concerns: the courier choice narrows the
+  result set (and feeds the `(difilter)` summary in `renderOrders()`), the sort
+  only reorders it.
 - The term passes through `sanitizeFilterTerm()` (`config.js`). PostgREST's
   `or()` is a comma-separated mini-language: a comma, paren or quote typed into
   the box would shift the filter or 400 the request, and `* % _` are ILIKE
