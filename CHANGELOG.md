@@ -76,6 +76,16 @@ Versions track the build phases: the minor number moves when a phase lands, and
   a comma-separated mini-language, so a comma, paren or quote in the box would
   shift the filter or 400 the request, and `* % _` are ILIKE wildcards.
 
+### Changed
+
+- The payment window helper says `0 = tidak ada batas waktu` instead of
+  `0 = tidak pernah`. The behaviour is unchanged — `release_expired_orders()`
+  returns early when the window is `0`, so nothing is ever cancelled — but the
+  old wording could be read as "orders are never cancelled for any reason"
+  rather than "this timer is off". The docs said the window defaults to 120
+  minutes; the column default moved to 60 in 0.14.0, and only the default
+  moves — a project that already stored a value keeps it.
+
 ### Fixed
 
 - A `hidden` class did nothing on an element that also carried a `@apply`-ed

@@ -111,7 +111,7 @@ Buyers pick one of exactly two payment options at checkout: **DP 50%** or
 `DP` or `FULL` is rejected with `VALIDATION_ERROR`.
 
 Stock is reserved the moment an order is created, so an abandoned cart holds it.
-Each order therefore has a payment window (`Batas waktu pembayaran`, default 120
+Each order therefore has a payment window (`Batas waktu pembayaran`, default 60
 minutes): once it passes, the order is cancelled automatically and its stock
 returns to the catalogue. The storefront triggers that tidy-up on load, before
 it reads the catalogue, so a burst of unpaid orders cannot leave a product

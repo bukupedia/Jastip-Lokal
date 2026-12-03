@@ -931,6 +931,12 @@ check('the helper lines the admin asked to remove are gone', () => {
   assert.doesNotMatch(adminHtml, /Tampil di footer toko dan halaman cek pesanan/, 'tagline helper');
 });
 
+check('the payment window helper says 0 means no deadline', () => {
+  const helper = adminDoc.getElementById('trip-expiry').closest('div').querySelector('p');
+  assert.match(helper.textContent, /0 = tidak ada batas waktu/);
+  assert.doesNotMatch(helper.textContent, /tidak pernah/);
+});
+
 check('the products table says Jastip fee', () => {
   const productsTable = adminDoc.getElementById('products-body').closest('table');
   const heads = [...productsTable.querySelectorAll('thead th')].map((th) => th.textContent.trim());

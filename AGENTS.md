@@ -330,7 +330,7 @@ const { data, error } = await supabase.rpc('release_expired_orders');
 ```
 
 It cancels `PENDING_DP` orders older than
-`trip_settings.pending_dp_expiry_minutes` (default 120, `0` disables) and
+`trip_settings.pending_dp_expiry_minutes` (default 60, `0` disables) and
 returns their quota, writing a `PENDING_DP -> CANCELLED` event with a `null`
 actor to mark it as the system rather than an admin.
 
