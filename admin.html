@@ -110,7 +110,6 @@
 
       <form id="login-form" class="card p-6" novalidate>
         <h1 class="text-lg font-extrabold text-slate-900">Masuk</h1>
-        <p class="mt-1 text-xs text-slate-500">Hanya akun admin yang dibuat di Supabase Auth yang bisa masuk.</p>
 
         <div class="mt-5 space-y-4">
           <div>
@@ -211,15 +210,19 @@
 
               <div>
                 <label class="label" for="trip-expiry">Batas waktu pembayaran (menit)</label>
-                <input id="trip-expiry" name="pending_dp_expiry_minutes" type="number" min="0" max="20160" step="1" inputmode="numeric" class="field" placeholder="120" />
+                <input id="trip-expiry" name="pending_dp_expiry_minutes" type="number" min="0" max="20160" step="1" inputmode="numeric" class="field" placeholder="60" />
                 <p class="mt-1 text-[11px] text-slate-500">Pesanan yang belum dibayar (DP maupun lunas) otomatis dibatalkan dan stoknya dilepas. 0 = tidak pernah.</p>
               </div>
 
-              <div class="sm:col-span-2 rounded-xl bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
-                <p class="text-[11px] leading-relaxed text-slate-600">
-                  <i class="fa-solid fa-lock mr-1 text-slate-400" aria-hidden="true"></i>
-                  Metode pembayaran pembeli tetap: <span class="font-bold text-slate-800">DP 50%</span> atau
-                  <span class="font-bold text-slate-800">lunas 100%</span>. Persentase tidak bisa diubah dari panel.
+              <div>
+                <label class="label" for="trip-default-scheme">Metode pembayaran default</label>
+                <select id="trip-default-scheme" name="default_payment_scheme" class="field">
+                  <option value="DP">DP 50%</option>
+                  <option value="FULL">Full Payment</option>
+                </select>
+                <p class="mt-1 text-[11px] text-slate-500">Dipakai sebagai pilihan awal saat pembeli checkout. Pembeli tetap bisa menggantinya.</p>
+                <p id="trip-scheme-note" class="mt-1 hidden text-xs font-medium text-amber-700">
+                  Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.14.0-default-payment-scheme.sql</code>.
                 </p>
               </div>
 
@@ -244,7 +247,6 @@
               <div class="sm:col-span-2">
                 <label class="label" for="trip-tagline">Teks footer</label>
                 <input id="trip-tagline" name="footer_tagline" type="text" maxlength="200" class="field" placeholder="Titip beli produk lokal langsung dari kota tujuan." />
-                <p class="mt-1 text-[11px] text-slate-500">Tampil di footer toko dan halaman cek pesanan. Kosongkan untuk menyembunyikannya.</p>
                 <p id="trip-tagline-note" class="mt-1 hidden text-xs font-medium text-amber-700">
                   Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.13.0-footer-tagline.sql</code>.
                 </p>
@@ -326,8 +328,8 @@
               <div class="sm:col-span-2">
                 <label class="label" for="product-description">Deskripsi produk (opsional)</label>
                 <textarea id="product-description" rows="3" maxlength="500" class="field resize-y"
-                          placeholder="Bahan, ukuran, varian, atau catatan penting. Tampil sebagai panel yang bisa dibuka di toko."></textarea>
-                <p class="mt-1 text-[11px] text-slate-500">Maksimal 500 karakter. Baris baru tetap tampil di toko.</p>
+                          placeholder="Bahan, ukuran, varian atau catatan penting."></textarea>
+                <p class="mt-1 text-[11px] text-slate-500">Maksimal 500 karakter.</p>
               </div>
               <div>
                 <label class="label" for="product-category">Kategori</label>
@@ -380,7 +382,7 @@
                   <tr>
                     <th class="th">Produk</th>
                     <th class="th text-right">Harga</th>
-                    <th class="th text-right">Jastip</th>
+                    <th class="th text-right">Jastip fee</th>
                     <th class="th text-right">Kuota</th>
                     <th class="th text-right">Aksi</th>
                   </tr>

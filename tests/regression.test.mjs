@@ -45,12 +45,13 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
   configCtx
 );
 const {
-  calcDp, calcAmountDue, PAYMENT, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
-  quotaAvailableForCapacity, statusLabel, statusHint, sanitizeFilterTerm, pageBounds,
+  calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy,
+  msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
+  sanitizeFilterTerm, pageBounds,
 } = configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
@@ -759,15 +760,16 @@ check('cek.html reads the tagline without risking the lookup', () => {
 
 check('the panel saves the tagline without blocking a trip save', () => {
   const save = blockAt(adminSrc, 'const saveTrip = async');
-  assert.match(save, /footer_tagline: tagline, \.\.\.legacyPatch/, 'kept out of the legacy table update');
-  assert.match(save, /if \(taglineSupported\) \{/, 'skipped when 0.13.0 is absent');
-  assert.match(save, /update\(\{ footer_tagline: tagline \?\? null \}\)/);
+  assert.match(save, /footer_tagline: tagline, default_payment_scheme: scheme, \.\.\.legacyPatch/,
+    'kept out of the legacy table update');
+  assert.match(save, /if \(taglineSupported\) settings\.footer_tagline = tagline \?\? null;/, 'skipped when 0.13.0 is absent');
+  assert.match(save, /update\(settings\)/, 'written on its own, after the RPC');
   assert.match(adminSrc, /footer_tagline: tagline \|\| null/, 'blank is stored as null');
 });
 
 check('the panel hides the field on a database without the column', () => {
   const fetchBlock = blockAt(adminSrc, 'const fetchTrip = async');
-  assert.match(fetchBlock, /if \(!error\) taglineSupported = true;/);
+  assert.match(fetchBlock, /if \(!error\) \{[\s\S]*?taglineSupported = true;/);
   assert.match(fetchBlock, /else if \(isMissingSchema\(error\)\) \{/, 'only a schema error disables it');
   assert.match(fetchBlock, /isMissingSchema\(error\)[\s\S]*TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
   assert.match(adminSrc, /setTaglineAvailable\(AdminApi\.supportsTagline\(\)\)/);
@@ -791,6 +793,149 @@ check('the buyer reads "Full Payment" in the cart and at checkout', () => {
   assert.match(appSrc, /Pilih DP 50% \/ Full Payment di langkah berikutnya/);
   assert.match(html, />Full Payment</, 'the checkout radio label');
   assert.doesNotMatch(html, /Lunas 100%/, 'the old label must be gone');
+});
+
+
+/* ==========================================================================
+ * Default payment method, and the copy around it (0.14.0)
+ * ==========================================================================*/
+section('default payment method');
+
+const adminDoc = new JSDOM(adminHtml).window.document;
+const schemeMigration = read('supabase/migrations/0.14.0-default-payment-scheme.sql');
+const seedSql = read('supabase/seed.sql');
+
+check('a scheme value can only ever be DP or FULL', () => {
+  assert.equal(normalizePaymentScheme('FULL'), PAYMENT.FULL);
+  assert.equal(normalizePaymentScheme('DP'), PAYMENT.DP);
+  // Anything else is DP: the admin select, a stale row and a hand-written RPC
+  // payload all pass through here.
+  for (const value of [null, undefined, '', 'full', 'Full', 'CASH', 0, {}]) {
+    assert.equal(normalizePaymentScheme(value), PAYMENT.DP, `normalizePaymentScheme(${JSON.stringify(value)})`);
+  }
+});
+
+check('the panel offers the choice instead of a locked note', () => {
+  const select = adminDoc.getElementById('trip-default-scheme');
+  assert.ok(select, 'the Trip tab needs a default payment select');
+  const values = [...select.querySelectorAll('option')].map((option) => option.value);
+  assert.deepEqual(values, ['DP', 'FULL'], 'exactly two options, DP first');
+  assert.equal(select.getAttribute('name'), 'default_payment_scheme');
+  assert.doesNotMatch(adminHtml, /Metode pembayaran pembeli tetap/, 'the locked note must be gone');
+  assert.doesNotMatch(adminHtml, /Persentase tidak bisa diubah dari panel/);
+});
+
+check('the panel disables the select when 0.14.0 is missing', () => {
+  assert.ok(adminDoc.getElementById('trip-scheme-note'), 'needs the amber note');
+  assert.match(adminSrc, /setSchemeAvailable/, 'the note is driven by a setter');
+  assert.match(adminSrc, /AdminUI\.setSchemeAvailable\(AdminApi\.supportsScheme\(\)\)/);
+});
+
+check('the panel reads the newest column list and walks back twice', () => {
+  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_SCHEME\}, default_payment_scheme`/,
+    'the newest list adds the scheme to the tagline list');
+  assert.match(adminSrc, /const TRIP_COLUMNS_NO_SCHEME = `\$\{TRIP_COLUMNS_BASE\}, footer_tagline`/,
+    'the middle list keeps the tagline');
+  assert.match(adminSrc, /read\(TRIP_COLUMNS_BASE\)/, 'oldest list still readable');
+  assert.match(adminSrc, /schemeSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_SCHEME\)/,
+    'a schema error demotes to the middle list');
+});
+
+check('the panel saves both settings in one write, apart from the trip RPC', () => {
+  const block = blockAt(adminSrc, 'const saveTrip = async (patch)');
+  assert.match(block, /settings\.footer_tagline = tagline \?\? null/);
+  assert.match(block, /settings\.default_payment_scheme = normalizePaymentScheme\(scheme\)/);
+  assert.match(block, /Object\.keys\(settings\)\.length > 0/);
+  assert.doesNotMatch(block, /p_patch: \{[^}]*default_payment_scheme/, 'the RPC must not carry site settings');
+});
+
+check('the form fills and reads the select', () => {
+  assert.match(adminSrc, /els\.tripDefaultScheme\.value = normalizePaymentScheme\(trip\.default_payment_scheme\)/);
+  assert.match(adminSrc, /default_payment_scheme: scheme,/);
+});
+
+check('the payment window falls back to 60 minutes, not 120', () => {
+  assert.match(adminSrc, /pending_dp_expiry_minutes \?\? 60/);
+  assert.equal(adminDoc.getElementById('trip-expiry').getAttribute('placeholder'), '60');
+  assert.match(schemaSql, /pending_dp_expiry_minutes int not null default 60/);
+  assert.match(schemaSql, /alter column pending_dp_expiry_minutes set default 60/);
+  assert.match(seedSql, /'DP', 60/, 'the seed must insert the new defaults');
+});
+
+check('the column exists in the schema, guarded, with a two-value check', () => {
+  assert.match(schemaSql, /default_payment_scheme text not null default 'DP'/);
+  assert.match(schemaSql, /trip_settings_default_scheme_chk check \(default_payment_scheme in \('DP', 'FULL'\)\)/);
+  assert.match(schemaSql, /add column if not exists default_payment_scheme text not null default 'DP'/);
+});
+
+check('the migration backfills with DP and is safe to re-run', () => {
+  assert.match(schemeMigration, /information_schema\.columns/);
+  assert.match(schemeMigration, /add column default_payment_scheme text not null default 'DP'/);
+  assert.match(schemeMigration, /drop constraint if exists trip_settings_default_scheme_chk/);
+  assert.match(schemeMigration, /set default 60/);
+});
+
+check('the storefront asks for the default alongside the other settings', () => {
+  const sets = blockAt(appSrc, 'const TRIP_COLUMN_SETS');
+  assert.match(sets, /footer_tagline, default_payment_scheme/);
+  assert.match(sets, /'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp',/,
+    'the oldest list must stay as the last fallback');
+});
+
+check('the trip default preselects, and a buyer choice wins', () => {
+  assert.match(appSrc, /Store\.applyDefaultScheme\(trip\?\.default_payment_scheme\)/);
+  const block = blockAt(appSrc, 'const applyDefaultScheme = (scheme)');
+  assert.match(block, /state\.defaultScheme = next/);
+  assert.match(block, /if \(state\.schemeChosen\) \{[\s\S]*return;/, 'must not overwrite a buyer choice');
+  const setter = blockAt(appSrc, 'const setPaymentScheme = (scheme)');
+  assert.match(setter, /state\.schemeChosen = true/);
+});
+
+check('an emptied cart goes back to the admin default', () => {
+  const block = blockAt(appSrc, 'const clearCart = () =>');
+  assert.match(block, /state\.paymentScheme = state\.defaultScheme/);
+  assert.match(block, /state\.schemeChosen = false/);
+});
+
+check('buyers still get both options at checkout', () => {
+  assert.ok(doc.getElementById('pay-dp'), 'DP radio');
+  assert.ok(doc.getElementById('pay-full'), 'full radio');
+  assert.ok(doc.getElementById('co-due'), 'the checkout summary still shows what is due');
+  assert.ok(doc.getElementById('co-remaining'));
+});
+
+/* ------------------------------------------------------------------ copy */
+section('copy');
+
+check('the cart stops at Grand total, with a "Fee jastip" line', () => {
+  const cartStep = doc.getElementById('cart-step-cart');
+  const text = cartStep.textContent.replace(/\s+/g, ' ');
+  assert.match(text, /Fee jastip/);
+  assert.doesNotMatch(text, /Total jastip/);
+  assert.match(text, /Grand total/);
+  assert.ok(doc.getElementById('cart-grand-total'));
+  assert.equal(doc.getElementById('cart-dp'), null, 'the DP row must be gone');
+  assert.equal(doc.getElementById('cart-remaining'), null, 'the remaining row must be gone');
+  assert.doesNotMatch(appSrc, /cartDp|cartRemaining/, 'and nothing may still write to them');
+});
+
+check('the description field drops the storefront explainer', () => {
+  const field = adminDoc.getElementById('product-description');
+  assert.equal(field.getAttribute('placeholder'), 'Bahan, ukuran, varian atau catatan penting.');
+  assert.doesNotMatch(adminHtml, /Baris baru tetap tampil di toko/);
+  assert.match(adminHtml, /Maksimal 500 karakter\./);
+});
+
+check('the helper lines the admin asked to remove are gone', () => {
+  assert.doesNotMatch(adminHtml, /Hanya akun admin yang dibuat di Supabase Auth/, 'login helper');
+  assert.doesNotMatch(adminHtml, /Tampil di footer toko dan halaman cek pesanan/, 'tagline helper');
+});
+
+check('the products table says Jastip fee', () => {
+  const productsTable = adminDoc.getElementById('products-body').closest('table');
+  const heads = [...productsTable.querySelectorAll('thead th')].map((th) => th.textContent.trim());
+  assert.ok(heads.includes('Jastip fee'), `headers: ${heads.join(' | ')}`);
+  assert.ok(!heads.includes('Jastip'));
 });
 
 /* ==========================================================================

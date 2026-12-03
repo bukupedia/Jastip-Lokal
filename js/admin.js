@@ -94,16 +94,18 @@ const AdminApi = (() => {
   const TRIP_COLUMNS_BASE =
     'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp, ' +
     'pending_dp_expiry_minutes';
-  const TRIP_COLUMNS = `${TRIP_COLUMNS_BASE}, footer_tagline`;
+  const TRIP_COLUMNS_NO_SCHEME = `${TRIP_COLUMNS_BASE}, footer_tagline`;
+  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_SCHEME}, default_payment_scheme`;
 
-  /** False until 0.13.0 adds footer_tagline; the form hides the field then. */
+  /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
+  let schemeSupported = false;
   const supportsTagline = () => taglineSupported;
+  const supportsScheme = () => schemeSupported;
 
   /**
-   * Reads the settings singleton. A database without the 0.13.0 column would
-   * reject the whole select for one unknown name, so it degrades to the old
-   * list instead of blanking the Trip tab.
+   * Reads the settings singleton. One unknown column name rejects the whole
+   * select, so this walks back to the oldest list instead of blanking the tab.
    */
   const fetchTrip = async () => {
     const read = (columns) => getClient()
@@ -113,13 +115,22 @@ const AdminApi = (() => {
       .maybeSingle();
 
     let { data, error } = await read(TRIP_COLUMNS);
-    // A network blip must not disable the field: only a schema error means the
+    // A network blip must not disable a field: only a schema error means the
     // column is really absent.
-    if (!error) taglineSupported = true;
-    else if (isMissingSchema(error)) {
-      taglineSupported = false;
-      console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
-      ({ data, error } = await read(TRIP_COLUMNS_BASE));
+    if (!error) {
+      taglineSupported = true;
+      schemeSupported = true;
+    } else if (isMissingSchema(error)) {
+      schemeSupported = false;
+      ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
+      if (!error) {
+        taglineSupported = true;
+        console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
+      } else if (isMissingSchema(error)) {
+        taglineSupported = false;
+        console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
+        ({ data, error } = await read(TRIP_COLUMNS_BASE));
+      }
     }
     if (error) throw error;
     return data ?? null;
@@ -158,7 +169,7 @@ const AdminApi = (() => {
       is_open: Boolean(patch.is_open),
     };
 
-    const { footer_tagline: tagline, ...legacyPatch } = patch;
+    const { footer_tagline: tagline, default_payment_scheme: scheme, ...legacyPatch } = patch;
 
     const { error } = await getClient().rpc('admin_save_trip', {
       p_patch: {
@@ -180,14 +191,17 @@ const AdminApi = (() => {
       if (legacyError) throw legacyError;
     }
 
-    // The tagline is site copy, not trip state: it is written on its own, so a
-    // trip save is never blocked by it, and skipped when 0.13.0 is absent.
-    if (taglineSupported) {
-      const { error: taglineError } = await getClient()
+    // Site settings, not trip state: written on their own so a trip save is
+    // never blocked by them, each skipped when its migration is absent.
+    const settings = {};
+    if (taglineSupported) settings.footer_tagline = tagline ?? null;
+    if (schemeSupported) settings.default_payment_scheme = normalizePaymentScheme(scheme);
+    if (Object.keys(settings).length > 0) {
+      const { error: settingsError } = await getClient()
         .from('trip_settings')
-        .update({ footer_tagline: tagline ?? null })
+        .update(settings)
         .eq('id', CONFIG.TRIP_SETTINGS_ID);
-      if (taglineError) throw taglineError;
+      if (settingsError) throw settingsError;
     }
 
     // Read it back so the form and the banner agree.
@@ -360,7 +374,7 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline,
+    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline, supportsScheme,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     ORDER_PAGE_SIZE, fetchOrders, setOrderStatus,
   };
@@ -453,7 +467,7 @@ const AdminUI = (() => {
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
-      'trip-tagline', 'trip-tagline-note',
+      'trip-tagline', 'trip-tagline-note', 'trip-default-scheme', 'trip-scheme-note',
       'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
     ];
@@ -559,11 +573,14 @@ const AdminUI = (() => {
   const fillTripForm = (trip) => {
     if (!trip) return;
     els.tripCity.value = String(trip.destination_city ?? '');
-    els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 120, 0, 20160));
+    els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 60, 0, 20160));
     els.tripClose.value = toLocalInput(trip.close_date);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
     els.tripWa.value = String(trip.admin_whatsapp ?? '');
     if (els.tripTagline) els.tripTagline.value = String(trip.footer_tagline ?? '');
+    if (els.tripDefaultScheme) {
+      els.tripDefaultScheme.value = normalizePaymentScheme(trip.default_payment_scheme);
+    }
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
     syncCloseHint();
@@ -948,6 +965,15 @@ const AdminUI = (() => {
     els.tripTaglineNote?.classList.toggle('hidden', available);
   };
 
+  /** Without 0.14.0 the default-scheme column is not there: same treatment. */
+  const setSchemeAvailable = (available) => {
+    if (els.tripDefaultScheme) {
+      els.tripDefaultScheme.disabled = !available;
+      els.tripDefaultScheme.classList.toggle('opacity-60', !available);
+    }
+    els.tripSchemeNote?.classList.toggle('hidden', available);
+  };
+
   /**
    * @param {object[]} orders rows on this page
    * @param {object[]} products
@@ -1124,6 +1150,7 @@ const AdminUI = (() => {
     renderTripFilterOptions,
     setTripAttributionAvailable,
     setTaglineAvailable,
+    setSchemeAvailable,
     renderOrderQuery,
     syncStatusAction,
     showOrdersError,
@@ -1228,6 +1255,7 @@ const AdminApp = (() => {
 
     if (trip) AdminUI.fillTripForm(trip);
     AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
+    AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
 
@@ -1482,6 +1510,7 @@ const AdminApp = (() => {
     const arrival = String(els.tripArrival.value ?? '').trim();
     const wa = String(els.tripWa.value ?? '').trim();
     const tagline = String(els.tripTagline?.value ?? '').trim();
+    const scheme = normalizePaymentScheme(els.tripDefaultScheme?.value);
 
     if (city.length < 1 || city.length > 80) {
       return { ok: false, message: 'Kota tujuan wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
@@ -1512,6 +1541,7 @@ const AdminApp = (() => {
         arrival_estimate: arrival || null,
         admin_whatsapp: wa ? normalizePhoneId(wa) : null,
         footer_tagline: tagline || null,
+        default_payment_scheme: scheme,
         is_open: Boolean(els.tripOpen.checked),
       },
     };

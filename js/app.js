@@ -40,9 +40,12 @@ const ApiService = (() => {
   //
   // Newest first. A project that has not run a migration rejects the whole
   // select over one unknown column, which would blank the trip banner and close
-  // the shop, so each older list is a fallback: the DP deadline hint and the
-  // footer tagline stay empty until an admin applies supabase/schema.sql.
+  // the shop, so each older list is a fallback: the DP deadline hint, the
+  // footer tagline and the default payment option stay at their old values
+  // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
@@ -152,7 +155,11 @@ const Store = (() => {
     category: 'all',
     search: '',
     cart: readCart(),
+    // The admin picks which option the checkout preselects; the buyer can still
+    // switch, and a switch sticks until the cart is emptied.
+    defaultScheme: PAYMENT.DP,
     paymentScheme: PAYMENT.DP,
+    schemeChosen: false,
   };
 
   function readCart() {
@@ -339,8 +346,9 @@ const Store = (() => {
     if (state.cart.length === 0) return;
     state.cart = [];
     // A finished cart takes its payment choice with it, so the next order
-    // starts on the default option rather than silently reusing the last one.
-    state.paymentScheme = PAYMENT.DP;
+    // starts on the admin's default rather than silently reusing the last one.
+    state.paymentScheme = state.defaultScheme;
+    state.schemeChosen = false;
     writeCart();
     notify();
   };
@@ -396,10 +404,28 @@ const Store = (() => {
     };
   };
 
-  /** Anything other than FULL falls back to DP, so the state can never hold a
-   *  third payment option even if a caller passes one. */
+  /** The buyer picked an option: from here on the trip default no longer applies. */
   const setPaymentScheme = (scheme) => {
-    const next = scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+    const next = normalizePaymentScheme(scheme);
+    state.schemeChosen = true;
+    if (state.paymentScheme === next) return;
+    state.paymentScheme = next;
+    notify();
+  };
+
+  /**
+   * The admin's trip_settings.default_payment_scheme. Applied on every trip
+   * load so the preselect follows a settings change, but never over a choice
+   * the buyer already made in this cart.
+   */
+  const applyDefaultScheme = (scheme) => {
+    const next = normalizePaymentScheme(scheme);
+    const changed = state.defaultScheme !== next;
+    state.defaultScheme = next;
+    if (state.schemeChosen) {
+      if (changed) notify();
+      return;
+    }
     if (state.paymentScheme === next) return;
     state.paymentScheme = next;
     notify();
@@ -420,6 +446,7 @@ const Store = (() => {
     clearCart,
     pruneCart,
     setPaymentScheme,
+    applyDefaultScheme,
     getCartSummary,
   };
 })();
@@ -448,7 +475,7 @@ const UI = (() => {
       'cart-button', 'cart-count', 'cart-backdrop', 'cart-drawer', 'cart-title-text',
       'cart-title-count', 'cart-step-cart', 'cart-step-checkout', 'cart-step-success',
       'cart-items', 'cart-empty', 'cart-footer', 'cart-product-subtotal', 'cart-fees',
-      'cart-grand-total', 'cart-dp', 'cart-remaining', 'cart-checkout',
+      'cart-grand-total', 'cart-checkout',
       'cart-checkout-note', 'cart-clear',
       'co-total', 'co-due', 'co-remaining', 'pay-dp', 'pay-full', 'pay-dp-amount',
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
@@ -743,8 +770,6 @@ const UI = (() => {
     els.cartProductSubtotal.textContent = formatRupiah(summary.productSubtotal);
     els.cartFees.textContent = formatRupiah(summary.totalFees);
     els.cartGrandTotal.textContent = formatRupiah(summary.grandTotal);
-    els.cartDp.textContent = formatRupiah(summary.dpPreview);
-    els.cartRemaining.textContent = formatRupiah(summary.dpPreviewRemaining);
     setCartBadge(summary.count);
 
     if (els.cartCheckout) els.cartCheckout.disabled = !hasItems || !tripOpen;
@@ -1115,6 +1140,7 @@ const App = (() => {
       return;
     }
 
+    Store.applyDefaultScheme(trip?.default_payment_scheme);
     Store.setState({ status: 'ready', trip, products, errorMessage: '' });
     Store.pruneCart();
     armTripWatch();

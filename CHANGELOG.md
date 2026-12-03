@@ -11,6 +11,17 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- The admin picks which payment option the checkout preselects. It was fixed at
+  DP 50% in `index.html`, with a locked note in the panel claiming it could not
+  be changed. `trip_settings.default_payment_scheme` (`DP` or `FULL`, default
+  `DP`) drives the preselect; buyers still choose freely, and their choice
+  stands until the cart is emptied. Like the tagline it is site setting rather
+  than trip state, so it is written straight to the table instead of through
+  `admin_save_trip()` — one write carries both settings, and a database missing
+  either column loses only that field. `normalizePaymentScheme()` is the single
+  place that decides what a scheme value means, so neither the admin select nor
+  a stale row can put a third option into the checkout.
+
 - The footer line is now the admin's to write. It was hard-coded in
   `index.html` and `cek.html`, so changing a word meant a commit and a deploy.
   `trip_settings.footer_tagline` feeds both pages, and the Trip tab edits it.
@@ -107,6 +118,20 @@ Versions track the build phases: the minor number moves when a phase lands, and
   a "Cek status" link with the code in it.
 
 ### Changed
+
+- The cart stops at Grand total: "Dibayar sekarang (DP 50%)" and "Sisa
+  pelunasan" are gone, and "Total jastip" is now "Fee jastip". The checkout
+  summary still shows what is due today and what remains, because that is the
+  screen where the choice is made.
+
+- The payment window defaults to 60 minutes instead of 120 — in the schema, in
+  the seed, and in the form's placeholder and fallback. Only the default moves:
+  a project that already stored a value keeps it.
+
+- Copy trimmed in the panel: the login helper, the tagline helper, the "Baris
+  baru tetap tampil di toko" line under the description (leaving "Maksimal 500
+  karakter"), and the description placeholder, which now just lists what to
+  write. The products table column reads "Jastip fee".
 
 - The buyer sees "Full Payment" instead of "Lunas 100%" at checkout, and the
   cart note reads "DP 50% / Full Payment".

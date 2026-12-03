@@ -59,6 +59,17 @@ const PAYMENT = Object.freeze({
 });
 
 /**
+ * Anything that is not exactly FULL means DP. The admin's
+ * trip_settings.default_payment_scheme and the buyer's radio both pass through
+ * here, so neither can put a third option into the checkout.
+ * @param {unknown} value
+ * @returns {'DP'|'FULL'}
+ */
+function normalizePaymentScheme(value) {
+  return value === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+}
+
+/**
  * True when the placeholders above have been replaced with real values.
  * @returns {boolean}
  */

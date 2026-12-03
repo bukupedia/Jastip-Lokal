@@ -36,10 +36,13 @@ create table if not exists public.trip_settings (
   admin_whatsapp    text,
   -- Unpaid PENDING_DP orders are auto-cancelled after this many minutes and
   -- their quota returns to the catalog. 0 disables the sweep.
-  pending_dp_expiry_minutes int not null default 120,
+  pending_dp_expiry_minutes int not null default 60,
   -- Footer line on the storefront and cek.html. Null or blank renders nothing.
   footer_tagline    text,
+  -- Preselected at checkout; the buyer can still switch.
+  default_payment_scheme text not null default 'DP',
   constraint trip_settings_singleton_chk check (id = 1),
+  constraint trip_settings_default_scheme_chk check (default_payment_scheme in ('DP', 'FULL')),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
   constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
   constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80),
@@ -54,7 +57,11 @@ comment on column public.trip_settings.dp_percentage is
 
 -- Existing deployments: `create table if not exists` never adds columns.
 alter table public.trip_settings
-  add column if not exists pending_dp_expiry_minutes int not null default 120;
+  add column if not exists pending_dp_expiry_minutes int not null default 60;
+-- 0.14.0: one hour is the default now. Only the default moves; a project that
+-- already stored a value keeps it.
+alter table public.trip_settings
+  alter column pending_dp_expiry_minutes set default 60;
 
 alter table public.trip_settings
   drop constraint if exists trip_settings_expiry_chk;
@@ -87,6 +94,20 @@ alter table public.trip_settings
 alter table public.trip_settings
   add constraint trip_settings_tagline_len_chk
   check (footer_tagline is null or length(btrim(footer_tagline)) <= 200);
+
+-- 0.14.0: which payment option the checkout preselects. `not null default 'DP'`
+-- backfills an existing row with the preselect the storefront already used.
+alter table public.trip_settings
+  add column if not exists default_payment_scheme text not null default 'DP';
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_default_scheme_chk;
+alter table public.trip_settings
+  add constraint trip_settings_default_scheme_chk
+  check (default_payment_scheme in ('DP', 'FULL'));
+
+comment on column public.trip_settings.default_payment_scheme is
+  'Payment option preselected at checkout: DP (50%) or FULL. The buyer can switch.';
 
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).

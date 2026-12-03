@@ -201,6 +201,25 @@ The migration carries the sentence the pages used to hard-code into the column,
 but only when it is *adding* the column (guarded by `information_schema`). A
 re-run must not resurrect a tagline an admin cleared.
 
+### Settings columns arrive one at a time (0.14.0)
+
+`default_payment_scheme` is the second settings column written this way, and the
+two migrations land independently, so the panel tracks a capability flag per
+column (`taglineSupported`, `schemeSupported`). `fetchTrip()` walks the column
+lists newest-first and sets the flags from which list answered: a database with
+0.13.0 but not 0.14.0 keeps the tagline field and locks the select. One `update`
+carries every supported setting, so two flags never mean two round trips.
+
+`normalizePaymentScheme()` in `config.js` is the only place that decides what a
+scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
+trip row and the buyer's radio all pass through it, which is what keeps a third
+option out of the checkout even if the database holds junk.
+
+The storefront applies the default through `Store.applyDefaultScheme()`, which
+respects `schemeChosen`: the preselect follows the admin's setting until the
+buyer picks an option, and that choice survives a re-render. Emptying the cart
+clears the flag and returns to the admin default.
+
 ### RPC
 
 ```js
@@ -374,8 +393,9 @@ Run these in order, and all of them are safe to re-run:
 1. `supabase/schema.sql`
 2. the deltas in `supabase/migrations/` the project has not seen yet (today:
    `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`,
-   `0.12.0-trip-quotas.sql`, `0.13.0-footer-tagline.sql`) — an existing project
-   needs these even though `schema.sql` already contains their objects
+   `0.12.0-trip-quotas.sql`, `0.13.0-footer-tagline.sql`,
+   `0.14.0-default-payment-scheme.sql`) — an existing project needs these even
+   though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -394,6 +414,11 @@ panel therefore survives a frontend-first deploy, but nobody gets attribution
 until `0.11.0-trip-attribution.sql` runs. Both are safe to re-run: the backfill
 only touches `orders.trip_id is null`, and the trip insert only happens when no
 trip is active.
+
+0.14.0 degrades the same way as 0.13.0: the storefront's newest column list
+carries `default_payment_scheme` and falls back to the tagline list, and the
+panel disables the select with a note. Until it runs, checkout preselects DP —
+which is what it did before the column existed.
 
 0.13.0 degrades in three places instead of failing: the storefront tries the
 newest column list and falls back twice (the tagline, then the DP window), the

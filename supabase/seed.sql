@@ -6,11 +6,12 @@
 
 insert into public.trip_settings (
   id, destination_city, is_open, close_date, arrival_estimate, dp_percentage,
-  admin_whatsapp, footer_tagline
+  admin_whatsapp, footer_tagline, default_payment_scheme, pending_dp_expiry_minutes
 ) values (
   1, 'Bandung', true, now() + interval '10 days',
   'Estimasi tiba di Jakarta: 3 hari setelah order ditutup', 50, '6281234567890',
-  'Titip beli produk lokal langsung dari kota tujuan. Bayar DP 50% atau lunas di muka.'
+  'Titip beli produk lokal langsung dari kota tujuan. Bayar DP 50% atau lunas di muka.',
+  'DP', 60
 )
 on conflict (id) do update set
   destination_city = excluded.destination_city,
@@ -19,7 +20,9 @@ on conflict (id) do update set
   arrival_estimate = excluded.arrival_estimate,
   dp_percentage    = excluded.dp_percentage,
   admin_whatsapp   = excluded.admin_whatsapp,
-  footer_tagline   = excluded.footer_tagline;
+  footer_tagline   = excluded.footer_tagline,
+  default_payment_scheme      = excluded.default_payment_scheme,
+  pending_dp_expiry_minutes   = excluded.pending_dp_expiry_minutes;
 
 insert into public.products (id, name, category, store_location, price, jastip_fee, quota_available, quota_per_trip, image_url, description)
 values
