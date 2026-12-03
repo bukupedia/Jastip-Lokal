@@ -546,6 +546,8 @@ check('a filter change keeps the chosen sort', () => {
   assert.ok(/ordersQuery: \{ status, search, trip, sort, page: 1 \}/.test(block),
     'a filter change must not drop the sort');
   assert.ok(/renderOrderQuery\(\{ status, search, trip, sort \}\)/.test(block), 'and the control must keep showing it');
+  assert.ok(/els\.ordersSort\?\.addEventListener\('change', applyOrderFilters\)/.test(adminSrc),
+    'the control must be wired to the same handler as status and trip');
 });
 
 check('.hidden actually hides, even on a .btn', () => {
