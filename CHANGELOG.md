@@ -11,6 +11,12 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- The orders tab sorts by courier: `Terbaru` (the order it has always used),
+  `Kurir A–Z` and `Kurir Z–A`. The sort goes into the query, not over the rows on
+  screen — re-sorting one page of 50 would look right and be wrong the moment you
+  paged — and it keeps the `id` tiebreak, so a page boundary cannot repeat or drop
+  a row. A filter change carries the sort along and goes back to page 1.
+
 - The admin picks which payment option the checkout preselects. It was fixed at
   DP 50% in `index.html`, with a locked note in the panel claiming it could not
   be changed. `trip_settings.default_payment_scheme` (`DP` or `FULL`, default

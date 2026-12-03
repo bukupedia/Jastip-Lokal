@@ -699,6 +699,11 @@ panel was concerned.
 
 - Status filter: `eq('status', …)`. Search: one `or()` over `order_code`,
   `customer_name`, `customer_wa`.
+- Sort: `Terbaru` (default) or courier A–Z/Z–A, from `AdminApi.ORDER_SORTS`. A
+  courier sort is a `.order('courier')` in the request — never a sort of the
+  loaded rows, which would order 50 of N — followed by `created_at desc, id desc`
+  so the page boundary stays stable. `normalizeOrderSort()` is the only place an
+  unknown value becomes `NEWEST`.
 - The term passes through `sanitizeFilterTerm()` (`config.js`). PostgREST's
   `or()` is a comma-separated mini-language: a comma, paren or quote typed into
   the box would shift the filter or 400 the request, and `* % _` are ILIKE

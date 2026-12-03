@@ -291,16 +291,33 @@ const AdminApi = (() => {
   const ORDER_PAGE_SIZE = 50;
 
   /**
+   * The sort menu. NEWEST is the order the panel has always used; the courier
+   * sorts run server-side, so they order the whole result set rather than the
+   * rows that happen to be on screen.
+   */
+  const ORDER_SORTS = Object.freeze([
+    { value: 'NEWEST', label: 'Terbaru' },
+    { value: 'COURIER_ASC', label: 'Kurir A–Z' },
+    { value: 'COURIER_DESC', label: 'Kurir Z–A' },
+  ]);
+  const ORDER_SORT_DEFAULT = 'NEWEST';
+
+  /** Anything unrecognised (a stale query, a typo) falls back to the default. */
+  const normalizeOrderSort = (value) =>
+    (ORDER_SORTS.some((sort) => sort.value === value) ? value : ORDER_SORT_DEFAULT);
+
+  /**
    * One page of orders, with the total for the current filter so the panel can
    * say where you are. The old call pulled 200 rows with no count, so order 201
    * onwards simply did not exist as far as the panel was concerned.
-   * @param {{ status?: string, search?: string, trip?: string, page?: number }} [query]
+   * @param {{ status?: string, search?: string, trip?: string, sort?: string, page?: number }} [query]
    * @returns {Promise<{ rows: object[], total: number, pending: number, attribution: boolean }>}
    */
   const fetchOrders = async (query = {}) => {
     const client = getClient();
     const status = String(query.status ?? 'ALL');
     const trip = String(query.trip ?? 'ALL');
+    const sort = normalizeOrderSort(query.sort);
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
@@ -325,9 +342,16 @@ const AdminApi = (() => {
         request = request.or(conditions.join(','));
       }
 
-      return request
+      // The id tiebreak keeps a page boundary stable: without it a courier with
+      // many orders could repeat a row on the next page. created_at sorts inside
+      // a courier group, so the newest order in each group still comes first.
+      let ordered = request;
+      if (sort === 'COURIER_ASC') ordered = ordered.order('courier', { ascending: true });
+      if (sort === 'COURIER_DESC') ordered = ordered.order('courier', { ascending: false });
+
+      return ordered
         .order('created_at', { ascending: false })
-        .order('id', { ascending: false }) // stable tiebreak: no row may appear twice
+        .order('id', { ascending: false })
         .range(from, to);
     };
 
@@ -376,7 +400,8 @@ const AdminApi = (() => {
     getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline, supportsScheme,
     fetchProducts, createProduct, updateProduct, deleteProduct,
-    ORDER_PAGE_SIZE, fetchOrders, setOrderStatus,
+    ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort,
+    fetchOrders, setOrderStatus,
   };
 })();
 
@@ -394,7 +419,7 @@ const AdminStore = (() => {
     orders: [],        // the rows on screen, not every order
     ordersTotal: 0,    // rows matching the current status/search/trip filter
     ordersPending: 0,  // PENDING_DP across all pages
-    ordersQuery: { status: 'ALL', search: '', trip: 'ALL', page: 1 },
+    ordersQuery: { status: 'ALL', search: '', trip: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
     editingId: null,
     loaded: false,
   };
@@ -426,7 +451,7 @@ const AdminStore = (() => {
       orders: [],
       ordersTotal: 0,
       ordersPending: 0,
-      ordersQuery: { status: 'ALL', search: '', trip: 'ALL', page: 1 },
+      ordersQuery: { status: 'ALL', search: '', trip: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
       editingId: null,
       loaded: false,
     });
@@ -463,7 +488,7 @@ const AdminUI = (() => {
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
-      'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note',
+      'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-sort',
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
@@ -918,6 +943,19 @@ const AdminUI = (() => {
     els.ordersStatus.dataset.ready = '1';
   };
 
+  /** Built once from AdminApi.ORDER_SORTS, so the menu and the query cannot drift. */
+  const renderOrderSortOptions = () => {
+    if (!els.ordersSort || els.ordersSort.dataset.ready === '1') return;
+    AdminApi.ORDER_SORTS.forEach((sort) => {
+      const option = document.createElement('option');
+      option.value = sort.value;
+      option.textContent = sort.label;
+      els.ordersSort.append(option);
+    });
+    els.ordersSort.value = AdminApi.ORDER_SORT_DEFAULT;
+    els.ordersSort.dataset.ready = '1';
+  };
+
   /**
    * Rebuilds the trip filter. Options are rebuilt rather than appended because
    * starting a new trip adds one while the panel is open.
@@ -1032,6 +1070,7 @@ const AdminUI = (() => {
     const trip = String(query.trip ?? ORDER_FILTER_ALL);
     if (els.ordersStatus) els.ordersStatus.value = status;
     if (els.ordersTrip) els.ordersTrip.value = trip;
+    if (els.ordersSort) els.ordersSort.value = AdminApi.normalizeOrderSort(query.sort);
     if (els.ordersSearch && document.activeElement !== els.ordersSearch) {
       els.ordersSearch.value = search;
     }
@@ -1057,6 +1096,7 @@ const AdminUI = (() => {
     // renderOrders(), which owns their enabled state — a second click while a
     // request runs is absorbed by the busy flag in loadOrders().
     if (els.ordersStatus) els.ordersStatus.disabled = busy;
+    if (els.ordersSort) els.ordersSort.disabled = busy;
     els.ordersBody?.setAttribute('aria-busy', String(busy));
   };
 
@@ -1078,6 +1118,7 @@ const AdminUI = (() => {
     }
     if (els.ordersSearch) els.ordersSearch.value = '';
     if (els.ordersTrip) els.ordersTrip.value = ORDER_FILTER_ALL;
+    if (els.ordersSort) els.ordersSort.value = AdminApi.ORDER_SORT_DEFAULT;
     els.ordersSearchClear?.classList.add('hidden');
     if (els.ordersSummary) els.ordersSummary.textContent = '';
     if (els.ordersPageInfo) els.ordersPageInfo.textContent = '';
@@ -1146,6 +1187,7 @@ const AdminUI = (() => {
     setProductBusy,
     renderProducts,
     renderOrders,
+    renderOrderSortOptions,
     renderOrderFilterOptions,
     renderTripFilterOptions,
     setTripAttributionAvailable,
@@ -1311,9 +1353,10 @@ const AdminApp = (() => {
   const applyOrderFilters = () => {
     const status = String(els.ordersStatus?.value ?? 'ALL');
     const trip = String(els.ordersTrip?.value ?? 'ALL');
+    const sort = AdminApi.normalizeOrderSort(els.ordersSort?.value);
     const search = String(els.ordersSearch?.value ?? '').trim();
-    AdminUI.renderOrderQuery({ status, search, trip });
-    AdminStore.set({ ordersQuery: { status, search, trip, page: 1 } });
+    AdminUI.renderOrderQuery({ status, search, trip, sort });
+    AdminStore.set({ ordersQuery: { status, search, trip, sort, page: 1 } });
     loadOrders();
   };
 
@@ -1455,6 +1498,7 @@ const AdminApp = (() => {
     AdminUI.cacheElements();
     AdminUI.renderCategoryOptions();
     AdminUI.renderOrderFilterOptions();
+    AdminUI.renderOrderSortOptions();
     AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
     AdminUI.selectTab('trip');
     bindEvents();
@@ -1974,6 +2018,7 @@ const AdminApp = (() => {
 
     els.ordersStatus?.addEventListener('change', applyOrderFilters);
     els.ordersTrip?.addEventListener('change', applyOrderFilters);
+    els.ordersSort?.addEventListener('change', applyOrderFilters);
     // 300 ms of quiet, so a six-letter name is one request, not six.
     els.ordersSearch?.addEventListener('input', queueOrderSearch);
     els.ordersSearch?.addEventListener('keydown', (event) => {
@@ -1985,6 +2030,7 @@ const AdminApp = (() => {
       if (els.ordersSearch) els.ordersSearch.value = '';
       if (els.ordersStatus) els.ordersStatus.value = 'ALL';
       if (els.ordersTrip) els.ordersTrip.value = 'ALL';
+      if (els.ordersSort) els.ordersSort.value = AdminApi.ORDER_SORT_DEFAULT;
       applyOrderFilters();
       els.ordersSearch?.focus();
     });

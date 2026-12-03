@@ -512,12 +512,40 @@ check('a status change updates the filtered list, not just the row', () => {
 
 check('the order panel ships the controls it renders into', () => {
   const adminDoc = new JSDOM(adminHtml).window.document;
-  ['orders-status', 'orders-search', 'orders-search-clear', 'orders-summary',
+  ['orders-status', 'orders-sort', 'orders-search', 'orders-search-clear', 'orders-summary',
    'orders-prev', 'orders-next', 'orders-page-info'].forEach((id) => {
     assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
   });
   assert.equal(adminDoc.querySelectorAll('#orders-status option').length, 0,
     'options are built in JS so the labels cannot drift from config.js');
+});
+
+check('the order list sorts by courier in the query, not on the page', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  const sort = adminDoc.getElementById('orders-sort');
+  assert.ok(sort, '#orders-sort is missing from admin.html');
+  assert.equal(sort.options.length, 0, 'options are built in JS from AdminApi.ORDER_SORTS');
+  assert.equal(adminDoc.querySelectorAll('#orders-sort option').length, 0);
+
+  assert.ok(/const ORDER_SORT_DEFAULT = 'NEWEST'/.test(adminSrc), 'Terbaru stays the default order');
+  assert.ok(/\{ value: 'COURIER_ASC', label: 'Kurir A\u2013Z' \}/.test(adminSrc), 'A–Z option');
+  assert.ok(/\{ value: 'COURIER_DESC', label: 'Kurir Z\u2013A' \}/.test(adminSrc), 'Z–A option');
+
+  // Re-sorting the loaded rows would order 50 of N; the request must do it.
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
+  assert.ok(/order\('courier', \{ ascending: true \}\)/.test(pageBlock), 'A–Z must reach PostgREST');
+  assert.ok(/order\('courier', \{ ascending: false \}\)/.test(pageBlock), 'Z–A too');
+  assert.ok(/order\('id', \{ ascending: false \}\)/.test(pageBlock), 'the id tiebreak keeps pages stable');
+  assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
+  assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
+});
+
+check('a filter change keeps the chosen sort', () => {
+  const block = blockAt(adminSrc, 'const applyOrderFilters = () => {');
+  assert.ok(/normalizeOrderSort\(els\.ordersSort\?\.value\)/.test(block), 'the sort is read from the control');
+  assert.ok(/ordersQuery: \{ status, search, trip, sort, page: 1 \}/.test(block),
+    'a filter change must not drop the sort');
+  assert.ok(/renderOrderQuery\(\{ status, search, trip, sort \}\)/.test(block), 'and the control must keep showing it');
 });
 
 check('.hidden actually hides, even on a .btn', () => {
