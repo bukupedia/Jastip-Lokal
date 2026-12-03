@@ -1,6 +1,7 @@
 /* ============================================================================
  * js/config.js — configuration + shared, side-effect-free helpers
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
+ * COURIER_DEFAULT,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
@@ -40,13 +41,21 @@ const CATEGORIES = Object.freeze([
   { value: 'Kerajinan', label: 'Kerajinan' },
 ]);
 
-/** Must match the courier values accepted by submit_jastip_order(). */
+/**
+ * Any label of 2-60 characters is accepted by submit_jastip_order(); this list
+ * is the storefront's menu, not a server-side whitelist.
+ */
 const COURIERS = Object.freeze([
   { value: 'JNE', label: 'JNE' },
   { value: 'J&T', label: 'J&T' },
   { value: 'Paxel', label: 'Paxel' },
   { value: 'GoSend', label: 'GoSend' },
+  { value: 'Lalamove', label: 'Lalamove' },
+  { value: 'Grab Express', label: 'Grab Express' },
 ]);
+
+/** Checkout starts here; buyers can still pick any of the above. */
+const COURIER_DEFAULT = 'GoSend';
 
 /**
  * Buyers get exactly two payment options. These values must match

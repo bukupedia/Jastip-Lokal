@@ -78,6 +78,14 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- Checkout offers **Lalamove** and **Grab Express** alongside JNE, J&T, Paxel and
+  GoSend, and starts on **GoSend** instead of the first option in the list. The
+  default is now `COURIER_DEFAULT` in `config.js` and `fillCouriers()` marks it,
+  rather than relying on "whatever is first" — which is how JNE became the
+  default by accident. No migration: `submit_jastip_order()` never had a courier
+  whitelist, it accepts any label of 2-60 characters, so the menu is the only
+  place a courier is enumerated.
+
 - The payment window helper says `0 = tidak ada batas waktu` instead of
   `0 = tidak pernah`. The behaviour is unchanged — `release_expired_orders()`
   returns early when the window is `0`, so nothing is ever cancelled — but the

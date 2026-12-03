@@ -241,6 +241,11 @@ dp_percentage, remaining_amount, payment_scheme, status }`.
 Client-supplied prices are ignored. Duplicate `product_id` in one payload is
 rejected — merge quantities in the cart before submitting.
 
+`courier` is free text, not an enum: the RPC only checks 2-60 characters, which
+is why `'JNE REG'` above is legal. The checkout menu lives in `COURIERS`
+(`js/config.js`) and `COURIER_DEFAULT` picks the preselected one — adding a
+courier is a frontend edit, and no migration is involved.
+
 ### Payment options are fixed (0.9.0)
 
 Buyers get exactly two options, and the server decides both amounts:

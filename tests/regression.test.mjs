@@ -45,13 +45,13 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT };`,
   configCtx
 );
 const {
   calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy,
   msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
-  sanitizeFilterTerm, pageBounds,
+  sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
 } = configCtx.__c;
 
 const doc = new JSDOM(html).window.document;
@@ -902,6 +902,36 @@ check('buyers still get both options at checkout', () => {
   assert.ok(doc.getElementById('pay-full'), 'full radio');
   assert.ok(doc.getElementById('co-due'), 'the checkout summary still shows what is due');
   assert.ok(doc.getElementById('co-remaining'));
+});
+
+/* ------------------------------------------------------------- couriers */
+section('couriers');
+
+check('the courier menu offers Lalamove and Grab Express', () => {
+  const values = COURIERS.map((courier) => courier.value);
+  assert.ok(values.includes('Lalamove'), `values: ${values.join(', ')}`);
+  assert.ok(values.includes('Grab Express'), `values: ${values.join(', ')}`);
+  // Joined, not deepEqual: the array comes from another VM realm.
+  assert.equal(values.join('|'), 'JNE|J&T|Paxel|GoSend|Lalamove|Grab Express');
+});
+
+check('checkout preselects GoSend, not the first option', () => {
+  assert.equal(COURIER_DEFAULT, 'GoSend');
+  assert.ok(COURIERS.some((courier) => courier.value === COURIER_DEFAULT), 'default must be selectable');
+  // fillCouriers() marks the option; the markup itself ships an empty select.
+  assert.match(appSrc, /option\.selected = courier\.value === COURIER_DEFAULT/);
+  const select = doc.getElementById('co-courier');
+  assert.equal(select.options.length, 0, 'the list is built in JS, so index.html must stay empty');
+});
+
+check('every courier label survives the server rule', () => {
+  // submit_jastip_order() rejects anything shorter than 2 or longer than 60
+  // characters, so a label outside that window would fail at checkout only.
+  COURIERS.forEach((courier) => {
+    const length = courier.value.trim().length;
+    assert.ok(length >= 2 && length <= 60, `${courier.value} is ${length} chars`);
+    assert.equal(courier.label, courier.value);
+  });
 });
 
 /* ------------------------------------------------------------------ copy */

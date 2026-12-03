@@ -705,6 +705,7 @@ const UI = (() => {
         const option = document.createElement('option');
         option.value = courier.value;
         option.textContent = courier.label;
+        option.selected = courier.value === COURIER_DEFAULT;
         return option;
       })
     );
