@@ -43,15 +43,15 @@ const CATEGORIES = Object.freeze([
 
 /**
  * Any label of 2-60 characters is accepted by submit_jastip_order(); this list
- * is the storefront's menu, not a server-side whitelist.
+ * is the storefront's menu, not a server-side whitelist. Kept alphabetical.
  */
 const COURIERS = Object.freeze([
-  { value: 'JNE', label: 'JNE' },
-  { value: 'J&T', label: 'J&T' },
-  { value: 'Paxel', label: 'Paxel' },
   { value: 'GoSend', label: 'GoSend' },
-  { value: 'Lalamove', label: 'Lalamove' },
   { value: 'Grab Express', label: 'Grab Express' },
+  { value: 'J&T', label: 'J&T' },
+  { value: 'JNE', label: 'JNE' },
+  { value: 'Lalamove', label: 'Lalamove' },
+  { value: 'Paxel', label: 'Paxel' },
 ]);
 
 /** Checkout starts here; buyers can still pick any of the above. */

@@ -84,7 +84,9 @@ Versions track the build phases: the minor number moves when a phase lands, and
   rather than relying on "whatever is first" — which is how JNE became the
   default by accident. No migration: `submit_jastip_order()` never had a courier
   whitelist, it accepts any label of 2-60 characters, so the menu is the only
-  place a courier is enumerated.
+  place a courier is enumerated. The menu is alphabetical (GoSend, Grab Express,
+  J&T, JNE, Lalamove, Paxel) and a test keeps it that way, so a new courier
+  dropped in at the end fails loudly instead of quietly breaking the order.
 
 - The payment window helper says `0 = tidak ada batas waktu` instead of
   `0 = tidak pernah`. The behaviour is unchanged — `release_expired_orders()`

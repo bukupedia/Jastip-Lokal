@@ -907,15 +907,16 @@ check('buyers still get both options at checkout', () => {
 /* ------------------------------------------------------------- couriers */
 section('couriers');
 
-check('the courier menu offers Lalamove and Grab Express', () => {
+check('the courier menu is alphabetical', () => {
   const values = COURIERS.map((courier) => courier.value);
   assert.ok(values.includes('Lalamove'), `values: ${values.join(', ')}`);
   assert.ok(values.includes('Grab Express'), `values: ${values.join(', ')}`);
   // Joined, not deepEqual: the array comes from another VM realm.
-  assert.equal(values.join('|'), 'JNE|J&T|Paxel|GoSend|Lalamove|Grab Express');
+  assert.equal(values.join('|'), 'GoSend|Grab Express|J&T|JNE|Lalamove|Paxel');
+  assert.equal(values.join('|'), [...values].sort().join('|'), 'keep COURIERS sorted');
 });
 
-check('checkout preselects GoSend, not the first option', () => {
+check('checkout preselects GoSend by name, not by position', () => {
   assert.equal(COURIER_DEFAULT, 'GoSend');
   assert.ok(COURIERS.some((courier) => courier.value === COURIER_DEFAULT), 'default must be selectable');
   // fillCouriers() marks the option; the markup itself ships an empty select.
