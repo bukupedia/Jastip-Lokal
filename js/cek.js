@@ -159,25 +159,29 @@ const LookupUI = (() => {
   };
 
   /**
-   * Tracking only appears once the parcel exists. The link is re-validated here
-   * as well as on write: a stored `javascript:` URL must never become an href,
-   * and this page trusts nothing it renders.
+   * Tracking only appears once the parcel exists, and never on a cancelled
+   * order: there is no parcel to follow, so the card would only confuse the
+   * buyer. The link is re-validated here as well as on write — a stored
+   * `javascript:` URL must never become an href, and this page trusts nothing
+   * it renders. A hidden card also drops its href, so a lookup that follows a
+   * shipped order cannot leave a stale link behind.
    */
   const renderTracking = (order) => {
     if (!els.resultTracking) return;
+    const cancelled = String(order?.status ?? '') === 'CANCELLED';
     const resi = String(order?.tracking_number ?? '').trim();
     const url = isValidTrackingUrl(order?.tracking_url) ? String(order?.tracking_url ?? '').trim() : '';
-    const show = Boolean(resi || url);
+    const show = !cancelled && Boolean(resi || url);
 
     els.resultTracking.classList.toggle('hidden', !show);
+    if (els.resultTrackingLink) {
+      els.resultTrackingLink.classList.toggle('hidden', !show || !url);
+      if (show && url) els.resultTrackingLink.href = url;
+      else els.resultTrackingLink.removeAttribute('href');
+    }
     if (!show) return;
 
     if (els.resultTrackingNumber) els.resultTrackingNumber.textContent = resi || '—';
-    if (els.resultTrackingLink) {
-      els.resultTrackingLink.classList.toggle('hidden', !url);
-      if (url) els.resultTrackingLink.href = url;
-      else els.resultTrackingLink.removeAttribute('href');
-    }
   };
 
   const renderItems = (items) => {

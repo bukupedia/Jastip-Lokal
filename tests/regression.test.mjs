@@ -58,6 +58,7 @@ const {
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
+const migration0151 = read('supabase/migrations/0.15.1-tracking-url-scheme.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -1129,6 +1130,17 @@ check('the tracking link is only ever http(s)', () => {
   assert.match(tracking, /isValidTrackingUrl\(order\?\.tracking_url\)/);
   assert.match(tracking, /textContent = resi/, 'the resi is text, never markup');
   assert.match(cekHtml, /id="result-tracking-link"[^>]*rel="noopener noreferrer"/);
+
+  // A cancelled order has no parcel to follow, so the card must stay hidden —
+  // and a hidden card must not keep the href of the order looked up before it.
+  assert.match(tracking, /=== 'CANCELLED'/, 'a cancelled order must not advertise a tracking link');
+  assert.match(tracking, /removeAttribute\('href'\)/, 'a hidden card drops its link');
+
+  // The scheme is also a table rule, so no future consumer has to remember it.
+  for (const [name, source] of [['schema.sql', sql], ['migration 0.15.1', migration0151]]) {
+    assert.match(source, /orders_tracking_url_scheme_chk[\s\S]{0,200}not valid/,
+      `${name} must refuse a non-http(s) link at rest`);
+  }
 });
 
 check('the buyer can see the resi without asking the admin', () => {

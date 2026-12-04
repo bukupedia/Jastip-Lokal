@@ -309,6 +309,14 @@ alter table public.orders add constraint orders_tracking_len_chk
     and (tracking_url is null or length(btrim(tracking_url)) between 1 and 300)
   );
 
+-- 0.15.1 — length alone let a `javascript:` link be stored. The panel and
+-- cek.js both refuse to render one, but the table is the one place every
+-- consumer has to pass through. NOT VALID: old rows are left untouched.
+alter table public.orders drop constraint if exists orders_tracking_url_scheme_chk;
+alter table public.orders add constraint orders_tracking_url_scheme_chk
+  check (tracking_url is null or btrim(tracking_url) ~* '^https?://[^[:space:]]+$')
+  not valid;
+
 comment on column public.orders.tracking_number is
   'Courier receipt (nomor resi), captured when the order moves to SHIPPED.';
 comment on column public.orders.tracking_url is
