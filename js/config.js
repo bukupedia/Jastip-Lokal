@@ -6,6 +6,9 @@
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, statusLabel, statusHint,
+ * MESSAGE_TOKENS, MESSAGE_TEMPLATES, findMessageTemplate, messageTemplateBody,
+ * renderMessageTemplate, messageTemplateFor,
+ * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
  * ==========================================================================*/
@@ -33,6 +36,12 @@ const CONFIG = Object.freeze({
   TIMEZONE: 'Asia/Jakarta',
 });
 
+/**
+ * Fallback categories. From 0.15.0 the real list lives in public.categories and
+ * the admin edits it; this array is what the shop renders when that table is
+ * missing (un-migrated project) or empty, so the storefront never shows an empty
+ * filter bar.
+ */
 const CATEGORIES = Object.freeze([
   { value: 'all', label: 'Semua' },
   { value: 'Kuliner', label: 'Kuliner' },
@@ -42,8 +51,9 @@ const CATEGORIES = Object.freeze([
 ]);
 
 /**
- * Any label of 2-60 characters is accepted by submit_jastip_order(); this list
- * is the storefront's menu, not a server-side whitelist. Kept alphabetical.
+ * Fallback couriers, same idea as CATEGORIES: from 0.15.0 public.couriers is the
+ * list, and this array is only what an un-migrated project renders. Kept
+ * alphabetical.
  */
 const COURIERS = Object.freeze([
   { value: 'GoSend', label: 'GoSend' },
@@ -368,6 +378,7 @@ const ORDER_STATUS_LABELS = Object.freeze({
   PENDING_DP: 'Menunggu DP',
   DP_PAID: 'DP Dikonfirmasi',
   PURCHASED: 'Barang Dibeli',
+  DISIAPKAN: 'Disiapkan',
   SHIPPED: 'Dikirim',
   COMPLETED: 'Selesai',
   CANCELLED: 'Dibatalkan',
@@ -394,6 +405,7 @@ const ORDER_STATUS_SHORT = Object.freeze({
   PENDING_DP: 'Menunggu bayar',
   DP_PAID: 'Dibayar',
   PURCHASED: 'Dibeli',
+  DISIAPKAN: 'Disiapkan',
   SHIPPED: 'Dikirim',
   COMPLETED: 'Selesai',
   CANCELLED: 'Dibatalkan',
@@ -418,7 +430,9 @@ function statusHint(status, scheme) {
         ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan.'
         : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan, sisa pelunasan dibayar setelah barang tiba.';
     case 'PURCHASED':
-      return 'Barang sudah dibeli dan sedang disiapkan untuk dikirim.';
+      return 'Barang sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.';
+    case 'DISIAPKAN':
+      return 'Pesanan sedang kami kemas dan siap diserahkan ke kurir.';
     case 'SHIPPED':
       return 'Paket sedang dalam perjalanan ke alamatmu.';
     case 'COMPLETED':
@@ -429,6 +443,168 @@ function statusHint(status, scheme) {
       return 'Hubungi admin lewat WhatsApp untuk kabar terbaru pesanan ini.';
   }
 }
+
+/* ---------------------------------------------------------------- messages */
+
+/**
+ * Placeholders a template may use. The renderer fills the ones it is given and
+ * leaves anything else untouched, so a typo stays visible in the panel preview
+ * instead of quietly vanishing from the message.
+ */
+const MESSAGE_TOKENS = Object.freeze([
+  { token: 'nama', label: 'Nama depan pembeli' },
+  { token: 'kode', label: 'Kode pesanan' },
+  { token: 'total', label: 'Total tagihan' },
+  { token: 'dibayar', label: 'Sudah dibayar' },
+  { token: 'sisa', label: 'Sisa pelunasan' },
+  { token: 'kurir', label: 'Kurir' },
+  { token: 'resi', label: 'Nomor resi' },
+  { token: 'link', label: 'Link tracking kurir' },
+  { token: 'link_cek', label: 'Link halaman cek pesanan' },
+]);
+
+/** Longest template the panel accepts; a WhatsApp message has no room for more. */
+const MESSAGE_TEMPLATE_MAX = 800;
+
+/**
+ * Default WhatsApp wording. The admin may override any of these in the panel;
+ * the override lives in trip_settings.message_templates and this array is what
+ * a missing key falls back to.
+ */
+const MESSAGE_TEMPLATES = Object.freeze([
+  {
+    id: 'confirmed',
+    label: 'Konfirmasi pesanan',
+    statuses: ['PENDING_DP'],
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah kami terima. Total {{total}}, dibayar sekarang {{dibayar}}. Mohon transfer lalu kirim bukti transfernya di chat ini ya. Terima kasih!',
+  },
+  {
+    id: 'payment_reminder',
+    label: 'Pengingat pembayaran',
+    statuses: ['PENDING_DP'],
+    body: 'Halo {{nama}}, kami belum menerima pembayaran pesanan {{kode}}. Yang perlu ditransfer {{dibayar}} dari total {{total}}. Kalau sudah transfer, kirim buktinya di chat ini ya. Terima kasih!',
+  },
+  {
+    id: 'paid',
+    label: 'Pembayaran diterima',
+    statuses: ['DP_PAID'],
+    body: 'Halo {{nama}}, pembayaran pesanan {{kode}} sudah kami terima. Barang akan dibelikan saat admin tiba di kota tujuan. Terima kasih!',
+  },
+  {
+    id: 'purchased',
+    label: 'Barang sudah dibeli',
+    statuses: ['PURCHASED'],
+    body: 'Halo {{nama}}, barang untuk pesanan {{kode}} sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.',
+  },
+  {
+    id: 'preparing',
+    label: 'Pesanan disiapkan',
+    statuses: ['DISIAPKAN'],
+    body: 'Halo {{nama}}, pesanan {{kode}} sedang kami kemas dan siap diserahkan ke kurir. Nomor resi kami kirim begitu paket jalan.',
+  },
+  {
+    id: 'shipped',
+    label: 'Dikirim + resi',
+    statuses: ['SHIPPED'],
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah dikirim lewat {{kurir}}. Nomor resi: {{resi}}. Lacak paketnya di {{link}}.',
+  },
+  {
+    id: 'remaining_balance',
+    label: 'Tagih sisa pelunasan',
+    statuses: [],
+    body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon transfer sisa pembayaran lalu kirim buktinya di chat ini ya. Terima kasih!',
+  },
+  {
+    id: 'completed',
+    label: 'Pesanan selesai',
+    statuses: ['COMPLETED'],
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah selesai. Terima kasih sudah titip beli di Jastip Lokal!',
+  },
+  {
+    id: 'cancelled',
+    label: 'Pesanan dibatalkan',
+    statuses: ['CANCELLED'],
+    body: 'Halo {{nama}}, pesanan {{kode}} kami batalkan. Kalau kamu merasa ini keliru, balas chat ini ya.',
+  },
+]);
+
+/**
+ * @param {unknown} id
+ * @returns {{id: string, label: string, statuses: string[], body: string} | null}
+ */
+const findMessageTemplate = (id) => MESSAGE_TEMPLATES.find((template) => template.id === id) ?? null;
+
+/**
+ * The template body in force: the admin's override when there is one, the
+ * default otherwise. An override that is blank counts as "no override" — an
+ * empty WhatsApp message is never what the admin meant.
+ * @param {string} id
+ * @param {Record<string, string>} [overrides]
+ * @returns {string}
+ */
+const messageTemplateBody = (id, overrides) => {
+  const custom = overrides?.[id];
+  if (typeof custom === 'string' && custom.trim()) return custom.trim();
+  return findMessageTemplate(id)?.body ?? '';
+};
+
+/**
+ * Which template the "next step" message starts from. Statuses with no obvious
+ * wording (a manual nudge, a balance reminder) are chosen by the admin in the
+ * panel, so this only has to answer the common case.
+ * @param {string} status
+ * @returns {string}
+ */
+const messageTemplateFor = (status) => {
+  const match = MESSAGE_TEMPLATES.find((template) => template.statuses.includes(status));
+  return match?.id ?? 'confirmed';
+};
+
+/**
+ * Fill {{tokens}} from `vars`. Values are inserted as plain text — this string
+ * only ever reaches a textarea and an encodeURIComponent'd wa.me link, never
+ * innerHTML — and a token with no value becomes an empty string, so a missing
+ * resi cannot leave "{{resi}}" in a customer's chat.
+ * @param {unknown} body
+ * @param {Record<string, string|number|null|undefined>} [vars]
+ * @returns {string}
+ */
+const renderMessageTemplate = (body, vars) => {
+  const values = vars ?? {};
+  return String(body ?? '')
+    .replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (match, token) => {
+      if (!Object.hasOwn(values, token)) return match;
+      const value = values[token];
+      return value === null || value === undefined ? '' : String(value);
+    })
+    .slice(0, MESSAGE_TEMPLATE_MAX * 2);
+};
+
+/* ---------------------------------------------------------------- tracking */
+
+/** @param {unknown} value @returns {string|null} trimmed resi, or null when blank */
+const normalizeTrackingNumber = (value) => {
+  const text = String(value ?? '').trim().replace(/\s+/g, ' ').slice(0, 60);
+  return text || null;
+};
+
+/**
+ * A tracking link is opened by the buyer from cek.html, so it must be http(s)
+ * and nothing else — `javascript:` in a stored link would be a one-click XSS.
+ * @param {unknown} value
+ * @returns {boolean} true when blank or a usable URL
+ */
+const isValidTrackingUrl = (value) => {
+  const text = String(value ?? '').trim();
+  if (!text) return true;
+  return text.length <= 300 && /^https?:\/\/[^\s]+$/i.test(text);
+};
+
+/** @param {unknown} value @returns {string|null} trimmed url, or null when blank */
+const normalizeTrackingUrl = (value) => {
+  const text = String(value ?? '').trim();
+  return isValidTrackingUrl(text) && text ? text : null;
+};
 
 /**
  * @param {unknown} value

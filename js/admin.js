@@ -24,11 +24,13 @@
    "Cek pesanan" page describes the same statuses, and one copy cannot drift. */
 
 /** Primary happy path shown by the "next step" button. */
-const ORDER_STATUS_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED']);
+const ORDER_STATUS_FLOW = Object.freeze([
+  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED',
+]);
 
 /** Every value the select offers, in workflow order. */
 const ORDER_STATUS_ORDER = Object.freeze([
-  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED',
+  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED',
 ]);
 
 /** A finished order is read-only: its stock and payment trail must not be reopened by a stray click. */
@@ -102,6 +104,36 @@ const AdminApi = (() => {
   let schemeSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
+
+  /**
+   * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
+   * templates, and the category/courier tables. Three cheap probes decide what
+   * the panel may offer — an un-migrated database must show a note instead of
+   * letting the operator pick a status its CHECK constraint would reject.
+   */
+  let features = { tracking: false, templates: false, taxonomy: false };
+  const supportsTracking = () => features.tracking;
+  const supportsTemplates = () => features.templates;
+  const supportsTaxonomy = () => features.taxonomy;
+
+  const probeFeatures = async () => {
+    const client = getClient();
+    const has = async (table, column) => {
+      try {
+        const { error } = await client.from(table).select(column).limit(1);
+        return !error;
+      } catch {
+        return false;
+      }
+    };
+    const [tracking, templates, taxonomy] = await Promise.all([
+      has('orders', 'tracking_number'),
+      has('trip_settings', 'message_templates'),
+      has('categories', 'id'),
+    ]);
+    features = { tracking, templates, taxonomy };
+    return features;
+  };
 
   /**
    * Reads the settings singleton. One unknown column name rejects the whole
@@ -387,19 +419,84 @@ const AdminApi = (() => {
 
   /* The only write path for orders: the RPC compensates product quota and
      records an audit event, which a plain table UPDATE cannot do. */
-  const setOrderStatus = async (id, status) => {
-    const { data, error } = await getClient().rpc('admin_set_order_status', {
-      p_order_id: id,
-      p_status: status,
-    });
+  const setOrderStatus = async (id, status, tracking = {}) => {
+    const params = { p_order_id: id, p_status: status };
+    // Before 0.15.0 the RPC takes two arguments; sending four would make
+    // PostgREST answer PGRST202 and break every status change, not just Dikirim.
+    if (supportsTracking()) {
+      params.p_tracking_number = normalizeTrackingNumber(tracking?.tracking_number);
+      params.p_tracking_url = normalizeTrackingUrl(tracking?.tracking_url);
+    }
+
+    const { data, error } = await getClient().rpc('admin_set_order_status', params);
     if (error) throw error;
     return data ?? null;
+  };
+
+  /* ------------------------------------------------------- message templates */
+  const fetchMessageTemplates = async () => {
+    const { data, error } = await getClient()
+      .from('trip_settings')
+      .select('message_templates')
+      .eq('id', CONFIG.TRIP_SETTINGS_ID)
+      .maybeSingle();
+    if (error) throw error;
+
+    const stored = data?.message_templates;
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+  };
+
+  /** Stores overrides only; an empty object means "every template is default". */
+  const saveMessageTemplates = async (overrides) => {
+    const { error } = await getClient()
+      .from('trip_settings')
+      .update({ message_templates: overrides && typeof overrides === 'object' ? overrides : {} })
+      .eq('id', CONFIG.TRIP_SETTINGS_ID);
+    if (error) throw error;
+  };
+
+  /* ------------------------------------------------- categories and couriers */
+  /** @param {'categories'|'couriers'} table */
+  const fetchLookupRows = async (table) => {
+    const { data, error } = await getClient().from(table).select('id, name').order('name');
+    if (error) throw error;
+    return Array.isArray(data) ? data : [];
+  };
+
+  const createLookupRow = async (table, name) => {
+    const { data, error } = await getClient()
+      .from(table)
+      .insert({ name })
+      .select('id, name')
+      .single();
+    if (error) throw error;
+    return data;
+  };
+
+  /** products.category and orders.courier reference the name, so this cascades. */
+  const renameLookupRow = async (table, id, name) => {
+    const { data, error } = await getClient()
+      .from(table)
+      .update({ name })
+      .eq('id', id)
+      .select('id, name')
+      .single();
+    if (error) throw error;
+    return data;
+  };
+
+  const deleteLookupRow = async (table, id) => {
+    const { error } = await getClient().from(table).delete().eq('id', id);
+    if (error) throw error;
   };
 
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline, supportsScheme,
+    probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy,
+    fetchMessageTemplates, saveMessageTemplates,
+    fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus,
@@ -421,6 +518,9 @@ const AdminStore = (() => {
     ordersTotal: 0,    // rows matching the current status/search/trip/courier filter
     ordersPending: 0,  // PENDING_DP across all pages
     ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
+    // WhatsApp overrides (template id -> body) and the two editable lists.
+    messageTemplates: {},
+    lookups: { categories: [], couriers: [] },
     editingId: null,
     loaded: false,
   };
@@ -453,6 +553,8 @@ const AdminStore = (() => {
       ordersTotal: 0,
       ordersPending: 0,
       ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
+      messageTemplates: {},
+      lookups: { categories: [], couriers: [] },
       editingId: null,
       loaded: false,
     });
@@ -496,6 +598,14 @@ const AdminUI = (() => {
       'trip-tagline', 'trip-tagline-note', 'trip-default-scheme', 'trip-scheme-note',
       'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
+      'panel-pesan', 'panel-katalog', 'templates-list', 'templates-tokens',
+      'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
+      'category-form', 'category-new', 'category-add', 'category-list', 'category-error',
+      'courier-form', 'courier-new', 'courier-add', 'courier-list', 'courier-error',
+      'katalog-note',
+      'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
+      'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
+      'tracking-spinner', 'tracking-save-label',
     ];
 
     ids.forEach((id) => {
@@ -505,7 +615,10 @@ const AdminUI = (() => {
     els.tplProductRow = document.getElementById('tpl-product-row');
     els.tplOrderRow = document.getElementById('tpl-order-row');
     els.tabs = Array.from(document.querySelectorAll('[data-tab]'));
-    els.panels = { trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan };
+    els.panels = {
+      trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
+      pesan: els.panelPesan, katalog: els.panelKatalog,
+    };
   };
 
   /* --------------------------------------------------------------- phases */
@@ -636,16 +749,35 @@ const AdminUI = (() => {
   };
 
   /* -------------------------------------------------------------- products */
+  /** The lists the admin edits, or the built-in ones before 0.15.0 is applied. */
+  const categoryList = () => {
+    const rows = AdminStore.get().lookups?.categories ?? [];
+    return rows.length > 0
+      ? rows.map((row) => ({ value: String(row.name ?? ''), label: String(row.name ?? '') }))
+      : CATEGORIES.filter((item) => item.value !== 'all');
+  };
+
+  const courierList = () => {
+    const rows = AdminStore.get().lookups?.couriers ?? [];
+    return rows.length > 0
+      ? rows.map((row) => ({ value: String(row.name ?? ''), label: String(row.name ?? '') }))
+      : COURIERS;
+  };
+
+  /** Rebuilt after every catalogue change; the current choice survives if it still exists. */
   const renderCategoryOptions = () => {
-    if (!els.productCategory || els.productCategory.options.length > 0) return;
+    if (!els.productCategory) return;
+    const list = categoryList();
+    const current = els.productCategory.value;
     els.productCategory.replaceChildren(
-      ...CATEGORIES.filter((item) => item.value !== 'all').map((item) => {
+      ...list.map((item) => {
         const option = document.createElement('option');
         option.value = item.value;
         option.textContent = item.label;
         return option;
       })
     );
+    if (list.some((item) => item.value === current)) els.productCategory.value = current;
   };
 
   const editingId = () => editingKey;
@@ -766,44 +898,48 @@ const AdminUI = (() => {
     return index >= 0 && index < ORDER_STATUS_FLOW.length - 1 ? ORDER_STATUS_FLOW[index + 1] : '';
   };
 
-  const buildContactLink = (order, digits) => {
-    const firstName = String(order.customer_name ?? '').trim().split(/\s+/)[0] || 'Kak';
-    const code = String(order.order_code ?? '');
-    const total = formatRupiah(order.total_amount);
-    const dp = formatRupiah(order.dp_amount);
-    const remaining = formatRupiah(order.remaining_amount);
-    const isFull = order.payment_scheme === 'FULL';
+  /**
+   * The wa.me URL for one order. The wording is the admin's: the template body
+   * comes from trip_settings (or js/config.js when it was never edited) and is
+   * filled with plain text, then encoded once here. Nothing in this path
+   * touches innerHTML.
+   * @param {object} order
+   * @param {string} digits normalised phone number
+   * @param {string} [templateId] defaults to the one that matches the status
+   */
+  const buildContactLink = (order, digits, templateId) => {
+    const firstName = String(order?.customer_name ?? '').trim().split(/\s+/)[0] || 'Kak';
+    const code = String(order?.order_code ?? '');
+    const status = String(order?.status ?? '');
+    const id = findMessageTemplate(templateId) ? templateId : messageTemplateFor(status);
 
-    let message;
-    switch (order.status) {
-      case 'PENDING_DP':
-        message = isFull
-          ? `Halo ${firstName}, pesanan ${code} sudah kami terima. Total ${total} dan kamu memilih LUNAS. Mohon transfer ${dp} lalu kirim bukti transfernya di chat ini ya. Terima kasih!`
-          : `Halo ${firstName}, pesanan ${code} sudah kami terima. Total ${total} dengan DP ${dp}. Mohon transfer DP lalu kirim bukti transfernya di chat ini ya. Terima kasih!`;
-        break;
-      case 'DP_PAID':
-      case 'PURCHASED':
-      case 'SHIPPED':
-        message = isFull
-          ? `Halo ${firstName}, update pesanan ${code}: pembayaran lunas sudah kami terima dan barang sedang kami amankan. Terima kasih!`
-          : `Halo ${firstName}, update pesanan ${code}: barang sudah kami amankan. Sisa pelunasan ${remaining}. Mohon transfer sisa pembayaran lalu kirim buktinya di chat ini ya. Terima kasih!`;
-        break;
-      case 'COMPLETED':
-        message = `Halo ${firstName}, pesanan ${code} sudah selesai. Terima kasih sudah titip beli di Jastip Lokal!`;
-        break;
-      default:
-        message = `Halo ${firstName}, kami ingin mengonfirmasi pesanan ${code}.`;
-    }
+    const lookup = new URL('cek.html', window.location.href);
+    lookup.searchParams.set('kode', code);
+
+    const message = renderMessageTemplate(
+      messageTemplateBody(id, AdminStore.get().messageTemplates),
+      {
+        nama: firstName,
+        kode: code,
+        total: formatRupiah(order?.total_amount),
+        dibayar: formatRupiah(order?.dp_amount),
+        sisa: formatRupiah(order?.remaining_amount),
+        kurir: String(order?.courier ?? '—'),
+        resi: String(order?.tracking_number ?? '').trim() || '—',
+        link: String(order?.tracking_url ?? '').trim() || '—',
+        link_cek: lookup.href,
+      }
+    );
 
     // Point the customer at the lookup page, so "how far along is my order?"
-    // stops arriving as a chat message. Absolute URL: it is opened from WhatsApp.
-    if (order.status !== 'COMPLETED') {
-      const lookup = new URL('cek.html', window.location.href);
-      lookup.searchParams.set('kode', code);
-      message += `\n\nCek status kapan saja: ${lookup.href}`;
-    }
+    // stops arriving as a chat message. Skipped once the order is finished, and
+    // skipped when the template already carries the URL.
+    const finished = status === 'COMPLETED' || status === 'CANCELLED';
+    const body = finished || message.includes(lookup.href)
+      ? message
+      : `${message}\n\nCek status kapan saja: ${lookup.href}`;
 
-    return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+    return `https://wa.me/${digits}?text=${encodeURIComponent(body)}`;
   };
 
   const buildOrderRow = (order, productsById, tripsById = new Map()) => {
@@ -876,7 +1012,7 @@ const AdminUI = (() => {
     const select = row.querySelector('[data-status]');
     select.id = `order-status-${order.id}`;
     select.replaceChildren(
-      ...ORDER_STATUS_ORDER.map((value) => {
+      ...availableStatuses().map((value) => {
         const option = document.createElement('option');
         option.value = value;
         option.textContent = statusLabel(value, scheme);
@@ -900,6 +1036,40 @@ const AdminUI = (() => {
     const contact = row.querySelector('[data-contact]');
     contact.href = buildContactLink(order, digits);
     contact.setAttribute('aria-label', `Hubungi ${order.customer_name ?? 'pembeli'} via WhatsApp`);
+
+    // Every template is reachable from here, not just the one the status picks:
+    // a payment nudge or a balance reminder is a deliberate choice.
+    const message = row.querySelector('[data-message]');
+    if (message) {
+      const options = MESSAGE_TEMPLATES.map((template) => {
+        const option = document.createElement('option');
+        option.value = template.id;
+        option.textContent = template.label;
+        return option;
+      });
+      message.append(...options);
+      message.value = '';
+      message.disabled = !digits;
+    }
+
+    const trackingNumber = String(order.tracking_number ?? '').trim();
+    const trackingUrl = String(order.tracking_url ?? '').trim();
+    const trackingLine = row.querySelector('[data-tracking-line]');
+    if (trackingLine) {
+      const parts = [trackingNumber ? `Resi ${trackingNumber}` : '', trackingUrl ? 'link tracking' : '']
+        .filter(Boolean);
+      trackingLine.textContent = parts.length > 0 ? parts.join(' · ') : '';
+      trackingLine.classList.toggle('hidden', parts.length === 0);
+    }
+
+    // Only a shipped order has a resi to correct, and only a migrated database
+    // has the column to store it in.
+    const trackingButton = row.querySelector('[data-tracking]');
+    if (trackingButton) {
+      trackingButton.classList.toggle('hidden', order.status !== 'SHIPPED' || !AdminApi.supportsTracking());
+      trackingButton.dataset.action = 'tracking';
+    }
+
     return row;
   };
 
@@ -930,10 +1100,15 @@ const AdminUI = (() => {
 
   const ORDER_FILTER_ALL = 'ALL';
 
-  /** The status list is built once, from the same tables the rows use. */
+  /** Statuses the database in front of us actually accepts. */
+  const availableStatuses = () => ORDER_STATUS_ORDER.filter(
+    (value) => value !== 'DISIAPKAN' || AdminApi.supportsTracking()
+  );
+
   const renderOrderFilterOptions = () => {
-    if (!els.ordersStatus || els.ordersStatus.dataset.ready === '1') return;
-    [ORDER_FILTER_ALL, ...ORDER_STATUS_ORDER].forEach((value) => {
+    if (!els.ordersStatus) return;
+    const current = els.ordersStatus.value || ORDER_FILTER_ALL;
+    [ORDER_FILTER_ALL, ...availableStatuses()].forEach((value) => {
       const option = document.createElement('option');
       option.value = value;
       // A filter cannot know the payment scheme of every row it will match, so
@@ -941,7 +1116,9 @@ const AdminUI = (() => {
       option.textContent = value === ORDER_FILTER_ALL ? 'Semua status' : (ORDER_STATUS_SHORT[value] ?? value);
       els.ordersStatus.append(option);
     });
-    els.ordersStatus.dataset.ready = '1';
+    els.ordersStatus.value = availableStatuses().includes(current) || current === ORDER_FILTER_ALL
+      ? current
+      : ORDER_FILTER_ALL;
   };
 
   /**
@@ -950,14 +1127,16 @@ const AdminUI = (() => {
    * that menu existed will only match "Semua kurir".
    */
   const renderCourierFilterOptions = () => {
-    if (!els.ordersKurir || els.ordersKurir.dataset.ready === '1') return;
+    if (!els.ordersKurir) return;
+    const list = courierList();
+    const current = els.ordersKurir.value || ORDER_FILTER_ALL;
     const all = document.createElement('option');
     all.value = ORDER_FILTER_ALL;
     all.textContent = 'Semua kurir';
 
     const fragment = document.createDocumentFragment();
     fragment.append(all);
-    COURIERS.forEach((courier) => {
+    list.forEach((courier) => {
       const option = document.createElement('option');
       option.value = courier.value;
       option.textContent = courier.label;
@@ -965,8 +1144,9 @@ const AdminUI = (() => {
     });
 
     els.ordersKurir.replaceChildren(fragment);
-    els.ordersKurir.value = ORDER_FILTER_ALL;
-    els.ordersKurir.dataset.ready = '1';
+    els.ordersKurir.value = list.some((courier) => courier.value === current)
+      ? current
+      : ORDER_FILTER_ALL;
   };
 
   /** Built once from AdminApi.ORDER_SORTS, so the menu and the query cannot drift. */
@@ -1197,6 +1377,210 @@ const AdminUI = (() => {
     }, 3600);
   };
 
+  /* ------------------------------------------------------------- templates */
+  /** One editor per template; the placeholder is the built-in wording. */
+  const renderTemplates = (overrides) => {
+    if (!els.templatesList) return;
+    const map = overrides && typeof overrides === 'object' ? overrides : {};
+    // Re-rendering would throw away an unsaved edit, so only rebuild when the
+    // stored overrides actually changed.
+    const stamp = JSON.stringify(map);
+    if (els.templatesList.dataset.stamp === stamp) return;
+    els.templatesList.dataset.stamp = stamp;
+    const fragment = document.createDocumentFragment();
+
+    MESSAGE_TEMPLATES.forEach((template) => {
+      const card = document.createElement('div');
+      card.className = 'rounded-xl border border-slate-200 p-3';
+
+      const label = document.createElement('label');
+      label.className = 'label';
+      label.htmlFor = `template-${template.id}`;
+      label.textContent = template.label;
+
+      const area = document.createElement('textarea');
+      area.id = `template-${template.id}`;
+      area.dataset.template = template.id;
+      area.rows = 3;
+      area.maxLength = MESSAGE_TEMPLATE_MAX;
+      area.className = 'field resize-y';
+      area.placeholder = template.body;
+      area.value = typeof map[template.id] === 'string' ? map[template.id] : '';
+
+      const hint = document.createElement('p');
+      hint.className = 'mt-1 text-[11px] text-slate-500';
+      const statuses = template.statuses.map((status) => statusLabel(status, 'DP')).join(', ');
+      hint.textContent = statuses ? `Dipakai untuk status: ${statuses}` : 'Dikirim manual dari daftar pesanan.';
+
+      card.append(label, area, hint);
+      fragment.append(card);
+    });
+
+    els.templatesList.replaceChildren(fragment);
+  };
+
+  const renderTokens = () => {
+    if (!els.templatesTokens) return;
+    els.templatesTokens.replaceChildren(
+      ...MESSAGE_TOKENS.map(({ token, label }) => {
+        const li = document.createElement('li');
+        const code = document.createElement('code');
+        code.className = 'rounded bg-white px-1 font-mono text-[11px] text-brand-700';
+        code.textContent = `{{${token}}}`;
+        li.append(code, document.createTextNode(` ${label}`));
+        return li;
+      })
+    );
+  };
+
+  const showTemplatesError = (message) => {
+    if (!els.templatesError) return;
+    els.templatesError.textContent = String(message ?? '');
+    els.templatesError.classList.toggle('hidden', !message);
+  };
+
+  const setTemplatesAvailable = (available) => {
+    if (els.templatesSave) els.templatesSave.disabled = !available;
+    if (els.templatesNote) {
+      els.templatesNote.textContent = available
+        ? ''
+        : 'Kolom penyimpanan template belum ada. Jalankan supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql, lalu muat ulang.';
+      els.templatesNote.classList.toggle('hidden', available);
+    }
+    els.templatesList?.querySelectorAll('textarea').forEach((area) => {
+      area.disabled = !available;
+    });
+  };
+
+  /* ------------------------------------------------------- categories + couriers */
+  const lookupNodes = (kind) => ({
+    list: kind === 'categories' ? els.categoryList : els.courierList,
+    error: kind === 'categories' ? els.categoryError : els.courierError,
+    input: kind === 'categories' ? els.categoryNew : els.courierNew,
+    add: kind === 'categories' ? els.categoryAdd : els.courierAdd,
+  });
+
+  const renderLookupList = (kind, rows) => {
+    const { list } = lookupNodes(kind);
+    if (!list) return;
+    const items = Array.isArray(rows) ? rows : [];
+    // Same reason as the templates: a rename being typed must survive a repaint.
+    const stamp = `${kind}:${JSON.stringify(items)}`;
+    if (list.dataset.stamp === stamp) return;
+    list.dataset.stamp = stamp;
+
+    if (items.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'py-2 text-xs text-slate-500';
+      empty.textContent = 'Belum ada data.';
+      list.replaceChildren(empty);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    items.forEach((row) => {
+      const li = document.createElement('li');
+      li.className = 'flex items-center gap-2 py-2';
+      li.dataset.lookupId = String(row?.id ?? '');
+      li.dataset.lookupKind = kind;
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = 40;
+      input.className = 'field min-w-0 flex-1 py-1 text-sm';
+      input.value = String(row?.name ?? '');
+      input.setAttribute('aria-label', `Nama ${kind === 'categories' ? 'kategori' : 'kurir'}`);
+      input.dataset.lookupName = '';
+
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'btn-ghost px-2 py-1 text-[11px]';
+      save.dataset.lookupAction = 'rename';
+      save.textContent = 'Simpan';
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-ghost px-2 py-1 text-[11px] text-red-600';
+      remove.dataset.lookupAction = 'delete';
+      remove.textContent = 'Hapus';
+
+      li.append(input, save, remove);
+      fragment.append(li);
+    });
+
+    list.replaceChildren(fragment);
+  };
+
+  const showLookupError = (kind, message) => {
+    const { error } = lookupNodes(kind);
+    if (!error) return;
+    error.textContent = String(message ?? '');
+    error.classList.toggle('hidden', !message);
+  };
+
+  const setLookupBusy = (kind, busy) => {
+    const { list, input, add } = lookupNodes(kind);
+    if (input) input.disabled = busy;
+    if (add) add.disabled = busy;
+    list?.querySelectorAll('input, button').forEach((node) => {
+      node.disabled = busy;
+    });
+  };
+
+  const setTaxonomyAvailable = (available) => {
+    if (els.katalogNote) {
+      els.katalogNote.textContent = available
+        ? ''
+        : 'Tabel kategori dan kurir belum ada. Jalankan supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql, lalu muat ulang.';
+      els.katalogNote.classList.toggle('hidden', available);
+    }
+    ['categories', 'couriers'].forEach((kind) => {
+      const { input, add, list } = lookupNodes(kind);
+      if (input) input.disabled = !available;
+      if (add) add.disabled = !available;
+      list?.querySelectorAll('input, button').forEach((node) => {
+        node.disabled = !available;
+      });
+    });
+  };
+
+  /* ------------------------------------------------------- tracking dialog */
+  const showTrackingError = (message) => {
+    if (!els.trackingError) return;
+    els.trackingError.textContent = String(message ?? '');
+    els.trackingError.classList.toggle('hidden', !message);
+  };
+
+  const setTrackingBusy = (busy) => {
+    if (els.trackingSave) els.trackingSave.disabled = busy;
+    if (els.trackingNumber) els.trackingNumber.disabled = busy;
+    if (els.trackingUrl) els.trackingUrl.disabled = busy;
+    if (els.trackingCancel) els.trackingCancel.disabled = busy;
+    els.trackingSpinner?.classList.toggle('hidden', !busy);
+    if (els.trackingSaveLabel) els.trackingSaveLabel.textContent = busy ? 'Menyimpan…' : 'Simpan & kirim';
+  };
+
+  const openTrackingDialog = (order) => {
+    if (!els.trackingDialog?.showModal) return false;
+    if (els.trackingOrderCode) els.trackingOrderCode.textContent = String(order?.order_code ?? '');
+    if (els.trackingNumber) els.trackingNumber.value = String(order?.tracking_number ?? '');
+    if (els.trackingUrl) els.trackingUrl.value = String(order?.tracking_url ?? '');
+    showTrackingError('');
+    setTrackingBusy(false);
+    els.trackingDialog.showModal();
+    window.setTimeout(() => els.trackingNumber?.focus(), 40);
+    return true;
+  };
+
+  const closeTrackingDialog = () => {
+    els.trackingDialog?.close?.();
+  };
+
+  const trackingValues = () => ({
+    tracking_number: String(els.trackingNumber?.value ?? '').trim(),
+    tracking_url: String(els.trackingUrl?.value ?? '').trim(),
+  });
+
   return {
     els,
     cacheElements,
@@ -1217,6 +1601,20 @@ const AdminUI = (() => {
     setProductBusy,
     renderProducts,
     renderOrders,
+    buildContactLink,
+    renderTemplates,
+    renderTokens,
+    setTemplatesAvailable,
+    showTemplatesError,
+    renderLookupList,
+    showLookupError,
+    setLookupBusy,
+    setTaxonomyAvailable,
+    openTrackingDialog,
+    closeTrackingDialog,
+    trackingValues,
+    setTrackingBusy,
+    showTrackingError,
     renderCourierFilterOptions,
     renderOrderSortOptions,
     renderOrderFilterOptions,
@@ -1280,6 +1678,7 @@ const AdminApp = (() => {
     if (code === '23503') {
       return 'Produk sudah dipakai di pesanan sehingga tidak bisa dihapus. Set kuotanya ke 0 agar hilang dari toko.';
     }
+    if (code === '23505') return 'Nama itu sudah ada. Pakai nama lain.';
     if (code === '23514') return 'Data ditolak aturan database. Periksa kembali isian (harga/kuota tidak boleh negatif).';
     if (code === '42501' || /permission denied|row-level security/i.test(message)) {
       return 'Akses ditolak. Sesi admin mungkin sudah berakhir — masuk ulang.';
@@ -1301,12 +1700,18 @@ const AdminApp = (() => {
 
   /* ------------------------------------------------------------------ data */
   const loadAll = async () => {
-    const [tripResult, productsResult, ordersResult, tripsResult] = await Promise.allSettled([
+    // The capability probe runs alongside the reads so the first paint already
+    // knows whether this database can store Disiapkan, tracking and templates.
+    const [probe, tripResult, productsResult, ordersResult, tripsResult] = await Promise.allSettled([
+      AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts(),
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
       AdminApi.fetchTrips(),
     ]);
+    const features = probe.status === 'fulfilled'
+      ? probe.value
+      : { tracking: false, templates: false, taxonomy: false };
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const orders =
@@ -1332,6 +1737,27 @@ const AdminApp = (() => {
     AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
+
+    // The probe may have withdrawn Disiapkan from the menus, so repaint them.
+    AdminUI.renderOrderFilterOptions();
+    AdminUI.setTemplatesAvailable(features.templates);
+    AdminUI.setTaxonomyAvailable(features.taxonomy);
+
+    if (features.templates) {
+      try {
+        AdminStore.set({ messageTemplates: await AdminApi.fetchMessageTemplates() });
+      } catch (error) {
+        console.warn('[Admin] message_templates unreadable', error);
+      }
+    }
+    AdminUI.renderTemplates(AdminStore.get().messageTemplates);
+
+    if (features.taxonomy) {
+      await refreshLookups();
+    } else {
+      AdminUI.renderLookupList('categories', []);
+      AdminUI.renderLookupList('couriers', []);
+    }
 
     AdminUI.showOrdersError(
       ordersResult.status === 'rejected' ? mapDbError(ordersResult.reason) : ''
@@ -1446,6 +1872,20 @@ const AdminApp = (() => {
     });
   };
 
+  /** Keeps a row's resi line in step without refetching the page. */
+  const applyTrackingLocally = (orderId, result) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          tracking_number: result?.tracking_number ?? order.tracking_number,
+          tracking_url: result?.tracking_url ?? order.tracking_url,
+        }
+        : order
+    ));
+    AdminStore.set({ orders });
+  };
+
   /* ------------------------------------------------------------------ auth */
   /**
    * Fails closed. An unreachable or missing is_admin() is "not an admin", never
@@ -1534,6 +1974,7 @@ const AdminApp = (() => {
     AdminUI.renderCourierFilterOptions();
     AdminUI.renderOrderSortOptions();
     AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
+    AdminUI.renderTokens();
     AdminUI.selectTab('trip');
     bindEvents();
     AdminStore.subscribe(render);
@@ -1941,8 +2382,26 @@ const AdminApp = (() => {
   };
 
   /** @returns {Promise<boolean>} true when the database accepted the change. */
-  const applyStatus = async (orderId, status, control) => {
+  /** Remembers which row asked for the tracking dialog. */
+  const trackingRequest = { orderId: '', control: null };
+
+  const applyStatus = async (orderId, status, control, tracking = null) => {
     if (!orderId || !status) return false;
+
+    // Dikirim without a resi is the one transition the database refuses, so ask
+    // before writing instead of letting the RPC answer with an error.
+    if (status === 'SHIPPED' && !tracking) {
+      const order = AdminStore.get().orders.find((item) => item.id === orderId);
+      if (!AdminApi.supportsTracking()) {
+        AdminUI.showToast('Fitur resi belum ada. Jalankan migration 0.15.0 dulu.', 'error');
+        return false;
+      }
+      trackingRequest.orderId = orderId;
+      trackingRequest.control = control ?? null;
+      AdminUI.openTrackingDialog(order);
+      return false;
+    }
+
     if (control) control.disabled = true;
 
     const order = AdminStore.get().orders.find((item) => item.id === orderId);
@@ -1951,12 +2410,15 @@ const AdminApp = (() => {
     const releasesStock = previous !== 'CANCELLED' && status === 'CANCELLED';
 
     try {
-      const result = await AdminApi.setOrderStatus(orderId, status);
+      const result = await AdminApi.setOrderStatus(orderId, status, tracking ?? {});
       const nextStatusValue = result?.status ?? status;
       applyStatusLocally(orderId, nextStatusValue);
+      if (result?.tracking_number || result?.tracking_url) applyTrackingLocally(orderId, result);
 
       if (result?.changed === false) {
         AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
+      } else if (previous === 'SHIPPED' && nextStatusValue === 'SHIPPED') {
+        AdminUI.showToast('Data resi diperbarui.', 'success');
       } else {
         const note = releasesStock ? ' Stok sudah dikembalikan.' : '';
         AdminUI.showToast(`Status diubah ke "${statusLabel(nextStatusValue, scheme)}".${note}`, 'success');
@@ -1991,6 +2453,200 @@ const AdminApp = (() => {
   };
 
   /* --------------------------------------------------------------- events */
+  /* ------------------------------------------------- templates + catalogue */
+  const saveTemplates = async () => {
+    if (!AdminApi.supportsTemplates()) return;
+    const areas = Array.from(els.templatesList?.querySelectorAll('[data-template]') ?? []);
+    const overrides = {};
+
+    for (const area of areas) {
+      const body = String(area.value ?? '').trim();
+      const template = findMessageTemplate(area.dataset.template);
+      if (body.length > MESSAGE_TEMPLATE_MAX) {
+        AdminUI.showTemplatesError(`Template "${template?.label ?? ''}" maksimal ${MESSAGE_TEMPLATE_MAX} karakter.`);
+        return;
+      }
+      // Blank means "use the default", so it is stored as no override at all.
+      if (body) overrides[area.dataset.template] = body;
+    }
+
+    AdminUI.showTemplatesError('');
+    if (els.templatesSave) els.templatesSave.disabled = true;
+    if (els.templatesSaveLabel) els.templatesSaveLabel.textContent = 'Menyimpan…';
+
+    try {
+      await AdminApi.saveMessageTemplates(overrides);
+      AdminStore.set({ messageTemplates: overrides });
+      AdminUI.showToast('Template pesan disimpan.', 'success');
+    } catch (error) {
+      console.error('[Admin] saveMessageTemplates failed', error);
+      AdminUI.showTemplatesError(mapDbError(error));
+    } finally {
+      if (els.templatesSave) els.templatesSave.disabled = false;
+      if (els.templatesSaveLabel) els.templatesSaveLabel.textContent = 'Simpan template';
+    }
+  };
+
+  const lookupLabel = (kind) => (kind === 'categories' ? 'Kategori' : 'Kurir');
+
+  const refreshLookups = async () => {
+    const [categories, couriers] = await Promise.allSettled([
+      AdminApi.fetchLookupRows('categories'),
+      AdminApi.fetchLookupRows('couriers'),
+    ]);
+    const next = {
+      categories: categories.status === 'fulfilled' ? categories.value : AdminStore.get().lookups.categories,
+      couriers: couriers.status === 'fulfilled' ? couriers.value : AdminStore.get().lookups.couriers,
+    };
+
+    AdminStore.set({ lookups: next });
+    AdminUI.renderLookupList('categories', next.categories);
+    AdminUI.renderLookupList('couriers', next.couriers);
+    AdminUI.renderCategoryOptions();
+    AdminUI.renderCourierFilterOptions();
+  };
+
+  const lookupInput = (kind) => (kind === 'categories' ? els.categoryNew : els.courierNew);
+
+  const addLookup = async (kind) => {
+    const input = lookupInput(kind);
+    const name = String(input?.value ?? '').trim();
+    if (name.length < 1 || name.length > 40) {
+      AdminUI.showLookupError(kind, `Nama ${lookupLabel(kind).toLowerCase()} harus 1-40 karakter.`);
+      return;
+    }
+
+    AdminUI.showLookupError(kind, '');
+    AdminUI.setLookupBusy(kind, true);
+    try {
+      await AdminApi.createLookupRow(kind, name);
+      if (input) input.value = '';
+      await refreshLookups();
+      AdminUI.showToast(`${lookupLabel(kind)} "${name}" ditambahkan.`, 'success');
+    } catch (error) {
+      console.error('[Admin] createLookupRow failed', error);
+      AdminUI.showLookupError(kind, error?.code === '23505'
+        ? 'Nama itu sudah ada. Pakai nama lain.'
+        : mapDbError(error));
+    } finally {
+      AdminUI.setLookupBusy(kind, false);
+    }
+  };
+
+  const renameLookup = async (kind, row) => {
+    const id = row?.dataset.lookupId ?? '';
+    const name = String(row?.querySelector('[data-lookup-name]')?.value ?? '').trim();
+    if (!id) return;
+    if (name.length < 1 || name.length > 40) {
+      AdminUI.showLookupError(kind, `Nama ${lookupLabel(kind).toLowerCase()} harus 1-40 karakter.`);
+      return;
+    }
+
+    AdminUI.showLookupError(kind, '');
+    AdminUI.setLookupBusy(kind, true);
+    try {
+      // The foreign key is ON UPDATE CASCADE, so products and old orders follow.
+      await AdminApi.renameLookupRow(kind, id, name);
+      await refreshLookups();
+      AdminUI.showToast(`${lookupLabel(kind)} diubah menjadi "${name}".`, 'success');
+    } catch (error) {
+      console.error('[Admin] renameLookupRow failed', error);
+      AdminUI.showLookupError(kind, error?.code === '23505'
+        ? 'Nama itu sudah ada. Pakai nama lain.'
+        : mapDbError(error));
+    } finally {
+      AdminUI.setLookupBusy(kind, false);
+    }
+  };
+
+  const deleteLookup = async (kind, row, button) => {
+    const id = row?.dataset.lookupId ?? '';
+    if (!id) return;
+    if (button?.dataset.armed !== '1') {
+      if (!button) return;
+      button.dataset.armed = '1';
+      button.textContent = 'Yakin?';
+      window.setTimeout(() => {
+        if (button.isConnected) {
+          button.dataset.armed = '';
+          button.textContent = 'Hapus';
+        }
+      }, 4000);
+      return;
+    }
+
+    AdminUI.showLookupError(kind, '');
+    AdminUI.setLookupBusy(kind, true);
+    try {
+      await AdminApi.deleteLookupRow(kind, id);
+      await refreshLookups();
+      AdminUI.showToast(`${lookupLabel(kind)} dihapus.`, 'success');
+    } catch (error) {
+      console.error('[Admin] deleteLookupRow failed', error);
+      AdminUI.showLookupError(kind, error?.code === '23503'
+        ? `${lookupLabel(kind)} ini masih dipakai. Ganti dulu data yang memakainya.`
+        : mapDbError(error));
+    } finally {
+      AdminUI.setLookupBusy(kind, false);
+    }
+  };
+
+  /* ------------------------------------------------------- order messaging */
+  const openMessage = (picker) => {
+    const templateId = String(picker.value ?? '');
+    picker.value = '';
+    if (!templateId) return;
+
+    const orderId = picker.closest('[data-id]')?.dataset.id;
+    const order = AdminStore.get().orders.find((item) => item.id === orderId);
+    const digits = normalizePhoneId(order?.customer_wa);
+    if (!order || !digits) return;
+
+    // A real anchor click keeps this inside the user gesture, so no popup blocker.
+    const link = document.createElement('a');
+    link.href = AdminUI.buildContactLink(order, digits, templateId);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.click();
+  };
+
+  const submitTracking = async (event) => {
+    event.preventDefault();
+    if (!trackingRequest.orderId) return;
+
+    const values = AdminUI.trackingValues();
+    const resi = normalizeTrackingNumber(values.tracking_number);
+    const url = String(values.tracking_url ?? '').trim();
+
+    if (!resi && !url) {
+      AdminUI.showTrackingError('Isi nomor resi atau link tracking dulu.');
+      els.trackingNumber?.focus();
+      return;
+    }
+    if (!isValidTrackingUrl(url)) {
+      AdminUI.showTrackingError('Link tracking harus diawali http:// atau https://.');
+      els.trackingUrl?.focus();
+      return;
+    }
+
+    AdminUI.showTrackingError('');
+    AdminUI.setTrackingBusy(true);
+
+    const orderId = trackingRequest.orderId;
+    const control = trackingRequest.control;
+    const ok = await applyStatus(orderId, 'SHIPPED', control, {
+      tracking_number: resi ?? '',
+      tracking_url: url,
+    });
+
+    AdminUI.setTrackingBusy(false);
+    if (ok) {
+      AdminUI.closeTrackingDialog();
+      trackingRequest.orderId = '';
+      trackingRequest.control = null;
+    }
+  };
+
   const bindEvents = () => {
     els.loginForm?.addEventListener('submit', handleLogin);
     els.loginForm?.addEventListener('input', () => AdminUI.showLoginError(''));
@@ -2033,6 +2689,12 @@ const AdminApp = (() => {
     // meant one stray keypress moved a live order. The select only stages a
     // choice now; the row's action button is the only thing that writes.
     els.ordersBody?.addEventListener('change', (event) => {
+      const picker = event.target.closest('[data-message]');
+      if (picker) {
+        openMessage(picker);
+        return;
+      }
+
       const select = event.target.closest('[data-status]');
       if (!select) return;
       const row = select.closest('[data-id]');
@@ -2042,6 +2704,17 @@ const AdminApp = (() => {
     });
 
     els.ordersBody?.addEventListener('click', (event) => {
+      const trackingButton = event.target.closest('[data-tracking]');
+      if (trackingButton) {
+        const orderId = trackingButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        trackingRequest.orderId = orderId;
+        trackingRequest.control = null;
+        AdminUI.openTrackingDialog(order);
+        return;
+      }
+
       const button = event.target.closest('[data-next]');
       if (!button || button.disabled) return;
       const orderId = button.closest('[data-id]')?.dataset.id;
@@ -2072,6 +2745,35 @@ const AdminApp = (() => {
     });
     els.ordersPrev?.addEventListener('click', () => goToOrdersPage(-1));
     els.ordersNext?.addEventListener('click', () => goToOrdersPage(1));
+
+    els.templatesSave?.addEventListener('click', saveTemplates);
+
+    els.categoryForm?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      addLookup('categories');
+    });
+    els.courierForm?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      addLookup('couriers');
+    });
+    [['categories', els.categoryList], ['couriers', els.courierList]].forEach(([kind, list]) => {
+      list?.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-lookup-action]');
+        if (!button) return;
+        const row = button.closest('[data-lookup-id]');
+        if (!row) return;
+        if (button.dataset.lookupAction === 'rename') renameLookup(kind, row);
+        else deleteLookup(kind, row, button);
+      });
+    });
+
+    els.trackingForm?.addEventListener('submit', submitTracking);
+    els.trackingCancel?.addEventListener('click', () => AdminUI.closeTrackingDialog());
+    // Esc closes the dialog without writing: forget which row asked.
+    els.trackingDialog?.addEventListener('cancel', () => {
+      trackingRequest.orderId = '';
+      trackingRequest.control = null;
+    });
   };
 
   return { boot };

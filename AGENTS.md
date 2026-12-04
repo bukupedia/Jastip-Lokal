@@ -128,8 +128,16 @@ the `PRODUCT_COLUMNS` / storefront select list, so **run the schema migration
 before deploying frontend code that selects it** — otherwise PostgREST answers
 `42703` and the storefront shows its catalogue error.
 
-`orders.status` is one of `PENDING_DP | DP_PAID | PURCHASED | SHIPPED | COMPLETED | CANCELLED`
+`orders.status` is one of
+`PENDING_DP | DP_PAID | PURCHASED | DISIAPKAN | SHIPPED | COMPLETED | CANCELLED`
 (enforced by `orders_status_chk` — add a migration before using new values).
+`DISIAPKAN` (0.15.0) sits between `PURCHASED` and `SHIPPED`; the panel only
+offers it when the 0.15.0 probe passes, because an un-migrated CHECK rejects it.
+
+`orders.tracking_number` / `tracking_url` (0.15.0) are nullable, but
+`apply_order_status()` refuses to move an order to `SHIPPED` unless one of them
+is set — supplied now or already on the row. The URL must be `http(s)`, which is
+also re-checked in `cek.js` before it becomes an `href`.
 
 `orders` keeps the invariant `dp_amount + remaining_amount = total_amount`
 (`orders_amount_sum_chk`).
@@ -241,10 +249,12 @@ dp_percentage, remaining_amount, payment_scheme, status }`.
 Client-supplied prices are ignored. Duplicate `product_id` in one payload is
 rejected — merge quantities in the cart before submitting.
 
-`courier` is free text, not an enum: the RPC only checks 2-60 characters, which
-is why `'JNE REG'` above is legal. The checkout menu lives in `COURIERS`
-(`js/config.js`) and `COURIER_DEFAULT` picks the preselected one — adding a
-courier is a frontend edit, and no migration is involved.
+`courier` is stored as text: the RPC only checks 2-60 characters, which is why a
+legacy `'JNE REG'` is legal. From 0.15.0 the menu is the `public.couriers` table
+(admin-editable) with `COURIERS` in `js/config.js` as the fallback for an
+un-migrated or empty table; `COURIER_DEFAULT` still picks the preselected one.
+`orders.courier` references that table by name when every stored label matches
+(`on update cascade`), so a rename keeps old orders inside their filter.
 
 ### Payment options are fixed (0.9.0)
 
@@ -399,8 +409,9 @@ Run these in order, and all of them are safe to re-run:
 2. the deltas in `supabase/migrations/` the project has not seen yet (today:
    `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`,
    `0.12.0-trip-quotas.sql`, `0.13.0-footer-tagline.sql`,
-   `0.14.0-default-payment-scheme.sql`) — an existing project needs these even
-   though `schema.sql` already contains their objects
+   `0.14.0-default-payment-scheme.sql`,
+   `0.15.0-disiapkan-tracking-templates-taxonomy.sql`) — an existing project
+   needs these even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -712,6 +723,23 @@ panel was concerned.
 - Filtering and sorting are separate concerns: the courier choice narrows the
   result set (and feeds the `(difilter)` summary in `renderOrders()`), the sort
   only reorders it.
+- WhatsApp wording is data. `MESSAGE_TEMPLATES` in `js/config.js` holds the
+  defaults and the ids; the admin's edits live in
+  `trip_settings.message_templates` as overrides only, so a blank textarea means
+  "use the default" and a new template needs no migration.
+  `renderMessageTemplate()` does plain `{{token}}` substitution — no eval, and it
+  never touches `innerHTML`; the result only ever reaches a textarea or an
+  `encodeURIComponent`'d wa.me URL. An unknown token is left visible on purpose,
+  so a typo shows up in the panel instead of vanishing from the message.
+- The 0.15.0 probe (`probeFeatures()`) decides what the panel may offer. When it
+  fails, the status menu drops `DISIAPKAN`, the Pesan and Katalog tabs explain
+  which file to run, and `setOrderStatus()` keeps sending the two-argument RPC
+  call — sending four would answer `PGRST202` and break every status change, not
+  only Dikirim.
+- Categories and couriers are edited in the Katalog tab. Renames go through the
+  name (foreign key `on update cascade`), so products and old orders follow;
+  deletes are refused while something still uses the row (`23503`), and the
+  panel says so instead of showing a raw Postgres error.
 - The term passes through `sanitizeFilterTerm()` (`config.js`). PostgREST's
   `or()` is a comma-separated mini-language: a comma, paren or quote typed into
   the box would shift the filter or 400 the request, and `* % _` are ILIKE

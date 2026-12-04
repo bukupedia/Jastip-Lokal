@@ -11,6 +11,36 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **`Disiapkan` status.** Between `Barang Dibeli` and `Dikirim`, so the buyer
+  learns the parcel is being packed before it leaves. It is a new value in
+  `orders.status` and `order_events`, in `ORDER_STATUS_FLOW` / `STEP_FLOW`, in
+  the panel's status menu and in the `cek.html` trail. An un-migrated database
+  keeps the old menu: the panel probes for the 0.15.0 columns before offering it.
+
+- **Tracking on `Dikirim`.** Moving an order to `Dikirim` now asks for a nomor
+  resi or a link tracking (one of the two, enforced by
+  `apply_order_status()` as well as by the dialog). The resi and link travel in
+  the WhatsApp message, appear on `cek.html` so the buyer can follow the parcel
+  without asking, and can be corrected later from the row's `Isi resi` button.
+  The link must be `http(s)` — checked on write and again before it becomes an
+  `href`, so a stored `javascript:` URL cannot run.
+
+- **Editable WhatsApp templates.** The Pesan tab edits the nine messages the
+  flow sends (confirmation, payment reminder, payment received, purchased,
+  preparing, shipped + resi, remaining balance, completed, cancelled). Defaults
+  live in `js/config.js`; only the admin's overrides are stored in
+  `trip_settings.message_templates`, so a blank box restores the default. The
+  row's WhatsApp button uses the template that matches the status, and a
+  `Pesan lain…` picker reaches the rest.
+
+- **Editable categories and couriers.** The Katalog tab adds, renames and
+  deletes both lists. They moved from `js/config.js` into `public.categories`
+  and `public.couriers` (public read, admin write), seeded with the values the
+  site shipped with. `products.category` is now a foreign key to the category
+  name (`on update cascade`), so a rename follows into the catalogue, and a row
+  still in use cannot be deleted. The storefront and the panel read the tables
+  and fall back to the built-in lists when they are missing or empty.
+
 - The orders tab filters by courier, next to Trip: "Semua kurir" plus the six
   labels from `COURIERS`, matched with `eq('courier', …)` so the count matches
   what the choice says. It is a filter, not a sort — the summary reads

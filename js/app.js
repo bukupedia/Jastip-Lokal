@@ -134,7 +134,33 @@ const ApiService = (() => {
     return data;
   };
 
-  return { getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder, OrderError };
+  /**
+   * Categories and couriers live in their own tables from 0.15.0. Both are
+   * optional to the page: an un-migrated project (PGRST205 / 42P01) or an empty
+   * list falls back to the built-in menu in js/config.js, so the storefront
+   * never renders an empty filter bar or an empty courier select.
+   * @param {'categories'|'couriers'} table
+   * @param {ReadonlyArray<{value: string, label: string}>} fallback
+   */
+  const fetchLookupList = async (table, fallback) => {
+    const { data, error } = await getClient().from(table).select('name').order('name');
+    if (error) {
+      console.warn(`[ApiService] ${table} unavailable, using the built-in list`, error);
+      return fallback;
+    }
+    const names = (Array.isArray(data) ? data : [])
+      .map((row) => String(row?.name ?? '').trim())
+      .filter(Boolean);
+    return names.length > 0 ? names.map((name) => ({ value: name, label: name })) : fallback;
+  };
+
+  const fetchCategories = () => fetchLookupList('categories', CATEGORIES.slice(1));
+  const fetchCouriers = () => fetchLookupList('couriers', COURIERS);
+
+  return {
+    getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder,
+    fetchCategories, fetchCouriers, OrderError,
+  };
 })();
 
 /* ==========================================================================
@@ -142,7 +168,6 @@ const ApiService = (() => {
  * ==========================================================================*/
 const Store = (() => {
   const listeners = new Set();
-  const VALID_CATEGORIES = new Set(CATEGORIES.map((item) => item.value));
 
   /** Free text is stored as a plain string and rendered with textContent. */
   const cleanNotes = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -152,6 +177,10 @@ const Store = (() => {
     errorMessage: '',
     trip: null,
     products: [],
+    // Seeded from js/config.js so the first paint has a filter bar, replaced by
+    // the database lists once load() returns.
+    categories: CATEGORIES,
+    couriers: COURIERS,
     category: 'all',
     search: '',
     cart: readCart(),
@@ -211,7 +240,7 @@ const Store = (() => {
   const getState = () => state;
 
   const setCategory = (category) => {
-    if (!VALID_CATEGORIES.has(category) || category === state.category) return;
+    if (!state.categories.some((item) => item.value === category) || category === state.category) return;
     setState({ category });
   };
 
@@ -543,7 +572,7 @@ const UI = (() => {
     if (!container) return;
 
     const fragment = document.createDocumentFragment();
-    CATEGORIES.forEach(({ value, label }) => {
+    Store.getState().categories.forEach(({ value, label }) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'chip';
@@ -697,11 +726,17 @@ const UI = (() => {
     return target;
   };
 
-  /** Filled once; the option list never changes at runtime. */
+  /**
+   * Re-filled after load() so the database list replaces the built-in one. The
+   * buyer's current choice is kept when it still exists, otherwise the default
+   * courier is selected.
+   */
   const fillCouriers = () => {
-    if (!els.coCourier || els.coCourier.options.length > 0) return;
+    if (!els.coCourier) return;
+    const list = Store.getState().couriers;
+    const previous = els.coCourier.value;
     els.coCourier.replaceChildren(
-      ...COURIERS.map((courier) => {
+      ...list.map((courier) => {
         const option = document.createElement('option');
         option.value = courier.value;
         option.textContent = courier.label;
@@ -709,6 +744,7 @@ const UI = (() => {
         return option;
       })
     );
+    if (list.some((courier) => courier.value === previous)) els.coCourier.value = previous;
   };
 
   const buildCartLine = (line) => {
@@ -1122,10 +1158,23 @@ const App = (() => {
       console.warn('[App] release_expired_orders failed', error);
     }
 
-    const [tripResult, productsResult] = await Promise.allSettled([
+    const [tripResult, productsResult, categoriesResult, couriersResult] = await Promise.allSettled([
       ApiService.fetchTripSettings(),
       ApiService.fetchProducts(),
+      ApiService.fetchCategories(),
+      ApiService.fetchCouriers(),
     ]);
+
+    // The two lists are presentation only: a failed request keeps the built-in
+    // menu rather than blocking the catalogue.
+    Store.setState({
+      categories: categoriesResult.status === 'fulfilled'
+        ? [{ value: 'all', label: 'Semua' }, ...categoriesResult.value]
+        : CATEGORIES,
+      couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
+    });
+    UI.renderCategories();
+    UI.fillCouriers();
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
@@ -1216,7 +1265,7 @@ const App = (() => {
     if (address.length < 10 || address.length > 400) {
       return { ok: false, message: 'Alamat pengiriman harus 10-400 karakter.', focus: 'co-address' };
     }
-    if (!COURIERS.some((option) => option.value === courier)) {
+    if (!Store.getState().couriers.some((option) => option.value === courier)) {
       return { ok: false, message: 'Pilih kurir pengiriman.', focus: 'co-courier' };
     }
 

@@ -187,6 +187,12 @@
           <i class="fa-solid fa-receipt mr-1.5" aria-hidden="true"></i> Pesanan
           <span id="orders-count" class="ml-1.5 hidden rounded-full bg-brand-600 px-1.5 py-0.5 text-[10px] font-bold text-white"></span>
         </button>
+        <button id="tab-pesan" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-pesan" data-tab="pesan">
+          <i class="fa-brands fa-whatsapp mr-1.5" aria-hidden="true"></i> Pesan
+        </button>
+        <button id="tab-katalog" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-katalog" data-tab="katalog">
+          <i class="fa-solid fa-tags mr-1.5" aria-hidden="true"></i> Katalog
+        </button>
       </div>
 
       <main id="admin-main" class="mt-5">
@@ -481,6 +487,72 @@
             </div>
           </div>
         </section>
+
+        <!-- ---------------- PESAN ---------------- -->
+        <section id="panel-pesan" role="tabpanel" aria-labelledby="tab-pesan" class="hidden space-y-5">
+          <div class="card p-5 sm:p-6">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="text-base font-extrabold text-slate-900">Template pesan WhatsApp</h2>
+                <p class="mt-0.5 max-w-2xl text-xs leading-relaxed text-slate-500">
+                  Pesan yang dikirim dari tombol WhatsApp di tab Pesanan. Kosongkan sebuah template untuk
+                  memakai kata-kata bawaan.
+                </p>
+              </div>
+              <button id="templates-save" type="button" class="btn-primary">
+                <i class="fa-solid fa-floppy-disk mr-1.5" aria-hidden="true"></i>
+                <span id="templates-save-label">Simpan template</span>
+              </button>
+            </div>
+
+            <p id="templates-note" class="mt-3 hidden rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"></p>
+            <p id="templates-error" class="mt-3 hidden text-xs font-semibold text-red-600" role="alert"></p>
+
+            <div id="templates-list" class="mt-4 space-y-3"></div>
+
+            <details class="mt-4 rounded-xl bg-slate-50 p-4">
+              <summary class="cursor-pointer text-xs font-bold text-slate-700">Placeholder yang bisa dipakai</summary>
+              <ul id="templates-tokens" class="mt-2 grid gap-1 text-[11px] text-slate-600 sm:grid-cols-2"></ul>
+            </details>
+          </div>
+        </section>
+
+        <!-- ---------------- KATALOG ---------------- -->
+        <section id="panel-katalog" role="tabpanel" aria-labelledby="tab-katalog" class="hidden space-y-5">
+          <p id="katalog-note" class="hidden rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"></p>
+
+          <div class="card p-5 sm:p-6">
+            <h2 class="text-base font-extrabold text-slate-900">Kategori produk</h2>
+            <p class="mt-0.5 text-xs text-slate-500">Dipakai di filter toko dan di form produk.</p>
+            <form id="category-form" class="mt-3 flex flex-wrap items-end gap-2" novalidate>
+              <div class="min-w-[12rem] flex-1">
+                <label class="label" for="category-new">Kategori baru</label>
+                <input id="category-new" type="text" maxlength="40" class="field" placeholder="Contoh: Minuman" />
+              </div>
+              <button id="category-add" type="submit" class="btn-ghost">
+                <i class="fa-solid fa-plus mr-1" aria-hidden="true"></i> Tambah
+              </button>
+            </form>
+            <p id="category-error" class="mt-2 hidden text-xs font-semibold text-red-600" role="alert"></p>
+            <ul id="category-list" class="mt-3 divide-y divide-slate-100"></ul>
+          </div>
+
+          <div class="card p-5 sm:p-6">
+            <h2 class="text-base font-extrabold text-slate-900">Kurir pengiriman</h2>
+            <p class="mt-0.5 text-xs text-slate-500">Pilihan kurir di checkout dan filter pesanan.</p>
+            <form id="courier-form" class="mt-3 flex flex-wrap items-end gap-2" novalidate>
+              <div class="min-w-[12rem] flex-1">
+                <label class="label" for="courier-new">Kurir baru</label>
+                <input id="courier-new" type="text" maxlength="40" class="field" placeholder="Contoh: SiCepat" />
+              </div>
+              <button id="courier-add" type="submit" class="btn-ghost">
+                <i class="fa-solid fa-plus mr-1" aria-hidden="true"></i> Tambah
+              </button>
+            </form>
+            <p id="courier-error" class="mt-2 hidden text-xs font-semibold text-red-600" role="alert"></p>
+            <ul id="courier-list" class="mt-3 divide-y divide-slate-100"></ul>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -542,9 +614,49 @@
         <a data-contact class="btn-wa px-3 py-1.5 text-xs" target="_blank" rel="noopener noreferrer">
           <i class="fa-brands fa-whatsapp" aria-hidden="true"></i> Hubungi
         </a>
+        <select data-message aria-label="Kirim pesan lain" class="mt-1.5 w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600">
+          <option value="">Pesan lain…</option>
+        </select>
+        <p data-tracking-line class="mt-1.5 hidden break-all text-[11px] leading-snug text-slate-500"></p>
+        <button type="button" data-tracking class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+          <i class="fa-solid fa-truck-fast mr-1" aria-hidden="true"></i> Isi resi
+        </button>
       </td>
     </tr>
   </template>
+
+  <!-- ===================== DIALOGS ===================== -->
+  <dialog id="tracking-dialog" class="w-[min(28rem,92vw)] rounded-2xl p-0 backdrop:bg-slate-900/40">
+    <form id="tracking-form" class="p-5" novalidate>
+      <h2 class="text-base font-extrabold text-slate-900">Kirim pesanan</h2>
+      <p class="mt-1 text-xs leading-relaxed text-slate-500">
+        Status <strong>Dikirim</strong> butuh nomor resi atau link tracking, supaya pembeli bisa melacak sendiri.
+        Pesanan <span id="tracking-order-code" class="font-mono font-semibold text-slate-700"></span>
+      </p>
+
+      <div class="mt-4 space-y-3">
+        <div>
+          <label class="label" for="tracking-number">Nomor resi</label>
+          <input id="tracking-number" type="text" maxlength="60" class="field font-mono" placeholder="Contoh: JNE1234567890" />
+        </div>
+        <div>
+          <label class="label" for="tracking-url">Link tracking (opsional)</label>
+          <input id="tracking-url" type="url" maxlength="300" class="field" placeholder="https://..." />
+          <p class="mt-1 text-[11px] text-slate-500">Harus diawali http:// atau https://.</p>
+        </div>
+      </div>
+
+      <p id="tracking-error" class="mt-3 hidden text-xs font-semibold text-red-600" role="alert"></p>
+
+      <div class="mt-5 flex items-center justify-end gap-2">
+        <button id="tracking-cancel" type="button" class="btn-ghost">Batal</button>
+        <button id="tracking-save" type="submit" class="btn-primary">
+          <i id="tracking-spinner" class="fa-solid fa-circle-notch fa-spin mr-1.5 hidden" aria-hidden="true"></i>
+          <span id="tracking-save-label">Simpan & kirim</span>
+        </button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- ===================== SCRIPTS ===================== -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>

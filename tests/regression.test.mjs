@@ -45,14 +45,19 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
   calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy,
   msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
   sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
+  ORDER_STATUS_SHORT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
+  renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
+  normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
 } = configCtx.__c;
+
+const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -408,12 +413,14 @@ check('the lookup payload carries no customer PII', () => {
   }
 });
 
-check('the migration and schema.sql define the same function', () => {
+check('the newest migration and schema.sql define the same function', () => {
+  // 0.15.0 redefined lookup_order (tracking fields), so that delta — not the
+  // 0.10.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    read('supabase/migrations/0.10.0-order-lookup.sql'),
+    read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql'),
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing the 0.10.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.15.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -453,7 +460,7 @@ check('the storefront points at the lookup page', () => {
   assert.ok(/href="cek\.html"/.test(html), 'the header or footer needs a way in');
   assert.ok(/id="success-track"/.test(html), 'the success screen is where the code is shown');
   assert.ok(/successTrack/.test(appSrc), 'the success link must carry the order code');
-  assert.ok(/searchParams\.set\('kode'/.test(blockAt(adminSrc, 'const buildContactLink = (order, digits) =>')), 
+  assert.ok(/searchParams\.set\('kode'/.test(blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) =>')), 
     'the admin WhatsApp message should link to the page');
 });
 
@@ -554,7 +561,7 @@ check('the courier filter narrows the query', () => {
 
   // The menu comes from COURIERS, so it cannot offer a label the shop never writes.
   const builder = blockAt(adminSrc, 'const renderCourierFilterOptions = () => {');
-  assert.ok(/COURIERS\.forEach/.test(builder), 'the options must come from COURIERS');
+  assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
   const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
@@ -1038,6 +1045,220 @@ check('the products table says Jastip fee', () => {
   const heads = [...productsTable.querySelectorAll('thead th')].map((th) => th.textContent.trim());
   assert.ok(heads.includes('Jastip fee'), `headers: ${heads.join(' | ')}`);
   assert.ok(!heads.includes('Jastip'));
+});
+
+/* ==========================================================================
+ * 0.15.0 — Disiapkan, tracking, WhatsApp templates, editable catalogue
+ * ==========================================================================*/
+section('disiapkan status');
+
+check('Disiapkan sits between Dibeli and Dikirim, in every list that names it', () => {
+  const flow = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED'];
+  // The arrays sit on one or two lines, so read the literal rather than a block.
+  const statuses = (src, name) => {
+    const match = new RegExp(`const ${name} = Object\\.freeze\\(\\[([^\\]]*)\\]\\)`).exec(src);
+    return match ? [...match[1].matchAll(/'([A-Z_]+)'/g)].map((item) => item[1]) : [];
+  };
+
+  assert.deepEqual(statuses(adminSrc, 'ORDER_STATUS_FLOW'), flow, 'the admin next-step path');
+  assert.deepEqual(statuses(cekSrc, 'STEP_FLOW'), flow, 'the buyer trail walks the same path');
+  assert.deepEqual(
+    statuses(adminSrc, 'ORDER_STATUS_ORDER'),
+    [...flow, 'CANCELLED'],
+    'the status select offers every value once'
+  );
+
+  assert.equal(ORDER_STATUS_SHORT.DISIAPKAN, 'Disiapkan');
+  assert.match(statusHint('DISIAPKAN', 'DP'), /kemas/);
+  assert.match(statusHint('PURCHASED', 'DP'), /dibeli/);
+
+  // The buyer's trail has to show the step, or a Disiapkan order looks stuck.
+  const trail = [...new JSDOM(cekHtml).window.document.querySelectorAll('#result-steps [data-step]')]
+    .map((node) => node.dataset.step);
+  assert.deepEqual(trail, flow, 'cek.html renders one step per status');
+});
+
+check('the database accepts Disiapkan and rejects anything else', () => {
+  for (const [name, source] of [['schema.sql', sql], ['migration 0.15.0', migration015]]) {
+    assert.match(source, /orders_status_chk[\s\S]{0,220}'DISIAPKAN'/, `${name} must allow the new status`);
+    assert.match(source, /order_events_to_chk[\s\S]{0,220}'DISIAPKAN'/, `${name} audit rows too`);
+    assert.match(source, /v_status not in \([^)]*'DISIAPKAN'/, `${name} RPC must accept it`);
+  }
+  assert.match(migration015, /drop constraint if exists orders_status_chk/,
+    'the old CHECK has to go before the new one can admit a value');
+});
+
+section('tracking on Dikirim');
+
+check('a shipped order cannot be saved without a resi or a link', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.apply_order_status');
+  assert.match(fn, /if v_status = 'SHIPPED'/, 'the rule belongs in the RPC, not only in the panel');
+  assert.match(fn, /coalesce\(v_tracking, v_order\.tracking_number\) is null/,
+    'an already stored resi satisfies the rule');
+  assert.match(fn, /Nomor resi atau link tracking wajib diisi/);
+  assert.match(fn, /errcode = '22023'/, 'a validation error, so the panel can show the message');
+
+  // The panel asks before it writes, instead of surfacing the RPC error.
+  const apply = blockAt(adminSrc, 'const applyStatus = async (orderId, status, control, tracking = null) => {');
+  assert.match(apply, /status === 'SHIPPED' && !tracking/);
+  assert.match(apply, /openTrackingDialog/);
+  assert.ok(adminDoc.getElementById('tracking-dialog'), 'the dialog has to exist in the markup');
+  assert.ok(adminDoc.getElementById('tracking-number') && adminDoc.getElementById('tracking-url'));
+});
+
+check('the old RPC signatures are dropped, not left beside the new ones', () => {
+  assert.match(migration015, /drop function if exists public\.admin_set_order_status\(uuid, text\);/);
+  assert.match(migration015, /drop function if exists public\.apply_order_status\(uuid, text, uuid\);/);
+  assert.match(migration015, /p_tracking_number text default null/,
+    'defaults keep a two-argument call valid');
+  assert.match(migration015, /grant execute on function public\.admin_set_order_status\(uuid, text, text, text\) to authenticated/);
+});
+
+check('the tracking link is only ever http(s)', () => {
+  assert.equal(isValidTrackingUrl(''), true, 'blank is fine: the resi alone is enough');
+  assert.equal(isValidTrackingUrl('https://track.jne.co.id/abc'), true);
+  assert.equal(isValidTrackingUrl('http://example.com/x'), true);
+  assert.equal(isValidTrackingUrl('javascript:alert(1)'), false, 'a stored link must not become script');
+  assert.equal(isValidTrackingUrl('data:text/html,<script>'), false);
+  assert.equal(isValidTrackingUrl(`https://x.test/${'a'.repeat(300)}`), false, 'over 300 characters is refused');
+  assert.equal(normalizeTrackingUrl('javascript:alert(1)'), null, 'and normalising drops it');
+  assert.equal(normalizeTrackingNumber('  JNE 123  '), 'JNE 123');
+
+  // cek.html re-checks before writing an href: the page trusts nothing it renders.
+  const tracking = blockAt(cekSrc, 'const renderTracking = (order) => {');
+  assert.match(tracking, /isValidTrackingUrl\(order\?\.tracking_url\)/);
+  assert.match(tracking, /textContent = resi/, 'the resi is text, never markup');
+  assert.match(cekHtml, /id="result-tracking-link"[^>]*rel="noopener noreferrer"/);
+});
+
+check('the buyer can see the resi without asking the admin', () => {
+  const payload = sqlBlock(sql, 'create or replace function public.lookup_order');
+  assert.match(payload, /'tracking_number',\s+v_order\.tracking_number/);
+  assert.match(payload, /'tracking_url',\s+v_order\.tracking_url/);
+  assert.match(cekHtml, /id="result-tracking"/, 'the card exists');
+  assert.match(cekSrc, /renderTracking\(order\)/, 'and is filled from the lookup payload');
+});
+
+section('whatsapp templates');
+
+check('every message the flow needs has a template', () => {
+  const ids = MESSAGE_TEMPLATES.map((template) => template.id);
+  for (const id of ['confirmed', 'payment_reminder', 'paid', 'purchased', 'preparing', 'shipped', 'remaining_balance', 'completed', 'cancelled']) {
+    assert.ok(ids.includes(id), `missing template: ${id}`);
+  }
+  assert.equal(new Set(ids).size, ids.length, 'ids must be unique');
+  MESSAGE_TEMPLATES.forEach((template) => {
+    assert.ok(template.label.length > 0, `${template.id} needs a label`);
+    assert.ok(template.body.length <= MESSAGE_TEMPLATE_MAX, `${template.id} is longer than the limit`);
+  });
+  assert.equal(messageTemplateFor('DISIAPKAN'), 'preparing');
+  assert.equal(messageTemplateFor('SHIPPED'), 'shipped');
+});
+
+check('rendering a template cannot inject markup or eval', () => {
+  assert.equal(
+    renderMessageTemplate('Halo {{nama}}, kode {{kode}}.', { nama: 'Ana', kode: 'JL1' }),
+    'Halo Ana, kode JL1.'
+  );
+  assert.equal(
+    renderMessageTemplate('Halo {{ nama }}!', { nama: 'Ana' }),
+    'Halo Ana!',
+    'spacing inside the braces is tolerated'
+  );
+  assert.equal(
+    renderMessageTemplate('Halo {{nama}} {{typo}}', { nama: 'Ana' }),
+    'Halo Ana {{typo}}',
+    'an unknown token stays visible instead of disappearing'
+  );
+  assert.equal(renderMessageTemplate('Resi: {{resi}}', { resi: null }), 'Resi: ', 'a null value is empty');
+  assert.equal(
+    renderMessageTemplate('{{nama}}', { nama: '<img src=x onerror=alert(1)>' }),
+    '<img src=x onerror=alert(1)>',
+    'it is text: escaping belongs to the consumer, and the only consumer is a URL/textarea'
+  );
+  assert.ok(!/innerHTML/.test(blockAt(configSrc, 'const renderMessageTemplate = (body, vars) => {')));
+});
+
+check('the admin edits overrides, and a blank one means the default', () => {
+  const body = 'Halo {{nama}}';
+  assert.equal(messageTemplateBody('confirmed', {}), findMessageTemplate('confirmed').body);
+  assert.equal(messageTemplateBody('confirmed', { confirmed: 'Versi toko' }), 'Versi toko');
+  assert.equal(messageTemplateBody('confirmed', { confirmed: '   ' }), findMessageTemplate('confirmed').body,
+    'a blank override must not blank the message');
+  assert.equal(messageTemplateBody('nope', {}), '');
+
+  assert.match(migration015, /message_templates jsonb not null default '\{\}'::jsonb/);
+  assert.match(migration015, /jsonb_typeof\(message_templates\) = 'object'/);
+  assert.match(adminSrc, /saveMessageTemplates/);
+  assert.match(adminSrc, /if \(body\) overrides\[area\.dataset\.template\] = body;/,
+    'only non-blank textareas are stored');
+});
+
+check('the order row sends the template, and offers every one', () => {
+  const link = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) => {');
+  assert.match(link, /messageTemplateBody\(id, AdminStore\.get\(\)\.messageTemplates\)/,
+    'the wording comes from the stored overrides');
+  assert.match(link, /renderMessageTemplate\(/);
+  assert.match(link, /encodeURIComponent\(body\)/, 'the URL is encoded once, at the end');
+  assert.match(link, /resi: String\(order\?\.tracking_number/, 'the shipped template can quote the resi');
+
+  const row = blockAt(adminSrc, 'const buildOrderRow = (order, productsById, tripsById = new Map()) => {');
+  assert.match(row, /MESSAGE_TEMPLATES\.map/, 'the row picker lists every template');
+  assert.match(row, /buildContactLink\(order, digits\)/, 'and the default message still matches the status');
+});
+
+section('editable categories and couriers');
+
+check('the two lists live in the database, with public read and admin write', () => {
+  for (const table of ['categories', 'couriers']) {
+    assert.match(sql, new RegExp(`create table if not exists public\\.${table}`), `${table} table`);
+    assert.match(sql, new RegExp(`${table}_public_read[\\s\\S]{0,120}using \\(true\\)`), `${table} is readable`);
+    assert.match(sql, new RegExp(`${table}_admin_insert[\\s\\S]{0,160}public\\.is_admin\\(\\)`), `${table} is admin-writable`);
+    assert.match(migration015, new RegExp(`insert into public\\.${table} \\(name\\) values`), `${table} is seeded`);
+  }
+  // products.category stops being a four-value CHECK and becomes a reference.
+  assert.match(sql, /drop constraint if exists products_category_chk/);
+  assert.match(sql, /foreign key \(category\) references public\.categories \(name\)\s+on update cascade on delete restrict/,
+    'a rename must follow into products, a delete must not orphan them');
+});
+
+check('the storefront reads the lists and survives a missing table', () => {
+  const fetchList = blockAt(appSrc, 'const fetchLookupList = async (table, fallback) => {');
+  assert.match(fetchList, /if \(error\)[\s\S]{0,120}return fallback;/, 'a schema error falls back, never blanks');
+  assert.match(fetchList, /names\.length > 0 \?/, 'an empty table falls back too');
+  assert.match(appSrc, /fetchCategories\(\)/, 'load() asks for categories');
+  assert.match(appSrc, /fetchCouriers\(\)/, 'load() asks for couriers');
+  assert.match(appSrc, /Store\.getState\(\)\.couriers\.some/, 'checkout validates against the live list');
+  assert.ok(!/const VALID_CATEGORIES/.test(appSrc), 'the hard-coded category set is gone');
+});
+
+check('the admin can add, rename and delete without touching the catalogue by hand', () => {
+  for (const fn of ['createLookupRow', 'renameLookupRow', 'deleteLookupRow', 'fetchLookupRows']) {
+    assert.match(adminSrc, new RegExp(`const ${fn} = async`), `missing ${fn}`);
+  }
+  assert.match(adminSrc, /AdminApi\.renameLookupRow\(kind, id, name\)/);
+  assert.match(adminSrc, /23503[\s\S]{0,80}masih dipakai|masih dipakai/, 'a used entry explains itself');
+  assert.match(adminSrc, /23505/, 'a duplicate name explains itself');
+  assert.ok(adminDoc.getElementById('category-list') && adminDoc.getElementById('courier-list'));
+  // Rendered through textContent/value only.
+  const list = blockAt(adminSrc, 'const renderLookupList = (kind, rows) => {');
+  assert.match(list, /input\.value = String\(row\?\.name \?\? ''\)/);
+  assert.ok(!/innerHTML/.test(list));
+});
+
+check('an un-migrated database is told what to run, not left guessing', () => {
+  assert.match(adminSrc, /const probeFeatures = async \(\) => \{/);
+  assert.match(adminSrc, /has\('orders', 'tracking_number'\)/);
+  assert.match(adminSrc, /has\('trip_settings', 'message_templates'\)/);
+  assert.match(adminSrc, /has\('categories', 'id'\)/);
+  assert.match(adminSrc, /0\.15\.0-disiapkan-tracking-templates-taxonomy\.sql/,
+    'the note names the file to run');
+  // Before the migration the RPC takes two arguments; sending four would break
+  // every status change, not only Dikirim.
+  assert.match(
+    adminSrc,
+    /const setOrderStatus = async \(id, status, tracking = \{\}\) => \{[\s\S]{0,600}if \(supportsTracking\(\)\) \{/
+  );
 });
 
 /* ==========================================================================

@@ -146,6 +146,7 @@
             <li class="step" data-step="PENDING_DP" data-state="todo"><span class="dot"></span><span>Dipesan</span></li>
             <li class="step" data-step="DP_PAID" data-state="todo"><span class="dot"></span><span>Dibayar</span></li>
             <li class="step" data-step="PURCHASED" data-state="todo"><span class="dot"></span><span>Dibeli</span></li>
+            <li class="step" data-step="DISIAPKAN" data-state="todo"><span class="dot"></span><span>Disiapkan</span></li>
             <li class="step" data-step="SHIPPED" data-state="todo"><span class="dot"></span><span>Dikirim</span></li>
             <li class="step" data-step="COMPLETED" data-state="todo"><span class="dot"></span><span>Selesai</span></li>
           </ol>
@@ -164,6 +165,18 @@
               <dd id="result-remaining" class="font-semibold text-slate-800"></dd>
             </div>
           </dl>
+
+          <div id="result-tracking" class="hidden rounded-xl border border-brand-100 bg-brand-50/60 p-4 text-sm">
+            <h3 class="text-[10px] font-bold uppercase tracking-[0.18em] text-brand-700">Pengiriman</h3>
+            <p class="mt-1.5 text-slate-700">
+              Nomor resi
+              <span id="result-tracking-number" class="ml-1 break-all font-mono font-semibold text-slate-900"></span>
+            </p>
+            <a id="result-tracking-link" class="btn-ghost mt-2 w-full" target="_blank" rel="noopener noreferrer" href="#">
+              <i class="fa-solid fa-truck-fast text-xs" aria-hidden="true"></i>
+              <span>Lacak paket di situs kurir</span>
+            </a>
+          </div>
 
           <div>
             <h3 class="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">Isi pesanan</h3>

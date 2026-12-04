@@ -17,10 +17,12 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.10.0-order-lookup.sql` (adds `lookup_order()`),
    `0.11.0-trip-attribution.sql` (trips, and `orders.trip_id`),
    `0.12.0-trip-quotas.sql` (adds `products.quota_per_trip`),
-   `0.13.0-footer-tagline.sql` (adds `trip_settings.footer_tagline`) and
+   `0.13.0-footer-tagline.sql` (adds `trip_settings.footer_tagline`),
    `0.14.0-default-payment-scheme.sql` (adds
    `trip_settings.default_payment_scheme`, and moves the payment-window default
-   to 60 minutes).
+   to 60 minutes) and `0.15.0-disiapkan-tracking-templates-taxonomy.sql` (adds
+   the `DISIAPKAN` status, `orders.tracking_number` / `tracking_url`,
+   `trip_settings.message_templates`, and the `categories` / `couriers` tables).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.

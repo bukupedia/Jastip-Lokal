@@ -41,7 +41,10 @@ create table if not exists public.trip_settings (
   footer_tagline    text,
   -- Preselected at checkout; the buyer can still switch.
   default_payment_scheme text not null default 'DP',
+  -- Admin overrides for the WhatsApp templates, keyed by id. Missing key = default.
+  message_templates jsonb       not null default '{}'::jsonb,
   constraint trip_settings_singleton_chk check (id = 1),
+  constraint trip_settings_templates_chk check (jsonb_typeof(message_templates) = 'object'),
   constraint trip_settings_default_scheme_chk check (default_payment_scheme in ('DP', 'FULL')),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
   constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
@@ -109,6 +112,20 @@ alter table public.trip_settings
 comment on column public.trip_settings.default_payment_scheme is
   'Payment option preselected at checkout: DP (50%) or FULL. The buyer can switch.';
 
+-- 0.15.0: WhatsApp wording the admin may rewrite. Only overrides are stored, so
+-- a template added later needs no backfill.
+alter table public.trip_settings
+  add column if not exists message_templates jsonb not null default '{}'::jsonb;
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_templates_chk;
+alter table public.trip_settings
+  add constraint trip_settings_templates_chk
+  check (jsonb_typeof(message_templates) = 'object');
+
+comment on column public.trip_settings.message_templates is
+  'Admin overrides for the WhatsApp message templates, keyed by template id. Missing keys fall back to js/config.js.';
+
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).
 -- The Trip tab creates the first trip and opens it. Existing rows keep their
@@ -156,6 +173,40 @@ comment on column public.trips.is_open is
   'Whether the PO for this trip accepts orders. Mirrored into trip_settings.is_open.';
 
 -- ----------------------------------------------------------------------------
+-- 1b. categories + couriers — the two lists the admin may edit (0.15.0)
+--     Both are read by the storefront, so public read / admin write. Rows are
+--     referenced by name (products.category, orders.courier) so a rename
+--     cascades instead of orphaning history.
+-- ----------------------------------------------------------------------------
+create table if not exists public.categories (
+  id         uuid        primary key default gen_random_uuid(),
+  name       text        not null unique,
+  created_at timestamptz not null default now(),
+  constraint categories_name_len_chk check (length(btrim(name)) between 1 and 40)
+);
+
+create table if not exists public.couriers (
+  id         uuid        primary key default gen_random_uuid(),
+  name       text        not null unique,
+  created_at timestamptz not null default now(),
+  constraint couriers_name_len_chk check (length(btrim(name)) between 1 and 40)
+);
+
+comment on table public.categories is
+  'Product categories. products.category references this by name, so a rename cascades.';
+comment on table public.couriers is
+  'Shipping couriers offered at checkout. orders.courier references this by name, so a rename keeps old orders matching their filter.';
+
+-- The four categories and six couriers the frontend shipped before 0.15.0.
+insert into public.categories (name) values
+  ('Kuliner'), ('Oleh-oleh'), ('Fashion'), ('Kerajinan')
+on conflict (name) do nothing;
+
+insert into public.couriers (name) values
+  ('GoSend'), ('Grab Express'), ('J&T'), ('JNE'), ('Lalamove'), ('Paxel')
+on conflict (name) do nothing;
+
+-- ----------------------------------------------------------------------------
 -- 2. products — catalogue managed by the admin
 -- ----------------------------------------------------------------------------
 create table if not exists public.products (
@@ -173,7 +224,6 @@ create table if not exists public.products (
   description      text,
   created_at       timestamptz not null default now(),
   constraint products_name_len_chk check (length(btrim(name)) between 1 and 120),
-  constraint products_category_chk check (category in ('Kuliner', 'Oleh-oleh', 'Fashion', 'Kerajinan')),
   constraint products_price_chk    check (price >= 0),
   constraint products_fee_chk      check (jastip_fee >= 0),
   constraint products_quota_chk    check (quota_available >= 0),
@@ -183,6 +233,25 @@ create table if not exists public.products (
 
 -- Existing deployments: `create table if not exists` never adds columns, so the
 -- product description is added explicitly (0.8.0).
+-- 0.15.0: the four-value CHECK could not admit a category the admin added, so
+-- it becomes a foreign key into public.categories. Guarded: a project carrying
+-- an unexpected value keeps working instead of failing the whole script.
+alter table public.products drop constraint if exists products_category_chk;
+
+do $do$
+begin
+  if exists (select 1 from public.products p
+              where not exists (select 1 from public.categories c where c.name = p.category)) then
+    raise notice 'products.category has values outside public.categories — skipping the foreign key';
+  elsif not exists (select 1 from pg_constraint where conname = 'products_category_fk') then
+    alter table public.products
+      add constraint products_category_fk
+      foreign key (category) references public.categories (name)
+      on update cascade on delete restrict;
+  end if;
+end;
+$do$;
+
 alter table public.products add column if not exists description text;
 alter table public.products drop constraint if exists products_desc_chk;
 alter table public.products add constraint products_desc_chk
@@ -224,8 +293,31 @@ create table if not exists public.orders (
   constraint orders_amounts_chk   check (total_amount >= 0 and dp_amount >= 0 and remaining_amount >= 0),
   constraint orders_amount_sum_chk check (dp_amount + remaining_amount = total_amount),
   constraint orders_scheme_chk    check (payment_scheme in ('DP', 'FULL')),
-  constraint orders_status_chk    check (status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
+  constraint orders_status_chk    check (status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
 );
+
+-- 0.15.0 — tracking, captured when an order moves to Dikirim. Nullable: every
+-- order placed before this version has none, and the requirement is enforced at
+-- the transition (apply_order_status), not by NOT NULL.
+alter table public.orders add column if not exists tracking_number text;
+alter table public.orders add column if not exists tracking_url text;
+
+alter table public.orders drop constraint if exists orders_tracking_len_chk;
+alter table public.orders add constraint orders_tracking_len_chk
+  check (
+    (tracking_number is null or length(btrim(tracking_number)) between 1 and 60)
+    and (tracking_url is null or length(btrim(tracking_url)) between 1 and 300)
+  );
+
+comment on column public.orders.tracking_number is
+  'Courier receipt (nomor resi), captured when the order moves to SHIPPED.';
+comment on column public.orders.tracking_url is
+  'Optional tracking page, http(s) only. Shown on cek.html so the buyer can follow the parcel.';
+
+-- 0.15.0 — Disiapkan sits between Dibeli and Dikirim.
+alter table public.orders drop constraint if exists orders_status_chk;
+alter table public.orders add constraint orders_status_chk
+  check (status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'));
 
 -- Existing deployments: `create table if not exists` never adds columns. Every
 -- order placed before 0.9.0 was a DP order, so 'DP' is the correct backfill.
@@ -339,8 +431,8 @@ create table if not exists public.order_events (
   to_status   text        not null,
   actor       uuid,
   created_at  timestamptz not null default now(),
-  constraint order_events_to_chk check (to_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED')),
-  constraint order_events_from_chk check (from_status is null or from_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
+  constraint order_events_to_chk check (to_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED')),
+  constraint order_events_from_chk check (from_status is null or from_status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
 );
 
 create index if not exists order_events_order_idx on public.order_events (order_id, created_at desc);
@@ -462,6 +554,8 @@ alter table public.orders        enable row level security;
 alter table public.order_items   enable row level security;
 alter table public.order_events  enable row level security;
 alter table public.trips         enable row level security;
+alter table public.categories    enable row level security;
+alter table public.couriers      enable row level security;
 
 -- trip_settings ---------------------------------------------------------------
 drop policy if exists trip_settings_public_read on public.trip_settings;
@@ -539,6 +633,60 @@ create policy products_admin_delete
   on public.products for delete
   to authenticated
   using (public.is_admin());
+
+-- categories + couriers (0.15.0) ---------------------------------------------
+drop policy if exists categories_public_read on public.categories;
+create policy categories_public_read
+  on public.categories for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists categories_admin_insert on public.categories;
+create policy categories_admin_insert
+  on public.categories for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists categories_admin_update on public.categories;
+create policy categories_admin_update
+  on public.categories for update
+  to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists categories_admin_delete on public.categories;
+create policy categories_admin_delete
+  on public.categories for delete
+  to authenticated
+  using (public.is_admin());
+
+drop policy if exists couriers_public_read on public.couriers;
+create policy couriers_public_read
+  on public.couriers for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists couriers_admin_insert on public.couriers;
+create policy couriers_admin_insert
+  on public.couriers for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists couriers_admin_update on public.couriers;
+create policy couriers_admin_update
+  on public.couriers for update
+  to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists couriers_admin_delete on public.couriers;
+create policy couriers_admin_delete
+  on public.couriers for delete
+  to authenticated
+  using (public.is_admin());
+
+-- Explicit grants as well as policies: Supabase's default privileges cover new
+-- tables, but a project that hardened them should not lose the two lists.
+grant select on public.categories, public.couriers to anon, authenticated;
+grant insert, update, delete on public.categories, public.couriers to authenticated;
 
 -- orders ----------------------------------------------------------------------
 -- Removed in v0.5.0: `orders_public_insert` and `order_items_public_insert`
@@ -951,22 +1099,48 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 --     Performs no authorisation of its own; it trusts its caller. Never grant
 --     it to a client role (see the revoke below) or anyone could move any order.
 -- ----------------------------------------------------------------------------
-create or replace function public.apply_order_status(p_order_id uuid, p_status text, p_actor uuid)
+drop function if exists public.admin_set_order_status(uuid, text);
+drop function if exists public.apply_order_status(uuid, text, uuid);
+
+create or replace function public.apply_order_status(
+  p_order_id        uuid,
+  p_status          text,
+  p_actor           uuid,
+  p_tracking_number text default null,
+  p_tracking_url    text default null
+)
 returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $fn$
 declare
-  v_order  public.orders;
-  v_status text;
-  v_short  text;
-  v_item   record;
+  v_order    public.orders;
+  v_status   text;
+  v_short    text;
+  v_item     record;
+  v_tracking text;
+  v_url      text;
 begin
   v_status := upper(btrim(coalesce(p_status, '')));
-  if v_status not in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'SHIPPED', 'COMPLETED', 'CANCELLED') then
+  if v_status not in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED') then
     raise exception 'Status pesanan tidak dikenal.'
       using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_tracking := nullif(btrim(coalesce(p_tracking_number, '')), '');
+  v_url      := nullif(btrim(coalesce(p_tracking_url, '')), '');
+
+  if v_tracking is not null and length(v_tracking) > 60 then
+    raise exception 'Nomor resi maksimal 60 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if v_url is not null then
+    if length(v_url) > 300 or v_url !~* '^https?://[^[:space:]]+$' then
+      raise exception 'Link tracking harus berupa URL http:// atau https://.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
   end if;
 
   select * into v_order
@@ -979,8 +1153,32 @@ begin
       using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
   end if;
 
+  -- A Dikirim order the buyer cannot track is the bug this column pair exists
+  -- to prevent: one of the two, either supplied now or already on the row.
+  if v_status = 'SHIPPED'
+     and coalesce(v_tracking, v_order.tracking_number) is null
+     and coalesce(v_url, v_order.tracking_url) is null then
+    raise exception 'Nomor resi atau link tracking wajib diisi untuk status Dikirim.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  -- Same status, new tracking: an operator fixing a typo should not have to
+  -- move the order backwards to do it.
   if v_order.status = v_status then
-    return jsonb_build_object('status', v_order.status, 'previous', v_order.status, 'changed', false);
+    if v_tracking is null and v_url is null then
+      return jsonb_build_object('status', v_order.status, 'previous', v_order.status, 'changed', false);
+    end if;
+
+    update public.orders
+       set tracking_number = coalesce(v_tracking, tracking_number),
+           tracking_url    = coalesce(v_url, tracking_url)
+     where id = p_order_id;
+
+    return jsonb_build_object(
+      'status', v_status, 'previous', v_order.status, 'changed', true,
+      'tracking_number', coalesce(v_tracking, v_order.tracking_number),
+      'tracking_url', coalesce(v_url, v_order.tracking_url)
+    );
   end if;
 
   -- ---- quota compensation ---------------------------------------------------
@@ -1025,25 +1223,35 @@ begin
     end loop;
   end if;
 
-  update public.orders set status = v_status where id = p_order_id;
+  update public.orders
+     set status          = v_status,
+         tracking_number = coalesce(v_tracking, tracking_number),
+         tracking_url    = coalesce(v_url, tracking_url)
+   where id = p_order_id;
 
   insert into public.order_events (order_id, from_status, to_status, actor)
   values (p_order_id, v_order.status, v_status, p_actor);
 
-  return jsonb_build_object('status', v_status, 'previous', v_order.status, 'changed', true);
+  return jsonb_build_object(
+    'status', v_status, 'previous', v_order.status, 'changed', true,
+    'tracking_number', coalesce(v_tracking, v_order.tracking_number),
+    'tracking_url', coalesce(v_url, v_order.tracking_url)
+  );
 end;
 $fn$;
 
-comment on function public.apply_order_status(uuid, text, uuid) is
-  'Internal: status move + quota compensation + audit row. No authorisation of its own.';
+comment on function public.apply_order_status(uuid, text, uuid, text, text) is
+  'Internal: status move + tracking + quota compensation + audit row. No authorisation of its own.';
 
-revoke all on function public.apply_order_status(uuid, text, uuid)
+revoke all on function public.apply_order_status(uuid, text, uuid, text, text)
   from public, anon, authenticated;
 
--- ----------------------------------------------------------------------------
--- 6b. admin_set_order_status — authenticated wrapper (authorise, then delegate)
--- ----------------------------------------------------------------------------
-create or replace function public.admin_set_order_status(p_order_id uuid, p_status text)
+create or replace function public.admin_set_order_status(
+  p_order_id        uuid,
+  p_status          text,
+  p_tracking_number text default null,
+  p_tracking_url    text default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -1052,7 +1260,9 @@ as $fn$
 begin
   -- assert_admin() raises 42501 unless the caller is on the roster, and hands
   -- back the id to record as the event actor.
-  return public.apply_order_status(p_order_id, p_status, public.assert_admin());
+  return public.apply_order_status(
+    p_order_id, p_status, public.assert_admin(), p_tracking_number, p_tracking_url
+  );
 
 exception
   when others then
@@ -1065,12 +1275,12 @@ exception
 end;
 $fn$;
 
-comment on function public.admin_set_order_status(uuid, text) is
-  'Moves an order status, compensates product quota and records an audit event. Callable by admins in public.admins only.';
+comment on function public.admin_set_order_status(uuid, text, text, text) is
+  'Moves an order status, stores tracking when given, compensates product quota and records an audit event. Admins only.';
 
-revoke all on function public.admin_set_order_status(uuid, text)
+revoke all on function public.admin_set_order_status(uuid, text, text, text)
   from public, anon, authenticated, service_role;
-grant execute on function public.admin_set_order_status(uuid, text) to authenticated;
+grant execute on function public.admin_set_order_status(uuid, text, text, text) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6b. admin_save_trip / admin_start_trip — the Trip tab's write path (0.11.0)
@@ -1432,6 +1642,8 @@ begin
     'dp_amount',        v_order.dp_amount,
     'remaining_amount', v_order.remaining_amount,
     'courier',          v_order.courier,
+    'tracking_number',  v_order.tracking_number,
+    'tracking_url',     v_order.tracking_url,
     'created_at',       v_order.created_at,
     'updated_at',       v_order.updated_at,
     'items', coalesce((
