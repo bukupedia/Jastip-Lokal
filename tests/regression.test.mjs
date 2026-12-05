@@ -514,6 +514,20 @@ check('status wording has exactly one home', () => {
   assert.ok(!/const statusLabel = /.test(adminSrc), 'admin.js must not redefine statusLabel');
 });
 
+check('the status filter rebuilds its options instead of stacking copies', () => {
+  // boot() renders the filter once, the feature probe renders it again, and
+  // every refresh does too. Appending left two "Semua status" entries on load
+  // and grew by a full set per refresh.
+  assert.ok(
+    !/els\.ordersStatus\.append\(/.test(adminSrc),
+    'the status filter must not append options'
+  );
+  assert.ok(
+    /els\.ordersStatus\.replaceChildren\(/.test(adminSrc),
+    'the status filter must rebuild its options with replaceChildren'
+  );
+});
+
 check('the customer hint names the next action, not the workflow', () => {
   assert.match(statusHint('PENDING_DP', 'DP'), /transfer DP/);
   assert.match(statusHint('PENDING_DP', 'FULL'), /transfer lunas/);

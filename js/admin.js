@@ -1107,14 +1107,18 @@ const AdminUI = (() => {
   const renderOrderFilterOptions = () => {
     if (!els.ordersStatus) return;
     const current = els.ordersStatus.value || ORDER_FILTER_ALL;
+    // Rebuilt, not appended: this runs again after the feature probe and on
+    // every refresh, and appending stacked a second copy of every option.
+    const fragment = document.createDocumentFragment();
     [ORDER_FILTER_ALL, ...availableStatuses()].forEach((value) => {
       const option = document.createElement('option');
       option.value = value;
       // A filter cannot know the payment scheme of every row it will match, so
       // it uses the neutral wording rather than the DP or FULL one.
       option.textContent = value === ORDER_FILTER_ALL ? 'Semua status' : (ORDER_STATUS_SHORT[value] ?? value);
-      els.ordersStatus.append(option);
+      fragment.append(option);
     });
+    els.ordersStatus.replaceChildren(fragment);
     els.ordersStatus.value = availableStatuses().includes(current) || current === ORDER_FILTER_ALL
       ? current
       : ORDER_FILTER_ALL;
