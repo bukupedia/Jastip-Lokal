@@ -139,6 +139,12 @@ offers it when the 0.15.0 probe passes, because an un-migrated CHECK rejects it.
 is set — supplied now or already on the row. The URL must be `http(s)`, which is
 also re-checked in `cek.js` before it becomes an `href`.
 
+`trip_settings.terms_text` (0.17.0) holds the buyer-facing jastip rules; blank
+or `NULL` hides the consent block. `orders.terms_accepted_at` and
+`orders.terms_version` are nullable audit columns: the RPC fills them only when
+the payload says the buyer accepted. They are not a server-side gate — see
+*Jastip terms and consent* below.
+
 `orders` keeps the invariant `dp_amount + remaining_amount = total_amount`
 (`orders_amount_sum_chk`).
 
@@ -189,10 +195,10 @@ be wrong, so the write matches 0 rows and the panel reloads instead of guessing
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
-fields, the WhatsApp number, the DP window and `footer_tagline` all live on row
-1. The tagline is read by both `index.html` and `cek.html` through
-`renderFooterTagline()` in `config.js` — one helper so the two footers cannot
-drift — and edited on the Trip tab.
+fields, the WhatsApp number, the DP window, `footer_tagline` and `terms_text`
+all live on row 1. The tagline is read by both `index.html` and `cek.html`
+through `renderFooterTagline()` in `config.js` — one helper so the two footers
+cannot drift — and edited on the **Setting** tab, not Trip.
 
 Blank means blank. The value is trimmed, stored as `NULL`, and the element keeps
 its `hidden` class; there is no fallback sentence in the JavaScript and none in
@@ -209,14 +215,24 @@ The migration carries the sentence the pages used to hard-code into the column,
 but only when it is *adding* the column (guarded by `information_schema`). A
 re-run must not resurrect a tagline an admin cleared.
 
-### Settings columns arrive one at a time (0.14.0)
+### Settings columns arrive one at a time (0.13.0–0.17.0)
 
-`default_payment_scheme` is the second settings column written this way, and the
-two migrations land independently, so the panel tracks a capability flag per
-column (`taglineSupported`, `schemeSupported`). `fetchTrip()` walks the column
-lists newest-first and sets the flags from which list answered: a database with
-0.13.0 but not 0.14.0 keeps the tagline field and locks the select. One `update`
-carries every supported setting, so two flags never mean two round trips.
+`default_payment_scheme` and `terms_text` are written the same way, and their
+migrations land independently, so the panel tracks a capability flag per column
+(`taglineSupported`, `schemeSupported`, `termsSupported`). `fetchTrip()` walks
+the column lists newest-first (`TRIP_COLUMNS` → `TRIP_COLUMNS_NO_TERMS` →
+`TRIP_COLUMNS_NO_SCHEME` → `TRIP_COLUMNS_BASE`) and sets the flags from which
+list answered: a database with 0.13.0 but not 0.17.0 keeps the tagline field and
+locks the terms box. One `update` carries every supported setting, so three
+flags never mean three round trips.
+
+The Setting tab owns `admin_whatsapp`, `footer_tagline` and `terms_text`;
+`saveSettings()` writes them directly to row 1 under the existing admin policy.
+Trip state (`destination_city`, `close_date`, `arrival_estimate`, `is_open`,
+`default_payment_scheme`) stays on `admin_save_trip()` / the Trip form. Do not
+put store-wide fields back into the trip RPC: a settings failure must not roll
+back a trip save, and `admin_save_trip()` already treats an absent key as
+"leave it alone".
 
 `normalizePaymentScheme()` in `config.js` is the only place that decides what a
 scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
@@ -238,13 +254,16 @@ const { data, error } = await supabase.rpc('submit_jastip_order', {
     shipping_address: 'Jl. Merdeka No. 1, Jakarta Pusat',
     courier: 'JNE REG',
     payment_scheme: 'DP',      // 'DP' (50%) | 'FULL' (100%); omitted -> 'DP'
+    terms_accepted: true,      // optional; omit when terms are blank
+    terms_version: 't…',       // optional; termsVersion() output
     items: [{ product_id: '<uuid>', quantity: 2, notes: 'yang pedas' }]
   }
 });
 ```
 
 Returns `{ order_id, order_code, customer_name, total_amount, dp_amount,
-dp_percentage, remaining_amount, payment_scheme, status }`.
+dp_percentage, remaining_amount, payment_scheme, status, terms_accepted,
+terms_version }`.
 
 Client-supplied prices are ignored. Duplicate `product_id` in one payload is
 rejected — merge quantities in the cart before submitting.
@@ -293,6 +312,33 @@ Error mapping (`error.code` / `error.hint`):
 | P0005 | TRIP_NOT_CONFIGURED  | no `trip_settings` row           |
 | 23505 | ORDER_CODE_FAILED    | order_code collision             |
 | P0001 | INTERNAL_ERROR       | unexpected (details in PG logs)  |
+
+### Jastip terms and consent (0.17.0)
+
+`trip_settings.terms_text` is the buyer-facing rules. It is site copy like the
+tagline: trimmed, stored as `NULL` when blank, and edited on the **Setting** tab.
+`UI.renderTerms()` paints it with `textContent` and `whitespace-pre-line`, so
+the admin's line breaks survive but nothing becomes markup. It also stores the
+rendered `termsVersion()` on `#checkout-terms` and unticks `#co-terms` when a
+new render carries different wording, so a buyer never submits consent to text
+they did not see.
+
+Checkout shows `#checkout-terms` only when the text is non-empty.
+`readCheckoutForm()` requires `#co-terms` in that case; when the text is blank
+the block is hidden and the check is skipped. `termsVersion()` in `config.js`
+hashes the trimmed text (FNV-1a plus its length) so the admin can tell which
+wording was accepted without copying the whole text onto every order.
+
+The order payload carries `terms_accepted: true` and `terms_version` only when
+the buyer accepted. `submit_jastip_order()` records `terms_accepted_at = now()`
+and the token, but deliberately does not require the key: a client cached before
+0.17.0 must still be able to check out. The storefront is the gate; the columns
+are the audit trail. Do not turn the RPC into a hard requirement without a
+migration that first accounts for in-flight clients.
+
+The column arrives with the default wording and its default is dropped after the
+singleton insert, so a re-run cannot resurrect terms an admin cleared. Existing
+orders keep null consent columns; nothing is backfilled.
 
 ### RPC: status changes (admin)
 
@@ -410,8 +456,10 @@ Run these in order, and all of them are safe to re-run:
    `0.10.0-order-lookup.sql`, `0.11.0-trip-attribution.sql`,
    `0.12.0-trip-quotas.sql`, `0.13.0-footer-tagline.sql`,
    `0.14.0-default-payment-scheme.sql`,
-   `0.15.0-disiapkan-tracking-templates-taxonomy.sql`) — an existing project
-   needs these even though `schema.sql` already contains their objects
+   `0.15.0-disiapkan-tracking-templates-taxonomy.sql`,
+   `0.15.1-tracking-url-scheme.sql`,
+   `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`) — an existing
+   project needs these even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -435,6 +483,13 @@ trip is active.
 carries `default_payment_scheme` and falls back to the tagline list, and the
 panel disables the select with a note. Until it runs, checkout preselects DP —
 which is what it did before the column existed.
+
+0.17.0 adds `terms_text` at the head of that chain, so a frontend-first deploy
+loses the terms block and the consent gate, not the shop: `renderTerms()` hides
+`#checkout-terms` when the field is absent, and `submit_jastip_order()` records
+consent only when the payload carries it. Apply the migration first if you want
+the gate on day one. The order RPC itself never requires the key, so a client
+that loaded before the deploy is not locked out.
 
 0.13.0 degrades in three places instead of failing: the storefront tries the
 newest column list and falls back twice (the tagline, then the DP window), the
@@ -505,6 +560,13 @@ trip, `admin_start_trip()` restocks to `quota_per_trip` (and reports how many
 rows it touched), cancelling still returns stock, the storefront mirror follows,
 and the 0.12.0 delta upgrades a 0.11.0-era catalogue in place.
 
+0.17.0 was checked the same way: a fresh `schema.sql` seeds `terms_text` and
+drops its default; an order with `terms_accepted: true` stores a timestamp and
+the token, one without the key stores nulls; a 100-character token is clamped to
+64; clearing `terms_text` is allowed; and dropping the 0.17.0 columns to
+simulate a 0.16-era project then applying the migration backfills the text,
+adds the consent columns, and a re-run does not resurrect cleared terms.
+
 ## Phase 3 — cart, DP calculator, Supabase + WhatsApp checkout
 
 Flow inside the single cart drawer (`#cart-drawer`), three stacked sections:
@@ -532,6 +594,13 @@ Checkout posts only `{ product_id, quantity, notes }` — the RPC re-prices, che
 quota and generates `order_code`. Double submits are blocked by an `isSubmitting`
 flag plus a disabled button, and `OUT_OF_STOCK` / `PRODUCT_NOT_FOUND` / `TRIP_CLOSED`
 trigger a product refresh so the cart re-clamps to the new quota.
+
+When `trip_settings.terms_text` is non-empty, the checkout step also shows
+`#checkout-terms`. `readCheckoutForm()` refuses to submit until `#co-terms` is
+ticked, and the payload adds `terms_accepted: true` plus `terms_version` from
+`termsVersion()`. The dialog (`#terms-dialog`) is a native `<dialog>` so Escape
+and focus trapping are the browser's; the page-level Escape handler ignores keys
+while it is open. Blank terms hide the block and send neither key.
 
 After success the cart is cleared and the customer gets a `wa.me` deep link with
 the order code, itemised lines, DP and remaining balance pre-filled. The code
@@ -683,9 +752,16 @@ security.
 
 ### Tabs
 
-`#panel-trip`, `#panel-products`, `#panel-orders` toggled by `AdminUI.selectTab`
-via `aria-selected` on the `[role="tab"]` buttons. The orders tab shows a badge
-with the count of `PENDING_DP` orders.
+`#panel-trip`, `#panel-produk`, `#panel-pesanan`, `#panel-pesan`,
+`#panel-kategori`, `#panel-kurir` and `#panel-setting` toggled by
+`AdminUI.selectTab` via `aria-selected` on the `[role="tab"]` buttons. The
+orders tab shows a badge with the count of `PENDING_DP` orders.
+
+The **Katalog** tab is gone. Categories and couriers have one tab each, shaped
+like Produk (form card on top, list card below), and store-wide settings
+(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`) live on **Setting**.
+Trip-specific fields stay on **Trip**. The old Katalog markup and its `els`
+handles were removed; do not reintroduce a shared tab for the two lists.
 
 ### Validation quirks worth keeping
 
@@ -694,6 +770,11 @@ with the count of `PENDING_DP` orders.
   checked for emptiness before the numeric range check.
 - The trip form no longer sends `dp_percentage`; `close_date` is converted with
   `new Date(value).toISOString()` and rejected when `NaN`.
+- `admin_whatsapp`, `footer_tagline` and `terms_text` are read and saved by the
+  Setting form, not the trip patch. `readTripForm()` no longer validates them,
+  so a bad number cannot block a trip save; `readSettingsForm()` validates the
+  same fields against the Setting form and `saveSettings()` writes them in one
+  `update`.
 - Product delete uses a two-step inline confirm (`Hapus` → `Yakin?`, auto-reset
   after 4 s) instead of `window.confirm()`: a blocking native dialog cannot be
   styled, freezes mobile Safari, and silently no-ops in automated tests.
@@ -743,14 +824,14 @@ panel was concerned.
   select fires `change` on every arrow key, so sending from there opened one
   WhatsApp tab per keypress — the same trap the status column already avoids.
 - The 0.15.0 probe (`probeFeatures()`) decides what the panel may offer. When it
-  fails, the status menu drops `DISIAPKAN`, the Pesan and Katalog tabs explain
-  which file to run, and `setOrderStatus()` keeps sending the two-argument RPC
-  call — sending four would answer `PGRST202` and break every status change, not
-  only Dikirim.
-- Categories and couriers are edited in the Katalog tab. Renames go through the
-  name (foreign key `on update cascade`), so products and old orders follow;
-  deletes are refused while something still uses the row (`23503`), and the
-  panel says so instead of showing a raw Postgres error.
+  fails, the status menu drops `DISIAPKAN`, the Pesan, Kategori, Kurir and
+  Setting tabs explain which file to run, and `setOrderStatus()` keeps sending
+  the two-argument RPC call — sending four would answer `PGRST202` and break
+  every status change, not only Dikirim.
+- Categories and couriers are edited on the **Kategori** and **Kurir** tabs.
+  Renames go through the name (foreign key `on update cascade`), so products and
+  old orders follow; deletes are refused while something still uses the row
+  (`23503`), and the panel says so instead of showing a raw Postgres error.
 - The term passes through `sanitizeFilterTerm()` (`config.js`). PostgREST's
   `or()` is a comma-separated mini-language: a comma, paren or quote typed into
   the box would shift the filter or 400 the request, and `* % _` are ILIKE

@@ -45,6 +45,8 @@ const ApiService = (() => {
   // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text',
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline',
@@ -508,7 +510,9 @@ const UI = (() => {
       'cart-checkout-note', 'cart-clear',
       'co-total', 'co-due', 'co-remaining', 'pay-dp', 'pay-full', 'pay-dp-amount',
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
-      'co-courier', 'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
+      'co-courier', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
+      'terms-dialog-body', 'terms-close', 'terms-accept',
+      'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-track',
       'success-deadline', 'success-deadline-text',
@@ -535,7 +539,7 @@ const UI = (() => {
     const open = tripOpen;
     const city = String(trip?.destination_city ?? '').trim();
 
-    els.tripCity.textContent = city || 'Kota tujuan belum diatur';
+    els.tripCity.textContent = city || 'Lokasi belum diatur';
     els.tripStatus.dataset.state = trip ? (open ? 'open' : 'closed') : 'unknown';
     els.tripStatusText.textContent = trip ? (open ? 'PO Dibuka' : 'PO Ditutup') : 'Info belum tersedia';
 
@@ -859,6 +863,23 @@ const UI = (() => {
     setCheckoutPending(false);
   };
 
+  /**
+   * Terms are site copy, not catalogue data: when the admin has not written
+   * any, the consent block is hidden and checkout does not require it. The text
+   * is painted as textContent; `whitespace-pre-line` keeps the admin's line
+   * breaks without turning anything into markup.
+   */
+  const renderTerms = (text) => {
+    const value = String(text ?? '').trim();
+    const version = termsVersion(value);
+    if (els.termsDialogBody) els.termsDialogBody.textContent = value;
+    els.checkoutTerms?.classList.toggle('hidden', !value);
+    if (els.coTerms && els.checkoutTerms?.dataset.termsVersion !== version) {
+      els.coTerms.checked = false;
+    }
+    if (els.checkoutTerms) els.checkoutTerms.dataset.termsVersion = version;
+  };
+
   const buildOrderConfirmationLink = (digits, order, trip) => {
     const city = String(trip?.destination_city ?? '').trim();
     const isFull = order.scheme === PAYMENT.FULL;
@@ -1092,6 +1113,7 @@ const UI = (() => {
     showCheckoutError,
     clearCheckoutError,
     resetCheckoutForm,
+    renderTerms,
     renderSuccess,
     copyOrderCode,
     showToast,
@@ -1179,9 +1201,10 @@ const App = (() => {
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
 
-    // The footer is site copy, not catalogue data: paint it even when the
-    // catalogue request failed.
+    // The footer and the terms are site copy, not catalogue data: paint them
+    // even when the catalogue request failed.
     renderFooterTagline(trip?.footer_tagline);
+    UI.renderTerms(trip?.terms_text);
 
     if (productsResult.status === 'rejected') {
       const message =
@@ -1255,6 +1278,8 @@ const App = (() => {
     const wa = String(UI.els.coWa?.value ?? '').trim();
     const address = String(UI.els.coAddress?.value ?? '').replace(/\s+/g, ' ').trim();
     const courier = String(UI.els.coCourier?.value ?? '').trim();
+    const termsText = String(Store.getState().trip?.terms_text ?? '').trim();
+    const termsAccepted = Boolean(UI.els.coTerms?.checked);
 
     if (name.length < 3 || name.length > 100) {
       return { ok: false, message: 'Nama lengkap harus 3-100 karakter.', focus: 'co-name' };
@@ -1268,8 +1293,14 @@ const App = (() => {
     if (!Store.getState().couriers.some((option) => option.value === courier)) {
       return { ok: false, message: 'Pilih kurir pengiriman.', focus: 'co-courier' };
     }
+    if (termsText && !termsAccepted) {
+      return { ok: false, message: 'Centang persetujuan Syarat & Ketentuan dulu.', focus: 'co-terms' };
+    }
 
-    return { ok: true, values: { name, wa: normalizePhoneId(wa), address, courier } };
+    return {
+      ok: true,
+      values: { name, wa: normalizePhoneId(wa), address, courier, termsText, termsAccepted },
+    };
   };
 
   const refreshProducts = async () => {
@@ -1331,7 +1362,7 @@ const App = (() => {
     }));
 
     try {
-      const result = await ApiService.submitOrder({
+      const payload = {
         customer_name: form.values.name,
         customer_wa: form.values.wa,
         shipping_address: form.values.address,
@@ -1342,7 +1373,16 @@ const App = (() => {
           quantity: line.qty,
           notes: line.notes,
         })),
-      });
+      };
+      // Only an order that actually accepted terms carries a version. The RPC
+      // records it for the audit trail but does not require it, so a cached
+      // pre-0.17 client is never locked out.
+      if (form.values.termsText) {
+        payload.terms_accepted = true;
+        payload.terms_version = termsVersion(form.values.termsText);
+      }
+
+      const result = await ApiService.submitOrder(payload);
 
       const order = {
         code: String(result?.order_code ?? '').trim(),
@@ -1429,8 +1469,20 @@ const App = (() => {
       node.addEventListener('click', () => UI.closeCart());
     });
     document.addEventListener('keydown', (event) => {
+      // The terms dialog owns Escape and focus while it is open.
+      if (UI.els.termsDialog?.open) return;
       if (event.key === 'Escape') UI.closeCart();
       UI.trapFocus(event);
+    });
+
+    // Terms: read first, then consent. "Saya sudah membaca" ticks the box so the
+    // buyer does not have to hunt for it after closing the dialog.
+    els.termsOpen?.addEventListener('click', () => els.termsDialog?.showModal?.());
+    els.termsClose?.addEventListener('click', () => els.termsDialog?.close?.());
+    els.termsAccept?.addEventListener('click', () => {
+      if (els.coTerms) els.coTerms.checked = true;
+      els.termsDialog?.close?.();
+      UI.clearCheckoutError();
     });
 
     els.cartItems?.addEventListener('click', (event) => {

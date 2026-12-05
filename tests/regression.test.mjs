@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
@@ -56,13 +56,14 @@ const {
   MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
   renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
   messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
-  normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
+  termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
 const migration0151 = read('supabase/migrations/0.15.1-tracking-url-scheme.sql');
 const schemaSrc = read('supabase/schema.sql');
 const migration016 = read('supabase/migrations/0.16.0-forward-only-status.sql');
+const migration017 = read('supabase/migrations/0.17.0-terms-consent.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -836,7 +837,7 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: tripsMigration,
+    submit_jastip_order: migration017,
     admin_save_trip: tripsMigration,
     admin_start_trip: read('supabase/migrations/0.12.0-trip-quotas.sql'),
   };
@@ -1012,13 +1013,15 @@ check('cek.html reads the tagline without risking the lookup', () => {
   assert.match(cekSrc, /LookupApi\.fetchFooterTagline\(\)\.then\(renderFooterTagline\)/);
 });
 
-check('the panel saves the tagline without blocking a trip save', () => {
-  const save = blockAt(adminSrc, 'const saveTrip = async');
-  assert.match(save, /footer_tagline: tagline, default_payment_scheme: scheme, \.\.\.legacyPatch/,
-    'kept out of the legacy table update');
-  assert.match(save, /if \(taglineSupported\) settings\.footer_tagline = tagline \?\? null;/, 'skipped when 0.13.0 is absent');
-  assert.match(save, /update\(settings\)/, 'written on its own, after the RPC');
+check('the panel saves store-wide settings apart from the trip RPC', () => {
+  const save = blockAt(adminSrc, 'const saveSettings = async (patch)');
+  assert.match(save, /if \(taglineSupported\) values\.footer_tagline = patch\.footer_tagline \?\? null/, 'skipped when 0.13.0 is absent');
+  assert.match(save, /if \(termsSupported\) values\.terms_text = patch\.terms_text \?\? null/, 'skipped when 0.17.0 is absent');
+  assert.match(save, /update\(values\)/, 'one write for every supported setting');
   assert.match(adminSrc, /footer_tagline: tagline \|\| null/, 'blank is stored as null');
+
+  const trip = blockAt(adminSrc, 'const saveTrip = async');
+  assert.doesNotMatch(trip, /footer_tagline|admin_whatsapp/, 'store-wide fields must not ride along with a trip save');
 });
 
 check('the panel hides the field on a database without the column', () => {
@@ -1027,8 +1030,8 @@ check('the panel hides the field on a database without the column', () => {
   assert.match(fetchBlock, /else if \(isMissingSchema\(error\)\) \{/, 'only a schema error disables it');
   assert.match(fetchBlock, /isMissingSchema\(error\)[\s\S]*TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
   assert.match(adminSrc, /setTaglineAvailable\(AdminApi\.supportsTagline\(\)\)/);
-  assert.match(adminHtml, /id="trip-tagline"[^>]*maxlength="200"/);
-  assert.match(adminHtml, /id="trip-tagline-note"/);
+  assert.match(adminHtml, /id="setting-tagline"[^>]*maxlength="200"/);
+  assert.match(adminHtml, /id="setting-tagline-note"/);
 });
 
 check('the column and its one-time carry-over are in the SQL', () => {
@@ -1085,21 +1088,25 @@ check('the panel disables the select when 0.14.0 is missing', () => {
   assert.match(adminSrc, /AdminUI\.setSchemeAvailable\(AdminApi\.supportsScheme\(\)\)/);
 });
 
-check('the panel reads the newest column list and walks back twice', () => {
-  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_SCHEME\}, default_payment_scheme`/,
-    'the newest list adds the scheme to the tagline list');
+check('the panel reads the newest column list and walks back three times', () => {
+  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_TERMS\}, terms_text`/,
+    'the newest list adds the terms to the scheme list');
+  assert.match(adminSrc, /const TRIP_COLUMNS_NO_TERMS = `\$\{TRIP_COLUMNS_NO_SCHEME\}, default_payment_scheme`/,
+    'the next list keeps the scheme');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_SCHEME = `\$\{TRIP_COLUMNS_BASE\}, footer_tagline`/,
-    'the middle list keeps the tagline');
+    'the oldest list still carries the tagline');
   assert.match(adminSrc, /read\(TRIP_COLUMNS_BASE\)/, 'oldest list still readable');
+  assert.match(adminSrc, /termsSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_TERMS\)/,
+    'a missing terms column demotes one step');
   assert.match(adminSrc, /schemeSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_SCHEME\)/,
-    'a schema error demotes to the middle list');
+    'a missing scheme column demotes one step further');
 });
 
-check('the panel saves both settings in one write, apart from the trip RPC', () => {
+check('the payment default is written on its own, apart from the trip RPC', () => {
   const block = blockAt(adminSrc, 'const saveTrip = async (patch)');
-  assert.match(block, /settings\.footer_tagline = tagline \?\? null/);
-  assert.match(block, /settings\.default_payment_scheme = normalizePaymentScheme\(scheme\)/);
-  assert.match(block, /Object\.keys\(settings\)\.length > 0/);
+  assert.match(block, /default_payment_scheme: normalizePaymentScheme\(scheme\)/);
+  assert.match(block, /update\(\{ default_payment_scheme/);
+  assert.doesNotMatch(block, /footer_tagline|terms_text|admin_whatsapp/, 'store-wide fields have their own write');
   assert.doesNotMatch(block, /p_patch: \{[^}]*default_payment_scheme/, 'the RPC must not carry site settings');
 });
 
@@ -1131,6 +1138,7 @@ check('the migration backfills with DP and is safe to re-run', () => {
 
 check('the storefront asks for the default alongside the other settings', () => {
   const sets = blockAt(appSrc, 'const TRIP_COLUMN_SETS');
+  assert.match(sets, /footer_tagline, default_payment_scheme, terms_text/);
   assert.match(sets, /footer_tagline, default_payment_scheme/);
   assert.match(sets, /'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp',/,
     'the oldest list must stay as the last fallback');
@@ -1464,6 +1472,130 @@ check('an un-migrated database is told what to run, not left guessing', () => {
     adminSrc,
     /const setOrderStatus = async \(id, status, tracking = \{\}\) => \{[\s\S]{0,600}if \(supportsTracking\(\)\) \{/
   );
+});
+
+/* ==========================================================================
+ * Admin tabs, store-wide settings, and jastip terms (0.17.0)
+ * ==========================================================================*/
+section('admin tabs and store-wide settings');
+
+check('Katalog is split into Kategori and Kurir, with a Setting tab', () => {
+  const adminTabDoc = new JSDOM(adminHtml).window.document;
+  assert.equal(adminTabDoc.getElementById('tab-katalog'), null, 'the Katalog tab must be gone');
+  assert.equal(adminTabDoc.getElementById('panel-katalog'), null, 'and its panel too');
+
+  for (const [tab, panel] of [
+    ['tab-kategori', 'panel-kategori'],
+    ['tab-kurir', 'panel-kurir'],
+    ['tab-setting', 'panel-setting'],
+  ]) {
+    assert.ok(adminTabDoc.getElementById(tab), `missing #${tab}`);
+    assert.ok(adminTabDoc.getElementById(panel), `missing #${panel}`);
+  }
+
+  // Each list tab mirrors Produk: a form card above the list card.
+  for (const [form, list] of [['category-form', 'category-list'], ['courier-form', 'courier-list']]) {
+    const formEl = adminTabDoc.getElementById(form);
+    const listEl = adminTabDoc.getElementById(list);
+    assert.ok(formEl?.classList.contains('card'), `#${form} must be a card form`);
+    assert.ok(listEl?.closest('.card'), `#${list} must sit in a card`);
+    assert.equal(formEl.closest('section'), listEl.closest('section'), 'form and list share a tab');
+    assert.ok(formEl.compareDocumentPosition(listEl) & 4, 'the form comes before the list');
+  }
+});
+
+check('WhatsApp admin and the footer tagline moved to Setting', () => {
+  const adminTabDoc = new JSDOM(adminHtml).window.document;
+  assert.ok(adminTabDoc.querySelector('#panel-setting #setting-wa'), 'WhatsApp lives on Setting');
+  assert.ok(adminTabDoc.querySelector('#panel-setting #setting-tagline'), 'the tagline lives on Setting');
+  assert.equal(adminTabDoc.querySelector('#panel-trip #trip-wa'), null, 'it must not stay on Trip');
+  assert.equal(adminTabDoc.querySelector('#panel-trip #trip-tagline'), null, 'nor the tagline');
+  assert.ok(adminTabDoc.querySelector('#panel-setting #setting-terms'), 'the terms editor lives there too');
+});
+
+check('the terms editor saves into the settings row, not the trip RPC', () => {
+  assert.match(adminSrc, /terms_text: terms \|\| null/);
+  assert.match(adminSrc, /if \(termsSupported\) values\.terms_text/);
+  assert.match(adminSrc, /setTermsAvailable\(AdminApi\.supportsTerms\(\)\)/);
+  assert.match(adminHtml, /id="setting-terms"[^>]*maxlength="5000"/);
+  assert.match(adminHtml, /id="setting-terms-note"/);
+
+  const setter = blockAt(adminSrc, 'const setTermsAvailable = (available) => {');
+  assert.match(setter, /settingTerms\.disabled = !available/);
+  assert.match(setter, /settingTermsNote/);
+});
+
+section('terms and checkout consent');
+
+check('a terms version changes with the text and is empty for no terms', () => {
+  assert.equal(termsVersion(''), '');
+  assert.equal(termsVersion('   '), '');
+  const a = termsVersion('Syarat A');
+  const b = termsVersion('Syarat B');
+  assert.match(a, /^t[0-9a-f]+-8$/, 'a version carries a hash and the length');
+  assert.notEqual(a, b, 'different wording must produce a different token');
+  assert.equal(a, termsVersion('  Syarat A  '), 'trimmed before hashing');
+});
+
+check('checkout asks for consent only when terms exist', () => {
+  const termsDoc = new JSDOM(html).window.document;
+  assert.ok(termsDoc.getElementById('checkout-terms'), 'the consent block must exist');
+  assert.equal(termsDoc.getElementById('co-terms')?.type, 'checkbox');
+  assert.ok(termsDoc.getElementById('terms-dialog'), 'the readable rules need a dialog');
+  assert.ok(termsDoc.getElementById('terms-dialog-body'));
+  assert.match(termsDoc.getElementById('terms-dialog-body').className, /whitespace-pre-line/,
+    'line breaks must survive without markup');
+
+  assert.match(appSrc, /UI\.renderTerms\(trip\?\.terms_text\)/);
+  const render = blockAt(appSrc, 'const renderTerms = (text) => {');
+  assert.match(render, /textContent = value/, 'terms are painted as text, never markup');
+  assert.match(render, /classList\.toggle\('hidden', !value\)/, 'no terms means no consent block');
+  assert.match(render, /dataset\.termsVersion/, 'the rendered wording is versioned');
+  assert.match(render, /coTerms\.checked = false/, 'new wording must be accepted again');
+  assert.ok(!/innerHTML/.test(render));
+});
+
+check('checkout refuses to submit without consent when terms exist', () => {
+  const form = blockAt(appSrc, 'const readCheckoutForm = () => {');
+  assert.match(form, /if \(termsText && !termsAccepted\)/, 'only a configured text makes consent mandatory');
+  assert.match(form, /focus: 'co-terms'/);
+
+  assert.match(appSrc, /payload\.terms_accepted = true/);
+  assert.match(appSrc, /payload\.terms_version = termsVersion\(form\.values\.termsText\)/);
+  assert.match(appSrc, /if \(form\.values\.termsText\) \{/, 'an order without terms sends neither key');
+});
+
+check('the terms column is seeded once and blank is allowed', () => {
+  assert.match(schemaSrc, /terms_text\s+text\s+default \$terms\$/);
+  assert.match(schemaSrc, /trip_settings_terms_len_chk/);
+  assert.match(schemaSrc, /alter column terms_text drop default/);
+  assert.match(migration017, /add column if not exists terms_text text default \$terms\$/);
+  assert.match(migration017, /alter column terms_text drop default/);
+  assert.match(migration017, /trip_settings_terms_len_chk/);
+
+  for (const topic of ['Pembayaran', 'Stok, event, dan harga', 'Pembatalan dan pengembalian dana', 'Pengiriman']) {
+    assert.ok(schemaSrc.includes(topic), `the default terms must cover: ${topic}`);
+  }
+});
+
+check('the order records consent without making it a server-side gate', () => {
+  const fn = sqlBlock(schemaSrc, 'create or replace function public.submit_jastip_order');
+  assert.match(fn, /terms_accepted/, 'the payload key is read');
+  assert.match(fn, /terms_version/, 'the version is stored');
+  assert.match(fn, /case when v_terms_ok then now\(\) else null end/, 'acceptance gets a timestamp');
+  assert.match(schemaSrc, /add column if not exists terms_accepted_at timestamptz/);
+  assert.match(schemaSrc, /add column if not exists terms_version text/);
+  assert.match(migration017, /add column if not exists terms_accepted_at timestamptz/);
+  assert.match(migration017, /orders_terms_version_len_chk/);
+
+  // A cached pre-0.17 client must still be able to check out.
+  assert.doesNotMatch(fn, /terms[^\n]*raise exception/i, 'consent must not reject an order');
+});
+
+check('the 0.17.0 migration carries the same RPC as schema.sql', () => {
+  const marker = 'create or replace function public.submit_jastip_order';
+  assert.ok(sqlBlock(migration017, marker), 'the migration must redefine the RPC');
+  assert.equal(sqlBlock(migration017, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================

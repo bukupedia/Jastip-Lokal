@@ -43,13 +43,43 @@ create table if not exists public.trip_settings (
   default_payment_scheme text not null default 'DP',
   -- Admin overrides for the WhatsApp templates, keyed by id. Missing key = default.
   message_templates jsonb       not null default '{}'::jsonb,
+  -- Store rules the buyer must accept at checkout. Null/blank hides the
+  -- consent block; the default below is only the seed an upgrade lands with.
+  terms_text        text        default $terms$Syarat & Ketentuan Jastip Lokal
+
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan main berikut.
+
+1. Pembayaran
+- DP: bayar 50% saat pesanan dibuat. Sisa pelunasan dibayar setelah barang tiba atau saat admin meminta konfirmasi.
+- Full Payment: bayar 100% saat pesanan dibuat, tidak ada sisa pembayaran.
+- Pesanan yang belum dibayar sampai batas waktu yang tertera akan dibatalkan otomatis dan stoknya dilepas.
+
+2. Stok, event, dan harga
+- Jastip bergantung pada ketersediaan barang di kota, toko, event, atau lokasi tujuan.
+- Jika barang habis, varian berubah, atau harga naik, admin akan menghubungi kamu. Kamu bisa menyetujui penyesuaian, mengganti barang, atau membatalkan pesanan sesuai kesepakatan.
+- Harga yang tampil adalah perkiraan sampai admin membeli barang. Selisih harga akan dikonfirmasi sebelum dibayar.
+
+3. Pembatalan dan pengembalian dana
+- Pembatalan sebelum barang dibeli: dana dikembalikan sesuai kesepakatan, dikurangi biaya yang sudah timbul (misalnya biaya transfer).
+- Setelah barang dibeli: pembatalan hanya bisa jika memungkinkan; barang yang sudah dibeli tidak selalu bisa dikembalikan.
+- Pembatalan oleh admin karena barang tidak tersedia atau event batal: dana dikembalikan penuh.
+
+4. Pengiriman
+- Barang dikirim lewat kurir yang kamu pilih. Nomor resi dibagikan setelah paket dikirim.
+- Keterlambatan, kehilangan, atau kerusakan selama pengiriman mengikuti ketentuan kurir. Admin akan membantu proses klaim.
+- Periksa paket saat diterima dan laporkan masalah maksimal 1x24 jam setelah paket diterima.
+
+5. Lain-lain
+- Ketentuan ini dapat diperbarui admin. Versi yang berlaku adalah yang tampil saat kamu checkout.
+- Dengan menyetujui ketentuan ini, kamu setuju dihubungi admin lewat WhatsApp untuk konfirmasi pesanan.$terms$,
   constraint trip_settings_singleton_chk check (id = 1),
   constraint trip_settings_templates_chk check (jsonb_typeof(message_templates) = 'object'),
   constraint trip_settings_default_scheme_chk check (default_payment_scheme in ('DP', 'FULL')),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
   constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
   constraint trip_settings_city_len_chk  check (destination_city is null or length(btrim(destination_city)) between 1 and 80),
-  constraint trip_settings_tagline_len_chk check (footer_tagline is null or length(btrim(footer_tagline)) <= 200)
+  constraint trip_settings_tagline_len_chk check (footer_tagline is null or length(btrim(footer_tagline)) <= 200),
+  constraint trip_settings_terms_len_chk check (terms_text is null or length(btrim(terms_text)) <= 5000)
 );
 
 -- Deprecated in 0.9.0: buyers choose 50% DP or 100% full, and the percentage is
@@ -126,11 +156,57 @@ alter table public.trip_settings
 comment on column public.trip_settings.message_templates is
   'Admin overrides for the WhatsApp message templates, keyed by template id. Missing keys fall back to js/config.js.';
 
+-- 0.17.0: the terms the buyer must accept at checkout. The column arrives with
+-- the default wording so an upgrade does not land an empty consent block; the
+-- default is dropped below, after the singleton insert, so a re-run cannot
+-- resurrect terms an admin cleared on purpose.
+alter table public.trip_settings
+  add column if not exists terms_text text default $terms$Syarat & Ketentuan Jastip Lokal
+
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan main berikut.
+
+1. Pembayaran
+- DP: bayar 50% saat pesanan dibuat. Sisa pelunasan dibayar setelah barang tiba atau saat admin meminta konfirmasi.
+- Full Payment: bayar 100% saat pesanan dibuat, tidak ada sisa pembayaran.
+- Pesanan yang belum dibayar sampai batas waktu yang tertera akan dibatalkan otomatis dan stoknya dilepas.
+
+2. Stok, event, dan harga
+- Jastip bergantung pada ketersediaan barang di kota, toko, event, atau lokasi tujuan.
+- Jika barang habis, varian berubah, atau harga naik, admin akan menghubungi kamu. Kamu bisa menyetujui penyesuaian, mengganti barang, atau membatalkan pesanan sesuai kesepakatan.
+- Harga yang tampil adalah perkiraan sampai admin membeli barang. Selisih harga akan dikonfirmasi sebelum dibayar.
+
+3. Pembatalan dan pengembalian dana
+- Pembatalan sebelum barang dibeli: dana dikembalikan sesuai kesepakatan, dikurangi biaya yang sudah timbul (misalnya biaya transfer).
+- Setelah barang dibeli: pembatalan hanya bisa jika memungkinkan; barang yang sudah dibeli tidak selalu bisa dikembalikan.
+- Pembatalan oleh admin karena barang tidak tersedia atau event batal: dana dikembalikan penuh.
+
+4. Pengiriman
+- Barang dikirim lewat kurir yang kamu pilih. Nomor resi dibagikan setelah paket dikirim.
+- Keterlambatan, kehilangan, atau kerusakan selama pengiriman mengikuti ketentuan kurir. Admin akan membantu proses klaim.
+- Periksa paket saat diterima dan laporkan masalah maksimal 1x24 jam setelah paket diterima.
+
+5. Lain-lain
+- Ketentuan ini dapat diperbarui admin. Versi yang berlaku adalah yang tampil saat kamu checkout.
+- Dengan menyetujui ketentuan ini, kamu setuju dihubungi admin lewat WhatsApp untuk konfirmasi pesanan.$terms$;
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_terms_len_chk;
+alter table public.trip_settings
+  add constraint trip_settings_terms_len_chk
+  check (terms_text is null or length(btrim(terms_text)) <= 5000);
+
+comment on column public.trip_settings.terms_text is
+  'Terms and rules shown at checkout. Blank/null hides the consent block and checkout does not require acceptance.';
+
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).
 -- The Trip tab creates the first trip and opens it. Existing rows keep their
 -- value — this insert does nothing on a re-run.
 insert into public.trip_settings (id, is_open) values (1, false) on conflict (id) do nothing;
+
+-- Now that the singleton row exists (fresh install) or was backfilled (upgrade),
+-- the seed default is no longer needed. A re-run keeps whatever the admin saved.
+alter table public.trip_settings alter column terms_text drop default;
 
 comment on table public.trip_settings is
   'Single-row configuration of the currently active jastip trip. It is the storefront read model; the trip itself lives in public.trips.';
@@ -287,6 +363,9 @@ create table if not exists public.orders (
   remaining_amount  bigint      not null default 0,
   payment_scheme    text        not null default 'DP',
   status            text        not null default 'PENDING_DP',
+  -- Consent evidence: set only when the buyer ticked the terms checkbox.
+  terms_accepted_at timestamptz,
+  terms_version     text,
   created_at        timestamptz not null default now(),
   updated_at        timestamptz not null default now(),
   constraint orders_code_len_chk  check (length(order_code) between 6 and 40),
@@ -336,6 +415,20 @@ alter table public.orders add constraint orders_scheme_chk
 
 comment on column public.orders.payment_scheme is
   'DP = 50% deposit now, balance on delivery; FULL = paid in full up front (dp_amount = total, remaining_amount = 0).';
+
+-- 0.17.0 — checkout consent. Nullable: every order placed before this version
+-- has none, and the RPC records it only when the payload says it was accepted.
+alter table public.orders add column if not exists terms_accepted_at timestamptz;
+alter table public.orders add column if not exists terms_version text;
+
+alter table public.orders drop constraint if exists orders_terms_version_len_chk;
+alter table public.orders add constraint orders_terms_version_len_chk
+  check (terms_version is null or length(btrim(terms_version)) <= 64);
+
+comment on column public.orders.terms_accepted_at is
+  'When the buyer accepted the store terms. Null for orders placed before 0.17.0 or without terms configured.';
+comment on column public.orders.terms_version is
+  'Opaque token for the terms wording accepted (see termsVersion() in js/config.js).';
 
 -- 0.11.0 — which trip this order belongs to. trip_city is a snapshot so an old
 -- order still reads correctly after the trip is renamed.
@@ -800,6 +893,8 @@ declare
   v_trip_city  text;
   v_scheme     text;
   v_pct        int;
+  v_terms_ok   boolean := false;
+  v_terms_ver  text;
   v_name       text;
   v_wa         text;
   v_address    text;
@@ -863,6 +958,15 @@ begin
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
   v_pct := case when v_scheme = 'FULL' then 100 else c_dp_pct end;
+
+  -- Consent is recorded, not enforced: a client cached before 0.17.0 must still
+  -- be able to check out, and the storefront is what requires the checkbox.
+  -- Anything that is not an explicit yes leaves both columns null.
+  v_terms_ok := lower(btrim(coalesce(payload ->> 'terms_accepted', 'false')))
+                in ('true', 't', '1', 'yes');
+  if v_terms_ok then
+    v_terms_ver := left(nullif(btrim(coalesce(payload ->> 'terms_version', '')), ''), 64);
+  end if;
 
   v_items := payload -> 'items';
   if v_items is null or jsonb_typeof(v_items) <> 'array' or jsonb_array_length(v_items) = 0 then
@@ -999,10 +1103,12 @@ begin
       insert into public.orders (
         id, order_code, customer_name, customer_wa, shipping_address, courier,
         total_amount, dp_amount, remaining_amount, payment_scheme, status,
+        terms_accepted_at, terms_version,
         trip_id, trip_city
       ) values (
         v_order_id, v_order_code, v_name, v_wa, v_address, v_courier,
         v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP',
+        case when v_terms_ok then now() else null end, v_terms_ver,
         v_trip_id, v_trip_city
       );
       exit;
@@ -1054,6 +1160,8 @@ begin
     'remaining_amount', v_remaining,
     'payment_scheme',   v_scheme,
     'status',           'PENDING_DP',
+    'terms_accepted',   v_terms_ok,
+    'terms_version',    v_terms_ver,
     'trip_id',          v_trip_id,
     'trip_city',        v_trip_city
   );
@@ -1071,7 +1179,7 @@ end;
 $fn$;
 
 comment on function public.submit_jastip_order(jsonb) is
-  'Atomically creates an order (server-side pricing + quota deduction). Callable by anon.';
+  'Atomically creates an order (server-side pricing + quota deduction + optional terms consent). Callable by anon.';
 
 -- Supabase's default privileges hand EXECUTE to anon/authenticated at CREATE
 -- time, which `revoke ... from public` does not undo: name the roles explicitly

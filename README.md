@@ -20,9 +20,13 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.13.0-footer-tagline.sql` (adds `trip_settings.footer_tagline`),
    `0.14.0-default-payment-scheme.sql` (adds
    `trip_settings.default_payment_scheme`, and moves the payment-window default
-   to 60 minutes) and `0.15.0-disiapkan-tracking-templates-taxonomy.sql` (adds
+   to 60 minutes), `0.15.0-disiapkan-tracking-templates-taxonomy.sql` (adds
    the `DISIAPKAN` status, `orders.tracking_number` / `tracking_url`,
-   `trip_settings.message_templates`, and the `categories` / `couriers` tables).
+   `trip_settings.message_templates`, and the `categories` / `couriers` tables),
+   `0.15.1-tracking-url-scheme.sql` (restricts tracking links to `http(s)`),
+   `0.16.0-forward-only-status.sql` (keeps status moves forward-only), and
+   `0.17.0-terms-consent.sql` (adds `trip_settings.terms_text` and the
+   `orders.terms_accepted_at` / `terms_version` audit columns).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -102,15 +106,16 @@ python3 -m http.server 8000
 ## How ordering works
 
 The storefront posts `{ product_id, quantity, notes, payment_scheme }` to the
-`submit_jastip_order()` RPC. Prices, jastip fees, quotas and the amount due are
+`submit_jastip_order()` RPC, plus `terms_accepted` / `terms_version` when the
+buyer ticked the consent box. Prices, jastip fees, quotas and the amount due are
 resolved server-side inside one transaction, so a tampered client cannot change
 what it pays or oversell a product. The customer then gets a `wa.me` link with
 the order code and the amount due pre-filled.
 
 Buyers pick one of exactly two payment options at checkout: **DP 50%** or
 **lunas 100%**. The percentage is a constant inside the RPC, not a setting —
-`payment_scheme` is the only thing the client sends, and any value other than
-`DP` or `FULL` is rejected with `VALIDATION_ERROR`.
+`payment_scheme` is the only payment choice the client sends, and any value
+other than `DP` or `FULL` is rejected with `VALIDATION_ERROR`.
 
 Stock is reserved the moment an order is created, so an abandoned cart holds it.
 Each order therefore has a payment window (`Batas waktu pembayaran`, default 60
@@ -139,11 +144,12 @@ error — PostgREST answers `PGRST202` for a function that is not there.
 
 ## Admin workflow
 
-1. **Trip** — destination city, payment window, PO close date, ETA, admin
-   WhatsApp, open/closed switch. Closing PO disables ordering in the storefront;
-   the payment window controls when unpaid orders expire. The DP percentage is
-   not editable: it is fixed at 50%, and buyers choose between that and paying
-   in full.
+1. **Trip** — location, payment window, default payment method, PO close date,
+   ETA, and the open/closed switch. *Lokasi* is deliberately broader than a
+   city: a trip can target an event, a pop-up or a specific store. Closing PO
+   disables ordering in the storefront; the payment window controls when unpaid
+   orders expire. The DP percentage is not editable: it is fixed at 50%, and
+   buyers choose between that and paying in full.
    "Mulai trip baru" archives the current trip (closed, no longer accepting
    orders) and opens the next one. Orders keep the trip they were placed under,
    so a finished trip stays readable as its own list. Every product is restocked
@@ -169,3 +175,20 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    so last month's orders cannot be mistaken for this month's. The number on the
    Pesanan tab is every order still waiting for payment, not just the ones on
    screen.
+4. **Setting** — store-wide fields that must survive a trip change: the admin
+   WhatsApp number, the footer tagline and the *Syarat & Ketentuan* text. Blank
+   tagline means no footer line; blank terms means checkout does not ask for
+   consent. Both are saved separately from the trip RPC.
+5. **Kategori** and **Kurir** — one editor each, shaped like Produk (form above,
+   list below). Renames cascade to products and old orders; deletes are refused
+   while a row is still in use.
+6. **Pesan** — WhatsApp templates. The defaults ship in `js/config.js`; the
+   admin's edits are stored as overrides, so a blank textarea means "use the
+   default". Unknown `{{tokens}}` are refused at save time.
+
+When the terms text is filled in, checkout shows a consent block. The buyer can
+open the full text in a dialog and must tick the box before `Buat Pesanan` is
+accepted. The order records the acceptance time and an opaque version token
+(hash of the wording), so you can tell which rules a buyer agreed to. The
+database records consent but does not require it, which keeps a cached older
+storefront able to check out; the storefront is the gate.

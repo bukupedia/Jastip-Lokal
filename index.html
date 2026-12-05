@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#1d5352" />
-  <meta name="description" content="Jastip Lokal Indonesia — titip beli oleh-oleh, kuliner, fashion, dan kerajinan langsung dari kota tujuan. Cukup DP 50%." />
+  <meta name="description" content="Jastip Lokal Indonesia — titip beli oleh-oleh, kuliner, fashion, dan kerajinan langsung dari lokasi tujuan. Cukup DP 50%." />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: https:; connect-src 'self' https://*.supabase.co wss://*.supabase.co; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'" />
-  <title>Jastip Lokal Indonesia — Titip Beli dari Kota Tujuan</title>
+  <title>Jastip Lokal Indonesia — Titip Beli dari Lokasi Tujuan</title>
 
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin />
@@ -395,6 +395,19 @@
                   class="w-full appearance-none rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm shadow-sm transition focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/25"></select>
         </div>
 
+        <div id="checkout-terms" class="hidden rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
+          <label for="co-terms" class="flex cursor-pointer items-start gap-3">
+            <input id="co-terms" name="terms_accepted" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-brand-600" />
+            <span class="text-xs leading-relaxed text-slate-600">
+              Saya sudah membaca dan menyetujui Syarat &amp; Ketentuan jastip.
+            </span>
+          </label>
+          <button id="terms-open" type="button"
+                  class="mt-2 text-xs font-bold text-brand-700 underline decoration-brand-300 underline-offset-2 transition hover:text-brand-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
+            Baca Syarat &amp; Ketentuan
+          </button>
+        </div>
+
         <p id="checkout-error" role="alert" hidden
            class="flex items-start gap-2 rounded-xl bg-rose-50 p-3 text-xs font-medium text-rose-700 ring-1 ring-inset ring-rose-200">
           <i class="fa-solid fa-circle-exclamation mt-0.5" aria-hidden="true"></i>
@@ -476,6 +489,27 @@
       </div>
     </div>
   </aside>
+
+  <!-- ===================== TERMS DIALOG ===================== -->
+  <dialog id="terms-dialog" aria-labelledby="terms-dialog-title" class="w-[min(34rem,92vw)] rounded-2xl p-0 backdrop:bg-slate-900/40">
+    <div class="flex max-h-[85vh] flex-col">
+      <header class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
+        <h2 id="terms-dialog-title" class="text-base font-extrabold text-slate-900">Syarat &amp; Ketentuan</h2>
+        <button id="terms-close" type="button"
+                class="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-600"
+                aria-label="Tutup syarat dan ketentuan">
+          <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+        </button>
+      </header>
+      <div id="terms-dialog-body" class="min-h-0 flex-1 overflow-y-auto whitespace-pre-line px-5 py-4 text-sm leading-relaxed text-slate-700"></div>
+      <footer class="shrink-0 border-t border-slate-200 px-5 py-3">
+        <button id="terms-accept" type="button"
+                class="w-full rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-brand-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
+          Saya sudah membaca
+        </button>
+      </footer>
+    </div>
+  </dialog>
 
   <!-- ===================== TOASTS ===================== -->
   <div id="toast-region" aria-live="polite" aria-atomic="false"

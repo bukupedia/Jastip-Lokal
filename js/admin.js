@@ -92,13 +92,16 @@ const AdminApi = (() => {
     'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp, ' +
     'pending_dp_expiry_minutes';
   const TRIP_COLUMNS_NO_SCHEME = `${TRIP_COLUMNS_BASE}, footer_tagline`;
-  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_SCHEME}, default_payment_scheme`;
+  const TRIP_COLUMNS_NO_TERMS = `${TRIP_COLUMNS_NO_SCHEME}, default_payment_scheme`;
+  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_TERMS}, terms_text`;
 
   /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
   let schemeSupported = false;
+  let termsSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
+  const supportsTerms = () => termsSupported;
 
   /**
    * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
@@ -147,16 +150,25 @@ const AdminApi = (() => {
     if (!error) {
       taglineSupported = true;
       schemeSupported = true;
+      termsSupported = true;
     } else if (isMissingSchema(error)) {
-      schemeSupported = false;
-      ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
+      termsSupported = false;
+      console.warn('[Admin] trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql');
+      ({ data, error } = await read(TRIP_COLUMNS_NO_TERMS));
       if (!error) {
         taglineSupported = true;
-        console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
+        schemeSupported = true;
       } else if (isMissingSchema(error)) {
-        taglineSupported = false;
-        console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
-        ({ data, error } = await read(TRIP_COLUMNS_BASE));
+        schemeSupported = false;
+        console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
+        ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
+        if (!error) {
+          taglineSupported = true;
+        } else if (isMissingSchema(error)) {
+          taglineSupported = false;
+          console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
+          ({ data, error } = await read(TRIP_COLUMNS_BASE));
+        }
       }
     }
     if (error) throw error;
@@ -182,11 +194,11 @@ const AdminApi = (() => {
 
   /**
    * Saves the whole Trip tab in one transaction (0.11.0). The RPC writes the
-   * trip row, the store-wide fields and the trip_settings mirror together; the
+   * trip row, the payment window and the trip_settings mirror together; the
    * old direct UPDATE stays as a fallback for a database without the migration,
    * where the panel must keep working even if trips cannot be attributed yet.
-   * @param {object} patch trip fields (city, close_date, arrival_estimate, is_open)
-   *   plus store-wide fields (admin_whatsapp, pending_dp_expiry_minutes)
+   * @param {object} patch trip fields (destination_city, close_date,
+   *   arrival_estimate, is_open, pending_dp_expiry_minutes, default_payment_scheme)
    */
   const saveTrip = async (patch) => {
     const tripFields = {
@@ -196,12 +208,11 @@ const AdminApi = (() => {
       is_open: Boolean(patch.is_open),
     };
 
-    const { footer_tagline: tagline, default_payment_scheme: scheme, ...legacyPatch } = patch;
+    const { default_payment_scheme: scheme, ...legacyPatch } = patch;
 
     const { error } = await getClient().rpc('admin_save_trip', {
       p_patch: {
         ...tripFields,
-        admin_whatsapp: patch.admin_whatsapp ?? null,
         pending_dp_expiry_minutes: patch.pending_dp_expiry_minutes,
       },
     });
@@ -218,20 +229,40 @@ const AdminApi = (() => {
       if (legacyError) throw legacyError;
     }
 
-    // Site settings, not trip state: written on their own so a trip save is
-    // never blocked by them, each skipped when its migration is absent.
-    const settings = {};
-    if (taglineSupported) settings.footer_tagline = tagline ?? null;
-    if (schemeSupported) settings.default_payment_scheme = normalizePaymentScheme(scheme);
-    if (Object.keys(settings).length > 0) {
+    // The payment default is site setting rather than trip state: written on
+    // its own so a trip save is never blocked by it, and skipped when its
+    // migration is absent.
+    if (schemeSupported) {
       const { error: settingsError } = await getClient()
         .from('trip_settings')
-        .update(settings)
+        .update({ default_payment_scheme: normalizePaymentScheme(scheme) })
         .eq('id', CONFIG.TRIP_SETTINGS_ID);
       if (settingsError) throw settingsError;
     }
 
     // Read it back so the form and the banner agree.
+    return fetchTrip();
+  };
+
+  /**
+   * Store-wide settings live on the same singleton row but are not trip state.
+   * One write carries every supported column, so three capability flags never
+   * mean three round trips. `admin_whatsapp` has existed since the first
+   * schema; the other two are skipped on an older database.
+   * @param {{ admin_whatsapp?: string|null, footer_tagline?: string|null,
+   *           terms_text?: string|null }} patch
+   */
+  const saveSettings = async (patch) => {
+    const values = { admin_whatsapp: patch.admin_whatsapp ?? null };
+    if (taglineSupported) values.footer_tagline = patch.footer_tagline ?? null;
+    if (termsSupported) values.terms_text = patch.terms_text ?? null;
+
+    const { error } = await getClient()
+      .from('trip_settings')
+      .update(values)
+      .eq('id', CONFIG.TRIP_SETTINGS_ID);
+    if (error) throw error;
+
     return fetchTrip();
   };
 
@@ -488,7 +519,8 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, fetchTrips, startTrip, isMissingSchema, supportsTagline, supportsScheme,
+    fetchTrip, saveTrip, saveSettings, fetchTrips, startTrip, isMissingSchema,
+    supportsTagline, supportsScheme, supportsTerms,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy,
     fetchMessageTemplates, saveMessageTemplates,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
@@ -578,7 +610,7 @@ const AdminUI = (() => {
       'login-error', 'login-error-text', 'login-submit', 'login-submit-spinner', 'login-submit-label',
       'admin-app', 'admin-email', 'logout-button', 'orders-count', 'admin-main',
       'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close', 'trip-close-hint',
-      'trip-arrival', 'trip-wa', 'trip-open', 'trip-submit', 'trip-submit-spinner',
+      'trip-arrival', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
       'product-name', 'product-description', 'product-category', 'product-store', 'product-price', 'product-fee',
@@ -590,14 +622,18 @@ const AdminUI = (() => {
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
-      'trip-tagline', 'trip-tagline-note', 'trip-default-scheme', 'trip-scheme-note',
+      'trip-default-scheme', 'trip-scheme-note',
       'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
-      'panel-pesan', 'panel-katalog', 'templates-list', 'templates-tokens',
+      'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
-      'category-form', 'category-new', 'category-add', 'category-list', 'category-error',
-      'courier-form', 'courier-new', 'courier-add', 'courier-list', 'courier-error',
-      'katalog-note',
+      'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
+      'category-list', 'category-error', 'categories-count', 'categories-empty',
+      'panel-kurir', 'courier-note', 'courier-form', 'courier-new', 'courier-add',
+      'courier-list', 'courier-error', 'couriers-count', 'couriers-empty',
+      'panel-setting', 'settings-form', 'setting-wa', 'setting-tagline', 'setting-tagline-note',
+      'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
+      'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
       'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
       'tracking-spinner', 'tracking-save-label',
@@ -612,7 +648,8 @@ const AdminUI = (() => {
     els.tabs = Array.from(document.querySelectorAll('[data-tab]'));
     els.panels = {
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
-      pesan: els.panelPesan, katalog: els.panelKatalog,
+      pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
+      setting: els.panelSetting,
     };
   };
 
@@ -710,14 +747,45 @@ const AdminUI = (() => {
     els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 60, 0, 20160));
     els.tripClose.value = toLocalInput(trip.close_date);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
-    els.tripWa.value = String(trip.admin_whatsapp ?? '');
-    if (els.tripTagline) els.tripTagline.value = String(trip.footer_tagline ?? '');
     if (els.tripDefaultScheme) {
       els.tripDefaultScheme.value = normalizePaymentScheme(trip.default_payment_scheme);
     }
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
     syncCloseHint();
+  };
+
+  /** Store-wide settings: same singleton row, different tab. */
+  const fillSettingsForm = (trip) => {
+    if (!trip) return;
+    if (els.settingWa) els.settingWa.value = String(trip.admin_whatsapp ?? '');
+    if (els.settingTagline) els.settingTagline.value = String(trip.footer_tagline ?? '');
+    if (els.settingTerms) els.settingTerms.value = String(trip.terms_text ?? '');
+    setTaglineAvailable(AdminApi.supportsTagline());
+    setTermsAvailable(AdminApi.supportsTerms());
+  };
+
+  const showSettingsError = (message) => {
+    const text = String(message ?? '').trim();
+    els.settingsError?.classList.toggle('hidden', !text);
+    if (els.settingsErrorText) els.settingsErrorText.textContent = text;
+  };
+
+  const setSettingsBusy = (busy) => {
+    if (els.settingsSubmit) {
+      els.settingsSubmit.disabled = busy;
+      els.settingsSubmit.setAttribute('aria-busy', String(busy));
+    }
+    els.settingsSubmitSpinner?.classList.toggle('hidden', !busy);
+    if (els.settingsSubmitLabel) {
+      els.settingsSubmitLabel.textContent = busy ? 'Menyimpan…' : 'Simpan pengaturan';
+    }
+  };
+
+  const setSettingsSavedAt = (date) => {
+    if (els.settingsSavedAt) {
+      els.settingsSavedAt.textContent = date ? `Terakhir disimpan ${formatDateTimeId(date)}` : '';
+    }
   };
 
   /** The "start a new trip" form has its own switch: it writes a different row. */
@@ -1225,11 +1293,20 @@ const AdminUI = (() => {
 
   /** Without 0.13.0 the tagline column is not there: disable it and say what to run. */
   const setTaglineAvailable = (available) => {
-    if (els.tripTagline) {
-      els.tripTagline.disabled = !available;
-      els.tripTagline.classList.toggle('opacity-60', !available);
+    if (els.settingTagline) {
+      els.settingTagline.disabled = !available;
+      els.settingTagline.classList.toggle('opacity-60', !available);
     }
-    els.tripTaglineNote?.classList.toggle('hidden', available);
+    els.settingTaglineNote?.classList.toggle('hidden', available);
+  };
+
+  /** Without 0.17.0 there is nowhere to store the terms: same treatment. */
+  const setTermsAvailable = (available) => {
+    if (els.settingTerms) {
+      els.settingTerms.disabled = !available;
+      els.settingTerms.classList.toggle('opacity-60', !available);
+    }
+    els.settingTermsNote?.classList.toggle('hidden', available);
   };
 
   /** Without 0.14.0 the default-scheme column is not there: same treatment. */
@@ -1336,6 +1413,7 @@ const AdminUI = (() => {
   const clearSensitive = () => {
     editingKey = '';
     els.tripForm?.reset();
+    els.settingsForm?.reset();
     els.productForm?.reset();
     els.productId.value = '';
     els.productFormTitle.textContent = 'Tambah Produk';
@@ -1362,6 +1440,8 @@ const AdminUI = (() => {
     els.ordersEmpty?.classList.add('hidden');
     els.adminEmail.textContent = '';
     els.tripSavedAt.textContent = '';
+    setSettingsSavedAt(null);
+    showSettingsError('');
     if (els.tripStatePill) {
       els.tripStatePill.textContent = '—';
       els.tripStatePill.className = 'badge bg-slate-100 text-slate-600';
@@ -1481,10 +1561,12 @@ const AdminUI = (() => {
     error: kind === 'categories' ? els.categoryError : els.courierError,
     input: kind === 'categories' ? els.categoryNew : els.courierNew,
     add: kind === 'categories' ? els.categoryAdd : els.courierAdd,
+    count: kind === 'categories' ? els.categoriesCount : els.couriersCount,
+    empty: kind === 'categories' ? els.categoriesEmpty : els.couriersEmpty,
   });
 
   const renderLookupList = (kind, rows) => {
-    const { list } = lookupNodes(kind);
+    const { list, count, empty } = lookupNodes(kind);
     if (!list) return;
     const items = Array.isArray(rows) ? rows : [];
     // Same reason as the templates: a rename being typed must survive a repaint.
@@ -1492,11 +1574,22 @@ const AdminUI = (() => {
     if (list.dataset.stamp === stamp) return;
     list.dataset.stamp = stamp;
 
+    if (count) {
+      count.textContent = items.length
+        ? `${items.length} ${kind === 'categories' ? 'kategori' : 'kurir'}`
+        : '';
+    }
+    empty?.classList.toggle('hidden', items.length > 0);
+
     if (items.length === 0) {
-      const empty = document.createElement('li');
-      empty.className = 'py-2 text-xs text-slate-500';
-      empty.textContent = 'Belum ada data.';
-      list.replaceChildren(empty);
+      if (empty) {
+        list.replaceChildren();
+        return;
+      }
+      const placeholder = document.createElement('li');
+      placeholder.className = 'py-2 text-xs text-slate-500';
+      placeholder.textContent = 'Belum ada data.';
+      list.replaceChildren(placeholder);
       return;
     }
 
@@ -1551,12 +1644,13 @@ const AdminUI = (() => {
   };
 
   const setTaxonomyAvailable = (available) => {
-    if (els.katalogNote) {
-      els.katalogNote.textContent = available
+    [els.categoryNote, els.courierNote].forEach((note) => {
+      if (!note) return;
+      note.textContent = available
         ? ''
         : 'Tabel kategori dan kurir belum ada. Jalankan supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql, lalu muat ulang.';
-      els.katalogNote.classList.toggle('hidden', available);
-    }
+      note.classList.toggle('hidden', available);
+    });
     ['categories', 'couriers'].forEach((kind) => {
       const { input, add, list } = lookupNodes(kind);
       if (input) input.disabled = !available;
@@ -1613,6 +1707,10 @@ const AdminUI = (() => {
     showLoginError,
     setSessionEmail,
     fillTripForm,
+    fillSettingsForm,
+    showSettingsError,
+    setSettingsBusy,
+    setSettingsSavedAt,
     renderTripState,
     syncCloseHint,
     setTripBusy,
@@ -1644,6 +1742,7 @@ const AdminUI = (() => {
     renderTripFilterOptions,
     setTripAttributionAvailable,
     setTaglineAvailable,
+    setTermsAvailable,
     setSchemeAvailable,
     renderOrderQuery,
     syncStatusAction,
@@ -1661,7 +1760,7 @@ const AdminUI = (() => {
  * ==========================================================================*/
 const AdminApp = (() => {
   const { els } = AdminUI;
-  const busy = { login: false, trip: false, startTrip: false, product: false, orders: false };
+  const busy = { login: false, trip: false, startTrip: false, settings: false, product: false, orders: false };
   let authSubscription = null;
 
   /* ------------------------------------------------------------ rendering */
@@ -1756,8 +1855,12 @@ const AdminApp = (() => {
       loaded: true,
     });
 
-    if (trip) AdminUI.fillTripForm(trip);
+    if (trip) {
+      AdminUI.fillTripForm(trip);
+      AdminUI.fillSettingsForm(trip);
+    }
     AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
+    AdminUI.setTermsAvailable(AdminApi.supportsTerms());
     AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
@@ -2051,12 +2154,10 @@ const AdminApp = (() => {
     const expiryRaw = String(els.tripExpiry.value ?? '').trim();
     const closeRaw = String(els.tripClose.value ?? '').trim();
     const arrival = String(els.tripArrival.value ?? '').trim();
-    const wa = String(els.tripWa.value ?? '').trim();
-    const tagline = String(els.tripTagline?.value ?? '').trim();
     const scheme = normalizePaymentScheme(els.tripDefaultScheme?.value);
 
     if (city.length < 1 || city.length > 80) {
-      return { ok: false, message: 'Kota tujuan wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
+      return { ok: false, message: 'Lokasi wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
     }
     const expiry = Number(expiryRaw);
     if (!expiryRaw || !Number.isInteger(expiry) || expiry < 0 || expiry > 20160) {
@@ -2068,12 +2169,6 @@ const AdminApp = (() => {
     if (arrival.length > 120) {
       return { ok: false, message: 'Estimasi tiba maksimal 120 karakter.', focus: els.tripArrival };
     }
-    if (wa && !isValidWaNumber(wa)) {
-      return { ok: false, message: 'Nomor WhatsApp admin tidak valid (contoh: 08123456789).', focus: els.tripWa };
-    }
-    if (tagline.length > 200) {
-      return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.tripTagline };
-    }
 
     return {
       ok: true,
@@ -2082,8 +2177,6 @@ const AdminApp = (() => {
         pending_dp_expiry_minutes: expiry,
         close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
         arrival_estimate: arrival || null,
-        admin_whatsapp: wa ? normalizePhoneId(wa) : null,
-        footer_tagline: tagline || null,
         default_payment_scheme: scheme,
         is_open: Boolean(els.tripOpen.checked),
       },
@@ -2121,6 +2214,62 @@ const AdminApp = (() => {
     }
   };
 
+  /* ---------------------------------------------------------------- settings */
+  const readSettingsForm = () => {
+    const wa = String(els.settingWa?.value ?? '').trim();
+    const tagline = String(els.settingTagline?.value ?? '').trim();
+    const terms = String(els.settingTerms?.value ?? '').trim();
+
+    if (wa && !isValidWaNumber(wa)) {
+      return { ok: false, message: 'Nomor WhatsApp admin tidak valid (contoh: 08123456789).', focus: els.settingWa };
+    }
+    if (AdminApi.supportsTagline() && tagline.length > 200) {
+      return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.settingTagline };
+    }
+    if (AdminApi.supportsTerms() && terms.length > 5000) {
+      return { ok: false, message: 'Syarat & Ketentuan maksimal 5000 karakter.', focus: els.settingTerms };
+    }
+
+    return {
+      ok: true,
+      patch: {
+        admin_whatsapp: wa ? normalizePhoneId(wa) : null,
+        footer_tagline: tagline || null,
+        terms_text: terms || null,
+      },
+    };
+  };
+
+  const handleSettingsSubmit = async (event) => {
+    event.preventDefault();
+    if (busy.settings) return;
+
+    const values = readSettingsForm();
+    if (!values.ok) {
+      AdminUI.showSettingsError(values.message);
+      values.focus?.focus();
+      return;
+    }
+
+    busy.settings = true;
+    AdminUI.setSettingsBusy(true);
+    AdminUI.showSettingsError('');
+
+    try {
+      const saved = await AdminApi.saveSettings(values.patch);
+      AdminStore.set({ trip: saved });
+      AdminUI.fillSettingsForm(saved);
+      AdminUI.setSettingsSavedAt(new Date());
+      AdminUI.showToast('Pengaturan toko disimpan.', 'success');
+    } catch (error) {
+      console.error('[Admin] saveSettings failed', error);
+      AdminUI.showSettingsError(mapDbError(error));
+    } finally {
+      busy.settings = false;
+      AdminUI.setSettingsBusy(false);
+    }
+  };
+
   /* ------------------------------------------------------- new trip (0.11.0) */
   const armStartTrip = () => {
     const button = els.tripStartSubmit;
@@ -2148,7 +2297,7 @@ const AdminApp = (() => {
     const eta = String(els.tripStartArrival?.value ?? '').trim();
 
     if (city.length < 1 || city.length > 80) {
-      AdminUI.showToast('Kota tujuan trip baru wajib diisi, maksimal 80 karakter.', 'error');
+      AdminUI.showToast('Lokasi trip baru wajib diisi, maksimal 80 karakter.', 'error');
       els.tripStartCity?.focus();
       return;
     }
@@ -2709,6 +2858,7 @@ const AdminApp = (() => {
     });
 
     els.tripForm?.addEventListener('submit', handleTripSubmit);
+    els.settingsForm?.addEventListener('submit', handleSettingsSubmit);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.productForm?.addEventListener('submit', handleProductSubmit);
     els.productCancel?.addEventListener('click', cancelEditProduct);

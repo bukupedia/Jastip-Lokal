@@ -11,6 +11,26 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Jastip terms and checkout consent.** `trip_settings.terms_text` holds the
+  rules the buyer must accept — payment deadlines, stock/event/price changes,
+  cancellation/refund, and courier delivery. Checkout shows a consent block
+  only when the text is non-empty; the buyer can open a scrollable dialog and
+  must tick the box before `Buat Pesanan` is accepted. The accepted wording is
+  recorded on the order (`terms_accepted_at`, `terms_version`, an opaque hash)
+  for the audit trail, but the RPC does not require it, so a cached pre-0.17
+  client can still check out. Blanking the text disables the gate. The admin
+  edits it on the new **Setting** tab; the default wording ships with the
+  migration and is not resurrected if the admin clears it. Apply
+  `supabase/migrations/0.17.0-terms-consent.sql` before deploying this frontend.
+
+- **Separate `Kategori`, `Kurir`, and `Setting` tabs.** The old `Katalog` tab
+  bundled product categories and couriers under a word that usually means the
+  product catalogue itself. Categories and couriers now have one tab each,
+  shaped like Produk (form on top, list below), and store-wide settings
+  (`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`) moved out of the Trip
+  tab into `Setting`. Trip-specific fields stay on Trip. Each new editor keeps
+  the same feature probe and "run this migration" note as the tab it replaces.
+
 - **`Disiapkan` status.** Between `Barang Dibeli` and `Dikirim`, so the buyer
   learns the parcel is being packed before it leaves. It is a new value in
   `orders.status` and `order_events`, in `ORDER_STATUS_FLOW` / `STEP_FLOW`, in
@@ -33,13 +53,14 @@ Versions track the build phases: the minor number moves when a phase lands, and
   row's WhatsApp button uses the template that matches the status, and a
   `Pesan lain…` picker reaches the rest.
 
-- **Editable categories and couriers.** The Katalog tab adds, renames and
-  deletes both lists. They moved from `js/config.js` into `public.categories`
-  and `public.couriers` (public read, admin write), seeded with the values the
-  site shipped with. `products.category` is now a foreign key to the category
-  name (`on update cascade`), so a rename follows into the catalogue, and a row
-  still in use cannot be deleted. The storefront and the panel read the tables
-  and fall back to the built-in lists when they are missing or empty.
+- **Editable categories and couriers.** The Kategori and Kurir tabs add,
+  rename and delete both lists. They moved from `js/config.js` into
+  `public.categories` and `public.couriers` (public read, admin write), seeded
+  with the values the site shipped with. `products.category` is now a foreign
+  key to the category name (`on update cascade`), so a rename follows into the
+  catalogue, and a row still in use cannot be deleted. The storefront and the
+  panel read the tables and fall back to the built-in lists when they are
+  missing or empty.
 
 - The orders tab filters by courier, next to Trip: "Semua kurir" plus the six
   labels from `COURIERS`, matched with `eq('courier', …)` so the count matches
@@ -119,6 +140,13 @@ Versions track the build phases: the minor number moves when a phase lands, and
   shift the filter or 400 the request, and `* % _` are ILIKE wildcards.
 
 ### Changed
+
+- `Kota tujuan` is now `Lokasi` on the Trip form, the `Mulai trip baru` form,
+  and the storefront fallback. Jastip trips are not always city-bound: they can
+  target a specific store, an event or pop-up, or a country, so the field reads
+  `Nama Kota/Event/Nama Toko`. The default `Pembayaran diterima` WhatsApp copy
+  now says the item will be bought when the admin arrives at the destination,
+  matching the wording the other payment messages already used.
 
 - Checkout offers **Lalamove** and **Grab Express** alongside JNE, J&T, Paxel and
   GoSend, and starts on **GoSend** instead of the first option in the list. The

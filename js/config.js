@@ -10,6 +10,7 @@
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, findMessageTemplate, messageTemplateBody,
  * renderMessageTemplate, messageTemplateFor, messageTemplateApplies,
  * messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
+ * termsVersion,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -455,8 +456,8 @@ function statusHint(status, scheme) {
         : 'Pesanan sudah kami terima. Mohon transfer DP, lalu kirim bukti transfernya ke admin lewat WhatsApp.';
     case 'DP_PAID':
       return isFull
-        ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan.'
-        : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di kota tujuan, sisa pelunasan dibayar setelah barang tiba.';
+        ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan.'
+        : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan, sisa pelunasan dibayar setelah barang tiba.';
     case 'PURCHASED':
       return 'Barang sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.';
     case 'DISIAPKAN':
@@ -516,7 +517,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'paid',
     label: 'Pembayaran diterima',
     statuses: ['DP_PAID'],
-    body: 'Halo {{nama}}, pembayaran pesanan {{kode}} sudah kami terima. Barang akan dibelikan saat admin tiba di kota tujuan. Terima kasih!',
+    body: 'Halo {{nama}}, pembayaran pesanan {{kode}} sudah kami terima. Barang akan dibelikan saat admin tiba di lokasi tujuan. Terima kasih!',
   },
   {
     id: 'purchased',
@@ -679,6 +680,26 @@ function unknownMessageTokens(body) {
     .map((raw) => raw.slice(2, -2).trim())
     .filter((name) => name && !known.has(name));
   return [...new Set(names)];
+}
+
+/* ------------------------------------------------------------------- terms */
+
+/**
+ * A stable token for the terms text the buyer agreed to. The order stores it,
+ * so an admin can later tell which wording a checkout accepted. FNV-1a is
+ * enough here: this is a version marker, not a security primitive.
+ * @param {unknown} text
+ * @returns {string} '' when there are no terms
+ */
+function termsVersion(text) {
+  const value = String(text ?? '').trim();
+  if (!value) return '';
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `t${(hash >>> 0).toString(16)}-${value.length}`;
 }
 
 /* ---------------------------------------------------------------- tracking */
