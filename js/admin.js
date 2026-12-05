@@ -21,17 +21,12 @@
 'use strict';
 
 /* ORDER_STATUS_LABELS and statusLabel() live in js/config.js: the storefront's
-   "Cek pesanan" page describes the same statuses, and one copy cannot drift. */
+   "Cek pesanan" page describes the same statuses, and one copy cannot drift.
+   ORDER_STATUS_FLOW lives there too, for the same reason: it is the order the
+   database enforces in apply_order_status(). */
 
-/** Primary happy path shown by the "next step" button. */
-const ORDER_STATUS_FLOW = Object.freeze([
-  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED',
-]);
-
-/** Every value the select offers, in workflow order. */
-const ORDER_STATUS_ORDER = Object.freeze([
-  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED',
-]);
+/** Every value the status filter offers, in workflow order. */
+const ORDER_STATUS_ORDER = Object.freeze([...ORDER_STATUS_FLOW, 'CANCELLED']);
 
 /** A finished order is read-only: its stock and payment trail must not be reopened by a stray click. */
 const ORDER_STATUS_TERMINAL = Object.freeze(['COMPLETED', 'CANCELLED']);
@@ -1011,15 +1006,19 @@ const AdminUI = (() => {
 
     const select = row.querySelector('[data-status]');
     select.id = `order-status-${order.id}`;
+    const current = ORDER_STATUS_LABELS[order.status] ? order.status : 'PENDING_DP';
+    // Only targets the database will accept: forward steps plus cancellation,
+    // and only the ones this database knows about (DISIAPKAN predates a
+    // migration). The current status stays first so the select opens on it.
+    const targets = statusTargets(current).filter((value) => availableStatuses().includes(value));
     select.replaceChildren(
-      ...availableStatuses().map((value) => {
+      ...[current, ...targets].map((value) => {
         const option = document.createElement('option');
         option.value = value;
         option.textContent = statusLabel(value, scheme);
         return option;
       })
     );
-    const current = ORDER_STATUS_LABELS[order.status] ? order.status : 'PENDING_DP';
     select.value = current;
     select.dataset.previous = current;
     const final = ORDER_STATUS_TERMINAL.includes(current);
