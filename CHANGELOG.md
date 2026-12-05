@@ -140,6 +140,31 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Fixed
 
+- The `Pesan lain…` picker offered every template on every row, so two clicks
+  could ask a buyer to transfer money for a cancelled order, or to pay a bill
+  already settled in full. `messageTemplateApplies()` (`js/config.js`) now drops
+  the templates a row contradicts: `Tagih sisa pelunasan` when nothing is left to
+  collect or the order is cancelled, the payment nudge and the receipt on the
+  wrong side of the first payment, and `Dikirim + resi` with no resi to quote.
+  The rest stay, because re-sending an earlier message is deliberate — that is
+  what the picker is for.
+
+- The picker sent on `change`, and a native select fires that on every arrow key,
+  so arrowing through the menu opened one WhatsApp tab per keypress. The choice
+  is staged now and the row's `Kirim` button sends it, the same shape as the
+  status column. A buyer number that cannot be used reports a toast instead of
+  resetting the picker in silence.
+
+- A saved template could carry a `{{placeholder}}` the renderer does not know.
+  It was left in the message as typed and sent to the customer. `saveTemplates()`
+  refuses the save and names the token.
+
+- `cek.html` printed "Sisa pelunasan" on cancelled orders — `lookup_order()`
+  still returns the stored remainder — so a `Dibatalkan` order read like an
+  unpaid bill. The row is hidden when `hasOutstandingBalance()` says nothing is
+  owed, which also covers the settled full-payment orders that used to say
+  "Sisa Rp 0".
+
 - A `hidden` class did nothing on an element that also carried a `@apply`-ed
   button class: the custom CSS block is emitted after the Tailwind utilities, so
   `.btn-ghost { display: inline-flex }` won. The orders panel's Reset button was

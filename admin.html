@@ -614,9 +614,12 @@
         <a data-contact class="btn-wa px-3 py-1.5 text-xs" target="_blank" rel="noopener noreferrer">
           <i class="fa-brands fa-whatsapp" aria-hidden="true"></i> Hubungi
         </a>
-        <select data-message aria-label="Kirim pesan lain" class="mt-1.5 w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600">
-          <option value="">Pesan lain…</option>
-        </select>
+        <div class="mt-1.5 flex items-stretch gap-1">
+          <select data-message aria-label="Pilih pesan WhatsApp" class="w-full min-w-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600">
+            <option value="">Pesan lain…</option>
+          </select>
+          <button type="button" data-message-send class="shrink-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-40" disabled>Kirim</button>
+        </div>
         <p data-tracking-line class="mt-1.5 hidden break-all text-[11px] leading-snug text-slate-500"></p>
         <button type="button" data-tracking class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
           <i class="fa-solid fa-truck-fast mr-1" aria-hidden="true"></i> Isi resi
