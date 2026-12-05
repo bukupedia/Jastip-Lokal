@@ -5,7 +5,8 @@
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
- * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, statusLabel, statusHint,
+ * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
+ * statusTargets, statusHint,
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, findMessageTemplate, messageTemplateBody,
  * renderMessageTemplate, messageTemplateFor,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
@@ -410,6 +411,32 @@ const ORDER_STATUS_SHORT = Object.freeze({
   COMPLETED: 'Selesai',
   CANCELLED: 'Dibatalkan',
 });
+
+/**
+ * The forward workflow, in order. apply_order_status() enforces this same order
+ * in the database: a status may only move along this list (skipping is fine),
+ * which is what keeps "Menunggu DP" the state of a fresh checkout rather than
+ * something an operator can put an old order back into.
+ */
+const ORDER_STATUS_FLOW = Object.freeze([
+  'PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED',
+]);
+
+/**
+ * Statuses an order may move to from `status`, mirroring the transition rules
+ * in apply_order_status(): forward only, CANCELLED from anywhere, and a
+ * cancelled order may be reactivated — but never back to PENDING_DP, which the
+ * expiry sweeper would cancel again on the next storefront visit.
+ * @param {string} status
+ * @returns {string[]}
+ */
+function statusTargets(status) {
+  const current = String(status ?? '').trim().toUpperCase();
+  if (current === 'CANCELLED') return [...ORDER_STATUS_FLOW.slice(1)];
+  const index = ORDER_STATUS_FLOW.indexOf(current);
+  const forward = index >= 0 ? ORDER_STATUS_FLOW.slice(index + 1) : [];
+  return [...forward, 'CANCELLED'];
+}
 
 /**
  * What the buyer should do next, in their words. The admin panel does not use

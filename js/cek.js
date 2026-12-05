@@ -83,7 +83,7 @@ const LookupUI = (() => {
     CANCELLED: 'cancelled',
   });
 
-  /** Must match ORDER_STATUS_FLOW in js/admin.js, minus the cancellation branch. */
+  /** Must match ORDER_STATUS_FLOW in js/config.js, minus the cancellation branch. */
   const STEP_FLOW = Object.freeze(['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED']);
 
   const cacheElements = () => {

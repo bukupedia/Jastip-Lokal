@@ -45,20 +45,23 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
   calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy,
   msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
   sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
-  ORDER_STATUS_SHORT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
+  ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusTargets,
+  MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
   renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
   normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
 const migration0151 = read('supabase/migrations/0.15.1-tracking-url-scheme.sql');
+const schemaSrc = read('supabase/schema.sql');
+const migration016 = read('supabase/migrations/0.16.0-forward-only-status.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -296,6 +299,85 @@ check('final orders cannot be moved by a stray click', () => {
     'terminal statuses should be declared explicitly'
   );
   assert.ok(/select\.disabled = final/.test(adminSrc), 'the status select is not locked on final orders');
+});
+
+check('status moves are forward-only', () => {
+  // The RPC used to accept any status -> any status. Putting an old order back
+  // to PENDING_DP handed it to release_expired_orders(), which cancels every
+  // PENDING_DP order past the payment window on the next storefront visit: the
+  // admin changed the status and the order cancelled itself minutes later.
+  assert.deepEqual(
+    [...statusTargets('PENDING_DP')],
+    ['DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'],
+    'a fresh order walks forward and can be cancelled'
+  );
+  assert.deepEqual([...statusTargets('SHIPPED')], ['COMPLETED', 'CANCELLED']);
+  assert.deepEqual([...statusTargets('COMPLETED')], ['CANCELLED'], 'a finished order can only be cancelled');
+  assert.deepEqual(
+    [...statusTargets('CANCELLED')],
+    ['DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED'],
+    'a cancelled order can be reactivated, but never as a fresh checkout'
+  );
+  assert.deepEqual([...statusTargets('BOGUS')], ['CANCELLED'], 'an unknown status offers nothing but cancel');
+  assert.deepEqual([...statusTargets(null)], ['CANCELLED'], 'a missing status must not throw');
+  ORDER_STATUS_FLOW.forEach((status) => {
+    assert.ok(!statusTargets(status).includes('PENDING_DP'), `${status} must never go back to PENDING_DP`);
+  });
+});
+
+check('the workflow order is defined once', () => {
+  assert.match(configSrc, /const ORDER_STATUS_FLOW = Object\.freeze\(\[/);
+  assert.ok(!/const ORDER_STATUS_FLOW/.test(adminSrc), 'admin.js must not redefine the workflow order');
+  assert.match(
+    adminSrc,
+    /const ORDER_STATUS_ORDER = Object\.freeze\(\[\.\.\.ORDER_STATUS_FLOW, 'CANCELLED'\]\)/,
+    'the filter list must be derived from the workflow, not typed out again'
+  );
+});
+
+check('the panel offers only the targets the database accepts', () => {
+  assert.match(
+    adminSrc,
+    /const targets = statusTargets\(current\)\.filter\(\(value\) => availableStatuses\(\)\.includes\(value\)\)/,
+    'the row select must offer forward targets the database in front of it knows'
+  );
+  assert.ok(
+    !/availableStatuses\(\)\.map\(/.test(adminSrc),
+    'the row select must not list every status again'
+  );
+});
+
+check('the database enforces the same forward-only rule', () => {
+  assert.match(schemaSrc, /create or replace function public\.order_status_rank/);
+  assert.match(schemaSrc, /v_to_rank <= v_from_rank/, 'a backwards step must be refused');
+  assert.match(schemaSrc, /hint = 'INVALID_TRANSITION'/);
+  assert.match(
+    schemaSrc,
+    /if v_order\.status = 'CANCELLED' then\s+if v_status = 'PENDING_DP' then[\s\S]{0,160}INVALID_TRANSITION/,
+    'reactivation must not recreate the state the sweeper cancels'
+  );
+  assert.match(migration016, /v_to_rank <= v_from_rank/, 'the migration must carry the same rule');
+  assert.match(
+    migration016,
+    /supabase\/tests\/0\.16\.0-status-transitions\.sql/,
+    'the migration must point at the behavioural test for these rules'
+  );
+  assert.match(migration016, /if v_status = 'PENDING_DP' then/, 'the migration must refuse PENDING_DP on revive');
+});
+
+check('reactivation reserves stock in one guarded statement', () => {
+  // Check-then-decrement let a checkout take the last unit in between, which
+  // drove quota_available negative.
+  assert.match(
+    schemaSrc,
+    /set quota_available = p\.quota_available - v_item\.quantity\s+where p\.id = v_item\.product_id\s+and p\.quota_available >= v_item\.quantity/
+  );
+  assert.ok(!/into v_short/.test(schemaSrc), 'the check-then-decrement pair is the thing that raced');
+  assert.match(
+    schemaSrc,
+    /if not found then\s+select p\.name into v_name[\s\S]{0,400}P0003/,
+    'a failed reservation must report OUT_OF_STOCK, not a constraint error'
+  );
 });
 
 check('a native select change never writes to the database', () => {
@@ -1061,12 +1143,12 @@ check('Disiapkan sits between Dibeli and Dikirim, in every list that names it', 
     return match ? [...match[1].matchAll(/'([A-Z_]+)'/g)].map((item) => item[1]) : [];
   };
 
-  assert.deepEqual(statuses(adminSrc, 'ORDER_STATUS_FLOW'), flow, 'the admin next-step path');
+  assert.deepEqual(statuses(configSrc, 'ORDER_STATUS_FLOW'), flow, 'the admin next-step path');
   assert.deepEqual(statuses(cekSrc, 'STEP_FLOW'), flow, 'the buyer trail walks the same path');
-  assert.deepEqual(
-    statuses(adminSrc, 'ORDER_STATUS_ORDER'),
-    [...flow, 'CANCELLED'],
-    'the status select offers every value once'
+  assert.match(
+    adminSrc,
+    /const ORDER_STATUS_ORDER = Object\.freeze\(\[\.\.\.ORDER_STATUS_FLOW, 'CANCELLED'\]\)/,
+    'the status filter offers every value once, derived from the flow'
   );
 
   assert.equal(ORDER_STATUS_SHORT.DISIAPKAN, 'Disiapkan');

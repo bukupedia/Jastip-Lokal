@@ -1090,6 +1090,11 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 --      2. the status update itself (orders_status_chk still applies)
 --      3. an order_events row with the acting admin
 --
+--    Transitions are forward-only since 0.16.0: PENDING_DP -> … -> COMPLETED,
+--    skipping steps is allowed, CANCELLED is reachable from any status, and a
+--    cancelled order can be reactivated but never back to PENDING_DP (the
+--    expiry sweeper owns that state and would cancel it again).
+--
 --    `for update` on the order row serialises concurrent admin clicks, so a
 --    double click cannot restore the same quota twice.
 --
@@ -1098,17 +1103,39 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 --    no help here, so this check is the whole gate.
 --
 --    Returns: { status, previous, changed }
---    Error codes: 22023 VALIDATION_ERROR, P0002 ORDER_NOT_FOUND,
---                 P0003 OUT_OF_STOCK (re-activating a cancelled order whose
---                 stock has since been sold), 42501 FORBIDDEN, P0001 internal.
+--    Error codes: 22023 VALIDATION_ERROR or INVALID_TRANSITION (backwards
+--                 move), P0002 ORDER_NOT_FOUND, P0003 OUT_OF_STOCK
+--                 (re-activating a cancelled order whose stock has since been
+--                 sold), 42501 FORBIDDEN, P0001 internal.
 -- ----------------------------------------------------------------------------
 -- ----------------------------------------------------------------------------
 -- 6a. apply_order_status — INTERNAL: the single implementation of a status move
 --     Performs no authorisation of its own; it trusts its caller. Never grant
 --     it to a client role (see the revoke below) or anyone could move any order.
+--     Moves are forward-only (0.16.0): see the rules inside the function.
 -- ----------------------------------------------------------------------------
 drop function if exists public.admin_set_order_status(uuid, text);
 drop function if exists public.apply_order_status(uuid, text, uuid);
+
+create or replace function public.order_status_rank(p_status text)
+returns int
+language sql
+immutable
+as $fn$
+  select case upper(btrim(coalesce(p_status, '')))
+           when 'PENDING_DP' then 1
+           when 'DP_PAID'    then 2
+           when 'PURCHASED'  then 3
+           when 'DISIAPKAN'  then 4
+           when 'SHIPPED'    then 5
+           when 'COMPLETED'  then 6
+         end;
+$fn$;
+
+comment on function public.order_status_rank(text) is
+  'Position of a status in the forward workflow, null for CANCELLED or an unknown value. Internal.';
+
+revoke all on function public.order_status_rank(text) from public, anon, authenticated;
 
 create or replace function public.apply_order_status(
   p_order_id        uuid,
@@ -1123,12 +1150,14 @@ security definer
 set search_path = ''
 as $fn$
 declare
-  v_order    public.orders;
-  v_status   text;
-  v_short    text;
-  v_item     record;
-  v_tracking text;
-  v_url      text;
+  v_order     public.orders;
+  v_status    text;
+  v_from_rank int;
+  v_to_rank   int;
+  v_name      text;
+  v_item      record;
+  v_tracking  text;
+  v_url       text;
 begin
   v_status := upper(btrim(coalesce(p_status, '')));
   if v_status not in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED') then
@@ -1189,6 +1218,25 @@ begin
     );
   end if;
 
+  -- ---- transition rules -----------------------------------------------------
+  -- Cancelling is always allowed; reactivating a cancelled order is allowed.
+  -- Everything else has to move forward: a backwards step re-opens a state the
+  -- workflow has already left, and PENDING_DP in particular belongs to a fresh
+  -- checkout that release_expired_orders() will cancel on its next run.
+  if v_order.status = 'CANCELLED' then
+    if v_status = 'PENDING_DP' then
+      raise exception 'Pesanan yang sudah dibatalkan tidak bisa diaktifkan kembali ke Menunggu DP.'
+        using errcode = '22023', hint = 'INVALID_TRANSITION';
+    end if;
+  elsif v_status <> 'CANCELLED' then
+    v_from_rank := public.order_status_rank(v_order.status);
+    v_to_rank   := public.order_status_rank(v_status);
+    if v_from_rank is null or v_to_rank is null or v_to_rank <= v_from_rank then
+      raise exception 'Status pesanan hanya bisa maju. Pilih langkah berikutnya atau batalkan pesanan.'
+        using errcode = '22023', hint = 'INVALID_TRANSITION';
+    end if;
+  end if;
+
   -- ---- quota compensation ---------------------------------------------------
   -- Product by product, ascending id: submit_jastip_order() locks products in
   -- that same order, so a cancel can never deadlock against a checkout.
@@ -1206,18 +1254,9 @@ begin
     end loop;
 
   elsif v_order.status = 'CANCELLED' then
-    select p.name into v_short
-      from public.order_items i
-      join public.products p on p.id = i.product_id
-     where i.order_id = p_order_id
-       and p.quota_available < i.quantity
-     limit 1;
-
-    if v_short is not null then
-      raise exception 'Stok "%" sudah habis, pesanan ini tidak bisa diaktifkan lagi.', v_short
-        using errcode = 'P0003', hint = 'OUT_OF_STOCK';
-    end if;
-
+    -- Reserving stock again. The guard lives inside the UPDATE so the check and
+    -- the decrement cannot be split by a checkout that takes the last unit in
+    -- between; a plain check-then-update could drive quota_available negative.
     for v_item in
       select i.product_id, sum(i.quantity)::int as quantity
         from public.order_items i
@@ -1225,9 +1264,17 @@ begin
        group by i.product_id
        order by i.product_id
     loop
-      update public.products
-         set quota_available = quota_available - v_item.quantity
-       where id = v_item.product_id;
+      update public.products p
+         set quota_available = p.quota_available - v_item.quantity
+       where p.id = v_item.product_id
+         and p.quota_available >= v_item.quantity;
+
+      if not found then
+        select p.name into v_name from public.products p where p.id = v_item.product_id;
+        raise exception 'Stok "%" sudah habis, pesanan ini tidak bisa diaktifkan lagi.',
+                        coalesce(v_name, 'produk')
+          using errcode = 'P0003', hint = 'OUT_OF_STOCK';
+      end if;
     end loop;
   end if;
 
@@ -1249,7 +1296,7 @@ end;
 $fn$;
 
 comment on function public.apply_order_status(uuid, text, uuid, text, text) is
-  'Internal: status move + tracking + quota compensation + audit row. No authorisation of its own.';
+  'Internal: forward-only status move + tracking + quota compensation + audit row. No authorisation of its own.';
 
 revoke all on function public.apply_order_status(uuid, text, uuid, text, text)
   from public, anon, authenticated;
