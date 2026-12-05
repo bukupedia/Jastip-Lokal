@@ -8,7 +8,8 @@
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, findMessageTemplate, messageTemplateBody,
- * renderMessageTemplate, messageTemplateFor,
+ * renderMessageTemplate, messageTemplateFor, messageTemplateApplies,
+ * messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -606,6 +607,79 @@ const renderMessageTemplate = (body, vars) => {
     })
     .slice(0, MESSAGE_TEMPLATE_MAX * 2);
 };
+
+/**
+ * True when the order still has a balance the buyer could be asked to pay.
+ * A cancelled order owes nothing, and a zero remainder has nothing to collect.
+ * @param {object} order
+ * @returns {boolean}
+ */
+function hasOutstandingBalance(order) {
+  const status = String(order?.status ?? '').trim().toUpperCase();
+  if (status === 'CANCELLED') return false;
+  return Math.max(0, Math.trunc(Number(order?.remaining_amount) || 0)) > 0;
+}
+
+/**
+ * Whether a template's premise still holds for this order. Only the ones a row
+ * contradicts are dropped — a payment nudge on a dead or already-paid order, a
+ * balance reminder with nothing to collect, a "shipped" note with no resi. The
+ * rest stay available, because re-sending an earlier message is deliberate.
+ * @param {{id: string}} template
+ * @param {object} order
+ * @returns {boolean}
+ */
+function messageTemplateApplies(template, order) {
+  const id = String(template?.id ?? '');
+  const status = String(order?.status ?? '').trim().toUpperCase();
+  const cancelled = status === 'CANCELLED';
+  const awaitingFirstPayment = status === 'PENDING_DP';
+  const tracking = String(order?.tracking_number ?? '').trim()
+    || String(order?.tracking_url ?? '').trim();
+
+  switch (id) {
+    case 'confirmed':
+    case 'payment_reminder':
+      // Both ask for the money that is only owed before the first payment.
+      return !cancelled && (status === '' || awaitingFirstPayment);
+    case 'paid':
+      // "Pembayaran sudah kami terima" is a money claim, false while unpaid.
+      return !cancelled && !awaitingFirstPayment;
+    case 'remaining_balance':
+      // Nothing to collect at zero, nothing owed once cancelled, and before the
+      // DP the next ask is the DP itself, not the balance.
+      return !cancelled && !awaitingFirstPayment && hasOutstandingBalance(order);
+    case 'shipped':
+      // Otherwise it renders "Nomor resi: —. Lacak paketnya di —."
+      return !cancelled && Boolean(tracking);
+    default:
+      return true;
+  }
+}
+
+/**
+ * @param {object} order
+ * @returns {object[]} the templates worth offering for this row
+ */
+function messageTemplatesForOrder(order) {
+  return MESSAGE_TEMPLATES.filter((template) => messageTemplateApplies(template, order));
+}
+
+/**
+ * Placeholders in `body` the renderer cannot fill. Broader than the renderer's
+ * own pattern on purpose: `{{Sisa}}` is left in the message exactly as typed,
+ * so it has to be caught at save time rather than shipped to a customer.
+ * @param {unknown} body
+ * @returns {string[]} distinct unknown token names, in the order they appear
+ */
+function unknownMessageTokens(body) {
+  const known = new Set(MESSAGE_TOKENS.map((entry) => entry.token));
+  const found = String(body ?? '').match(/\{\{([^{}]*)\}\}/g) ?? [];
+  const names = found
+    .map((raw) => raw.slice(2, -2).trim())
+    .filter((name) => name && !known.has(name));
+  return [...new Set(names)];
+}
 
 /* ---------------------------------------------------------------- tracking */
 

@@ -1036,11 +1036,14 @@ const AdminUI = (() => {
     contact.href = buildContactLink(order, digits);
     contact.setAttribute('aria-label', `Hubungi ${order.customer_name ?? 'pembeli'} via WhatsApp`);
 
-    // Every template is reachable from here, not just the one the status picks:
-    // a payment nudge or a balance reminder is a deliberate choice.
+    // Only the templates whose premise this row still satisfies: a payment
+    // nudge on a cancelled order, or a balance reminder with nothing left to
+    // collect, would ask the buyer for money they do not owe.
     const message = row.querySelector('[data-message]');
+    const messageSend = row.querySelector('[data-message-send]');
     if (message) {
-      const options = MESSAGE_TEMPLATES.map((template) => {
+      const templates = messageTemplatesForOrder(order);
+      const options = templates.map((template) => {
         const option = document.createElement('option');
         option.value = template.id;
         option.textContent = template.label;
@@ -1048,7 +1051,10 @@ const AdminUI = (() => {
       });
       message.append(...options);
       message.value = '';
-      message.disabled = !digits;
+      message.disabled = !digits || templates.length === 0;
+      message.classList.toggle('hidden', templates.length === 0);
+      messageSend?.classList.toggle('hidden', templates.length === 0);
+      syncMessageAction(row);
     }
 
     const trackingNumber = String(order.tracking_number ?? '').trim();
@@ -1095,6 +1101,20 @@ const AdminUI = (() => {
       : pending
         ? 'Klik untuk menyimpan status pilihan.'
         : '';
+  };
+
+  /**
+   * Enables a row's "Kirim" button once a message is picked. The picker only
+   * stages the choice: a native select fires `change` on every arrow key, so
+   * opening WhatsApp from there meant one tab per keypress.
+   */
+  const syncMessageAction = (row) => {
+    const picker = row?.querySelector('[data-message]');
+    const button = row?.querySelector('[data-message-send]');
+    if (!picker || !button) return;
+    const chosen = String(picker.value ?? '');
+    button.disabled = !chosen || picker.disabled;
+    button.title = chosen ? 'Kirim pesan ini lewat WhatsApp.' : 'Pilih pesan dulu.';
   };
 
   const ORDER_FILTER_ALL = 'ALL';
@@ -1627,6 +1647,7 @@ const AdminUI = (() => {
     setSchemeAvailable,
     renderOrderQuery,
     syncStatusAction,
+    syncMessageAction,
     showOrdersError,
     setOrdersBusy,
     clearSensitive,
@@ -2469,6 +2490,16 @@ const AdminApp = (() => {
         AdminUI.showTemplatesError(`Template "${template?.label ?? ''}" maksimal ${MESSAGE_TEMPLATE_MAX} karakter.`);
         return;
       }
+      // The renderer leaves an unknown {{token}} in the message as typed, so it
+      // would reach the customer. Refuse the save instead.
+      const unknown = unknownMessageTokens(body);
+      if (unknown.length > 0) {
+        AdminUI.showTemplatesError(
+          `Template "${template?.label ?? ''}" memakai placeholder yang tidak dikenal: ${unknown.map((token) => `{{${token}}}`).join(', ')}.`
+        );
+        area.focus();
+        return;
+      }
       // Blank means "use the default", so it is stored as no override at all.
       if (body) overrides[area.dataset.template] = body;
     }
@@ -2595,22 +2626,28 @@ const AdminApp = (() => {
   };
 
   /* ------------------------------------------------------- order messaging */
-  const openMessage = (picker) => {
-    const templateId = String(picker.value ?? '');
-    picker.value = '';
-    if (!templateId) return;
+  const openMessage = (row) => {
+    const picker = row?.querySelector('[data-message]');
+    const templateId = String(picker?.value ?? '');
+    if (!picker || !templateId) return;
 
-    const orderId = picker.closest('[data-id]')?.dataset.id;
+    const orderId = row.dataset.id;
     const order = AdminStore.get().orders.find((item) => item.id === orderId);
     const digits = normalizePhoneId(order?.customer_wa);
-    if (!order || !digits) return;
 
     // A real anchor click keeps this inside the user gesture, so no popup blocker.
-    const link = document.createElement('a');
-    link.href = AdminUI.buildContactLink(order, digits, templateId);
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.click();
+    if (order && digits) {
+      const link = document.createElement('a');
+      link.href = AdminUI.buildContactLink(order, digits, templateId);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.click();
+    } else {
+      AdminUI.showToast('Nomor WhatsApp pembeli tidak valid, pesan tidak dikirim.', 'error');
+    }
+
+    picker.value = '';
+    AdminUI.syncMessageAction(row);
   };
 
   const submitTracking = async (event) => {
@@ -2694,7 +2731,8 @@ const AdminApp = (() => {
     els.ordersBody?.addEventListener('change', (event) => {
       const picker = event.target.closest('[data-message]');
       if (picker) {
-        openMessage(picker);
+        // Same rule for messages: staging only. The row's "Kirim" button sends.
+        AdminUI.syncMessageAction(picker.closest('[data-id]'));
         return;
       }
 
@@ -2707,6 +2745,13 @@ const AdminApp = (() => {
     });
 
     els.ordersBody?.addEventListener('click', (event) => {
+      const sendButton = event.target.closest('[data-message-send]');
+      if (sendButton) {
+        if (sendButton.disabled) return;
+        openMessage(sendButton.closest('[data-id]'));
+        return;
+      }
+
       const trackingButton = event.target.closest('[data-tracking]');
       if (trackingButton) {
         const orderId = trackingButton.closest('[data-id]')?.dataset.id;

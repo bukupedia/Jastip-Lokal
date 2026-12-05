@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
@@ -55,6 +55,7 @@ const {
   ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusTargets,
   MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
   renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
+  messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
   normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
 } = configCtx.__c;
 
@@ -525,6 +526,90 @@ check('the status filter rebuilds its options instead of stacking copies', () =>
   assert.ok(
     /els\.ordersStatus\.replaceChildren\(/.test(adminSrc),
     'the status filter must rebuild its options with replaceChildren'
+  );
+});
+
+section('WhatsApp templates');
+
+const templateIds = (order) => messageTemplatesForOrder(order).map((template) => template.id);
+const makeOrder = (fields) => ({
+  status: 'DP_PAID', payment_scheme: 'DP', total_amount: 38000, dp_amount: 19000,
+  remaining_amount: 19000, tracking_number: null, tracking_url: null, ...fields,
+});
+
+check('a balance reminder is only offered when there is a balance to chase', () => {
+  // "Tagih sisa pelunasan" on a cancelled order asked the buyer to transfer
+  // money for an order that no longer exists.
+  assert.ok(templateIds(makeOrder({ status: 'CANCELLED' })).every((id) => id !== 'remaining_balance'));
+  assert.ok(templateIds(makeOrder({ status: 'DP_PAID', remaining_amount: 0 })).every((id) => id !== 'remaining_balance'));
+  assert.ok(templateIds(makeOrder({ status: 'PENDING_DP', remaining_amount: 19000 })).every((id) => id !== 'remaining_balance'),
+    'before the DP the next ask is the DP, not the balance');
+  assert.ok(templateIds(makeOrder({ status: 'DISIAPKAN' })).includes('remaining_balance'));
+  assert.ok(templateIds(makeOrder({ status: 'COMPLETED' })).includes('remaining_balance'),
+    'a finished order can still carry an unpaid balance');
+});
+
+check('a payment nudge is only offered while the first payment is outstanding', () => {
+  const pending = templateIds(makeOrder({ status: 'PENDING_DP' }));
+  assert.ok(pending.includes('confirmed') && pending.includes('payment_reminder'));
+  assert.ok(!pending.includes('paid'), 'cannot claim a payment that has not arrived');
+
+  for (const status of ['DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED']) {
+    const ids = templateIds(makeOrder({ status }));
+    assert.ok(!ids.includes('confirmed') && !ids.includes('payment_reminder'), `${status} is already paid`);
+    assert.ok(ids.includes('paid'), `${status} can re-send the receipt`);
+  }
+
+  for (const id of ['confirmed', 'payment_reminder', 'paid', 'remaining_balance']) {
+    assert.ok(!templateIds(makeOrder({ status: 'CANCELLED' })).includes(id), `${id} must not reach a cancelled order`);
+  }
+});
+
+check('a shipping note is only offered when there is tracking to quote', () => {
+  assert.ok(!templateIds(makeOrder({ status: 'SHIPPED' })).includes('shipped'), 'no resi, no link');
+  assert.ok(templateIds(makeOrder({ status: 'SHIPPED', tracking_number: 'JNE1' })).includes('shipped'));
+  assert.ok(templateIds(makeOrder({ status: 'SHIPPED', tracking_url: 'https://jne.co.id/x' })).includes('shipped'));
+  assert.ok(!templateIds(makeOrder({ status: 'CANCELLED', tracking_number: 'JNE1' })).includes('shipped'));
+});
+
+check('the picker still offers the informational templates', () => {
+  // Filtering must not empty the menu: re-sending an earlier message is the
+  // reason the picker exists at all.
+  const ids = templateIds(makeOrder({ status: 'DP_PAID' }));
+  for (const id of ['purchased', 'preparing', 'completed', 'cancelled']) {
+    assert.ok(ids.includes(id), `${id} should stay reachable`);
+  }
+  assert.ok(ids.length >= 6, 'a normal row keeps a usable menu');
+});
+
+check('a template with an unknown placeholder cannot be saved', () => {
+  // The renderer leaves {{typo}} in the message as typed, so it would reach the
+  // customer. saveTemplates() refuses the save instead.
+  // Spread, because the helper returns an array from the VM realm.
+  assert.deepEqual([...unknownMessageTokens('Halo {{nama}}, sisa {{sisa_pelunasan}}')], ['sisa_pelunasan']);
+  assert.deepEqual([...unknownMessageTokens('{{Sisa}} dan {{sisa}}')], ['Sisa'], 'case matters to the renderer');
+  assert.deepEqual([...unknownMessageTokens('{{ sisa }} {{link_cek}}')], [], 'spacing is fine');
+  assert.deepEqual([...unknownMessageTokens('')], []);
+  assert.match(adminSrc, /const unknown = unknownMessageTokens\(body\);/, 'the save path must validate');
+});
+
+check('the message picker stages its choice instead of firing on every arrow key', () => {
+  // A native select fires `change` per keypress; sending from there opened one
+  // WhatsApp tab per arrow, the same trap the status select already avoids.
+  assert.ok(/data-message-send/.test(adminHtml), 'the row needs a send button');
+  assert.match(
+    adminSrc,
+    /closest\('\[data-message\]'\)[\s\S]{0,200}?syncMessageAction\(/,
+    'change must only stage the choice'
+  );
+  assert.ok(
+    !/closest\('\[data-message\]'\)[\s\S]{0,200}?openMessage\(/.test(adminSrc),
+    'change must not open WhatsApp'
+  );
+  assert.match(
+    adminSrc,
+    /closest\('\[data-message-send\]'\)[\s\S]{0,120}?openMessage\(/,
+    'the button is what sends'
   );
 });
 
@@ -1175,6 +1260,17 @@ check('Disiapkan sits between Dibeli and Dikirim, in every list that names it', 
   assert.deepEqual(trail, flow, 'cek.html renders one step per status');
 });
 
+check('a cancelled order shows no balance on the lookup page', () => {
+  // lookup_order still returns the stored remainder for a cancelled order, so
+  // "Sisa Rp 19.000" sat next to a Dibatalkan badge and read as a bill.
+  assert.equal(hasOutstandingBalance({ status: 'CANCELLED', remaining_amount: 19000 }), false);
+  assert.equal(hasOutstandingBalance({ status: 'COMPLETED', remaining_amount: 0 }), false);
+  assert.equal(hasOutstandingBalance({ status: 'DISIAPKAN', remaining_amount: 27500 }), true);
+  assert.match(cekHtml, /id="result-remaining-row"/, 'the balance row needs a handle');
+  assert.match(cekSrc, /resultRemainingRow\?\.classList\.toggle\('hidden', !owes\)/,
+    'the row is hidden when nothing is owed');
+});
+
 check('the database accepts Disiapkan and rejects anything else', () => {
   for (const [name, source] of [['schema.sql', sql], ['migration 0.15.0', migration015]]) {
     assert.match(source, /orders_status_chk[\s\S]{0,220}'DISIAPKAN'/, `${name} must allow the new status`);
@@ -1302,7 +1398,7 @@ check('the admin edits overrides, and a blank one means the default', () => {
     'only non-blank textareas are stored');
 });
 
-check('the order row sends the template, and offers every one', () => {
+check('the order row sends the template, and offers the ones that apply', () => {
   const link = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) => {');
   assert.match(link, /messageTemplateBody\(id, AdminStore\.get\(\)\.messageTemplates\)/,
     'the wording comes from the stored overrides');
@@ -1311,7 +1407,8 @@ check('the order row sends the template, and offers every one', () => {
   assert.match(link, /resi: String\(order\?\.tracking_number/, 'the shipped template can quote the resi');
 
   const row = blockAt(adminSrc, 'const buildOrderRow = (order, productsById, tripsById = new Map()) => {');
-  assert.match(row, /MESSAGE_TEMPLATES\.map/, 'the row picker lists every template');
+  assert.match(row, /messageTemplatesForOrder\(order\)/, 'the row picker lists the templates that still apply');
+  assert.ok(!/MESSAGE_TEMPLATES\.map/.test(row), 'not all of them: a cancelled row must not offer a payment nudge');
   assert.match(row, /buildContactLink\(order, digits\)/, 'and the default message still matches the status');
 });
 

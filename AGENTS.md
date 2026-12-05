@@ -730,7 +730,18 @@ panel was concerned.
   `renderMessageTemplate()` does plain `{{token}}` substitution — no eval, and it
   never touches `innerHTML`; the result only ever reaches a textarea or an
   `encodeURIComponent`'d wa.me URL. An unknown token is left visible on purpose,
-  so a typo shows up in the panel instead of vanishing from the message.
+  so a typo shows up in the panel instead of vanishing from the message — which
+  is why `unknownMessageTokens()` guards the save: a body carrying a token the
+  renderer cannot fill is refused rather than shipped to a buyer.
+- `messageTemplateApplies()` decides which templates a row's `Pesan lain…`
+  picker offers. The ones the order contradicts are dropped — a payment nudge on
+  an order that is cancelled or already paid, a balance reminder with nothing to
+  collect, a shipping note with no resi — because those ask the buyer for money
+  they do not owe or quote a resi that does not exist. Everything else stays,
+  since re-sending an earlier message is deliberate.
+- The picker only stages a choice; the row's `Kirim` button sends it. A native
+  select fires `change` on every arrow key, so sending from there opened one
+  WhatsApp tab per keypress — the same trap the status column already avoids.
 - The 0.15.0 probe (`probeFeatures()`) decides what the panel may offer. When it
   fails, the status menu drops `DISIAPKAN`, the Pesan and Katalog tabs explain
   which file to run, and `setOrderStatus()` keeps sending the two-argument RPC

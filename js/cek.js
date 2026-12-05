@@ -92,6 +92,7 @@ const LookupUI = (() => {
       'lookup-submit', 'lookup-spinner', 'lookup-label', 'lookup-error',
       'lookup-result', 'result-code', 'result-badge', 'result-hint', 'result-steps',
       'result-total', 'result-paid', 'result-paid-label', 'result-remaining',
+      'result-remaining-row',
       'result-items', 'result-meta', 'result-wa', 'lookup-again',
       'result-tracking', 'result-tracking-number', 'result-tracking-link',
     ];
@@ -224,7 +225,11 @@ const LookupUI = (() => {
     if (els.resultPaidLabel) {
       els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)';
     }
+    // A cancelled order owes nothing, and a settled one has nothing left to
+    // pay: showing "Sisa Rp 19.000" next to a Dibatalkan badge reads as a bill.
+    const owes = hasOutstandingBalance(order);
     if (els.resultRemaining) els.resultRemaining.textContent = formatRupiah(order?.remaining_amount);
+    els.resultRemainingRow?.classList.toggle('hidden', !owes);
 
     renderTracking(order);
     renderItems(order?.items);
