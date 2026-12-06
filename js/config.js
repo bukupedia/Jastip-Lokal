@@ -461,7 +461,7 @@ function statusHint(status, scheme) {
     case 'PURCHASED':
       return 'Barang sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.';
     case 'DISIAPKAN':
-      return 'Pesanan sedang kami kemas dan siap diserahkan ke kurir.';
+      return 'Pesanan sedang kami siapkan untuk diserahkan ke kurir.';
     case 'SHIPPED':
       return 'Paket sedang dalam perjalanan ke alamatmu.';
     case 'COMPLETED':
