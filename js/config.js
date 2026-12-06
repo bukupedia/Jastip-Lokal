@@ -529,7 +529,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'preparing',
     label: 'Pesanan disiapkan',
     statuses: ['DISIAPKAN'],
-    body: 'Halo {{nama}}, pesanan {{kode}} sedang kami kemas dan siap diserahkan ke kurir. Nomor resi kami kirim begitu paket jalan.',
+    body: 'Halo {{nama}}, pesanan {{kode}} sedang disiapkan untuk diserahkan ke kurir. Nomor resi akan diinformasikan setelah paket dikirim.',
   },
   {
     id: 'shipped',
@@ -547,7 +547,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'completed',
     label: 'Pesanan selesai',
     statuses: ['COMPLETED'],
-    body: 'Halo {{nama}}, pesanan {{kode}} sudah selesai. Terima kasih sudah titip beli di Jastip Lokal!',
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah selesai. Terima kasih sudah menggunakan layanan kami! & sampai jumpa lagi di trip berikutnya ya.',
   },
   {
     id: 'cancelled',

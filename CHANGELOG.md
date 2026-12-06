@@ -141,6 +141,12 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- The Pesan tab helper now reads "Kosongkan untuk menggunakan teks default."
+  The default `Pesanan disiapkan` copy says the order is being prepared for the
+  courier and that the resi follows after dispatch, and the default `Pesanan
+  selesai` copy thanks the buyer and closes with "sampai jumpa lagi di trip
+  berikutnya".
+
 - `Kota tujuan` is now `Lokasi` on the Trip form, the `Mulai trip baru` form,
   and the storefront fallback. Jastip trips are not always city-bound: they can
   target a specific store, an event or pop-up, or a country, so the field reads
