@@ -36,6 +36,11 @@ Tailwind and Font Awesome via CDN.
   Providers). Belt and braces: `is_admin()` is what authorises, not the role.
 - Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
   ever pointed at a side branch, deleting that branch takes the site down.
+- 0.18.0 is **not applied** to that project yet: an anon read of
+  `trip_settings.admin_timezone` answers `42703` and `bank_accounts` answers
+  `PGRST205`, so the live panel shows its migration notes and keeps WIB. Run
+  `supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql` before expecting
+  either feature to save.
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -215,24 +220,69 @@ The migration carries the sentence the pages used to hard-code into the column,
 but only when it is *adding* the column (guarded by `information_schema`). A
 re-run must not resurrect a tagline an admin cleared.
 
-### Settings columns arrive one at a time (0.13.0–0.17.0)
+### Settings columns arrive one at a time (0.13.0–0.18.0)
 
-`default_payment_scheme` and `terms_text` are written the same way, and their
-migrations land independently, so the panel tracks a capability flag per column
-(`taglineSupported`, `schemeSupported`, `termsSupported`). `fetchTrip()` walks
-the column lists newest-first (`TRIP_COLUMNS` → `TRIP_COLUMNS_NO_TERMS` →
+`default_payment_scheme`, `terms_text` and `admin_timezone` are written the same
+way, and their migrations land independently, so the panel tracks a capability
+flag per column (`taglineSupported`, `schemeSupported`, `termsSupported`,
+`timezoneSupported`). `fetchTrip()` walks the column lists newest-first
+(`TRIP_COLUMNS` → `TRIP_COLUMNS_NO_TIMEZONE` → `TRIP_COLUMNS_NO_TERMS` →
 `TRIP_COLUMNS_NO_SCHEME` → `TRIP_COLUMNS_BASE`) and sets the flags from which
-list answered: a database with 0.13.0 but not 0.17.0 keeps the tagline field and
-locks the terms box. One `update` carries every supported setting, so three
-flags never mean three round trips.
+list answered: a database with 0.13.0 but not 0.18.0 keeps the tagline field and
+locks the timezone input. One `update` carries every supported setting, so four
+flags never mean four round trips.
 
-The Setting tab owns `admin_whatsapp`, `footer_tagline` and `terms_text`;
-`saveSettings()` writes them directly to row 1 under the existing admin policy.
-Trip state (`destination_city`, `close_date`, `arrival_estimate`, `is_open`,
-`default_payment_scheme`) stays on `admin_save_trip()` / the Trip form. Do not
-put store-wide fields back into the trip RPC: a settings failure must not roll
-back a trip save, and `admin_save_trip()` already treats an absent key as
-"leave it alone".
+The Setting tab owns `admin_whatsapp`, `footer_tagline`, `terms_text` and
+`admin_timezone`; `saveSettings()` writes them directly to row 1 under the
+existing admin policy. Trip state (`destination_city`, `close_date`,
+`arrival_estimate`, `is_open`, `default_payment_scheme`) stays on
+`admin_save_trip()` / the Trip form. Do not put store-wide fields back into the
+trip RPC: a settings failure must not roll back a trip save, and
+`admin_save_trip()` already treats an absent key as "leave it alone".
+
+### The admin timezone is display state (0.18.0)
+
+`trip_settings.admin_timezone` is an IANA name (`Asia/Jakarta` by default). The
+panel calls `setDisplayTimezone(trip.admin_timezone)` before its first paint, and
+`formatDateTimeId()` / `toZonedDateTimeInput()` read the shared zone from
+`config.js`. `isValidTimezone()` guards the value: a typo in the column would
+otherwise make `Intl.DateTimeFormat` throw a `RangeError` and blank every date in
+the panel. `normalizeTimezone()` is the only fallback — invalid, blank or absent
+becomes `Asia/Jakarta`, never the browser's local zone.
+
+The Trip form's `datetime-local` value is read and written in that zone too:
+`toZonedDateTimeInput()` for display and `fromZonedDateTimeInput()` for parsing,
+which returns `null` for a malformed value or a wall clock inside a DST gap. Do
+not go back to `new Date(value).toISOString()`: that silently interprets the
+typed clock in the browser's zone, so an admin in WITA would save a close date
+one hour off from the one the banner shows.
+
+The storefront and `cek.html` stay on `CONFIG.TIMEZONE` (WIB) unless they call
+`setDisplayTimezone()`. The admin zone is an operator preference, not a change
+to the order or trip timestamp.
+
+### Bank accounts are a public read model (0.18.0)
+
+`public.bank_accounts` holds every account the admin has entered.
+`selected_rank` is `1` or `2` for the accounts shown to buyers and `NULL` for a
+hidden account; a partial unique index (`bank_accounts_selected_rank_idx`) is
+what enforces "at most two". `admin_set_bank_selection(uuid[])` assigns both
+ranks in one transaction, clears the old ones first, and rejects more than two
+ids or an id that no longer exists (`22023` / `P0002`). The panel never writes
+`selected_rank` directly.
+
+Buyers — `anon` or a signed-in non-admin — can read **only** rows with a
+non-null rank, so the full roster cannot be enumerated. Admins get all rows
+through `is_admin()`. There is no service-role grant on the selection RPC on
+purpose; it is an operator action, not a backend integration.
+
+Checkout shows the selected accounts, the success message appends
+`Transfer ke: BCA … / Mandiri …`, and the WhatsApp templates can use
+`{{akun_bank}}` (the combined list), `{{akun_bank_1}}` or `{{akun_bank_2}}`.
+`formatBankAccounts()` falls back to the literal `rekening admin` when no account
+is selected, so a template never renders an empty instruction. The storefront
+treats a missing table as an empty list — a frontend-first deploy loses the
+transfer block, not the shop.
 
 `normalizePaymentScheme()` in `config.js` is the only place that decides what a
 scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
@@ -458,8 +508,9 @@ Run these in order, and all of them are safe to re-run:
    `0.14.0-default-payment-scheme.sql`,
    `0.15.0-disiapkan-tracking-templates-taxonomy.sql`,
    `0.15.1-tracking-url-scheme.sql`,
-   `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`) — an existing
-   project needs these even though `schema.sql` already contains their objects
+   `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`,
+   `0.18.0-admin-timezone-bank-accounts.sql`) — an existing project needs these
+   even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -491,6 +542,15 @@ consent only when the payload carries it. Apply the migration first if you want
 the gate on day one. The order RPC itself never requires the key, so a client
 that loaded before the deploy is not locked out.
 
+0.18.0 adds `admin_timezone` and `bank_accounts`. A frontend-first deploy is
+safe: `fetchTrip()` falls back one list, disables the timezone field and shows
+the migration name; the Bank tab shows the same note and disables its form; the
+storefront's `fetchBankAccounts()` treats `PGRST205` as an empty list and hides
+`#checkout-banks`. The cost is that timezone and bank settings cannot be saved
+until the SQL runs — the panel keeps WIB and the WhatsApp templates fall back to
+`rekening admin`. Apply the migration first if you want either feature on day
+one.
+
 0.13.0 degrades in three places instead of failing: the storefront tries the
 newest column list and falls back twice (the tagline, then the DP window), the
 `cek.html` read catches its own error, and the panel disables the field with a
@@ -514,6 +574,7 @@ the order list still works meanwhile, because its columns degrade one at a time.
 | orders         | —              | SELECT                     |
 | order_items    | —              | SELECT                     |
 | order_events   | —              | SELECT                     |
+| bank_accounts  | SELECT (ranked)| all                        |
 | admins         | —              | — (owner only)             |
 
 A signed-in non-admin can read `trip_settings` and `products` and nothing else:
@@ -539,6 +600,12 @@ The v0.5.0 hardening was re-verified the same way from an empty database: direct
 `INSERT`/`UPDATE` on `orders`/`order_items` rejected for both roles, status RPC
 guards, quota compensation (no double restore on a repeated cancel), audit rows,
 and idempotent re-runs of `schema.sql`.
+
+0.18.0 was checked on PGlite: `schema.sql` twice and the migration twice, the
+`admin_timezone` default and an admin updating it, an admin inserting three
+banks and selecting two through `admin_set_bank_selection()`, a third selection
+rejected with `22023`, and both `anon` and a non-admin `authenticated` seeing
+only the two ranked rows.
 
 No local Postgres here, and no root to install one. `@electric-sql/pglite`
 (Postgres in WASM, `npm i` in a scratch dir, no root needed) runs the real files
@@ -765,15 +832,17 @@ security.
 ### Tabs
 
 `#panel-trip`, `#panel-produk`, `#panel-pesanan`, `#panel-pesan`,
-`#panel-kategori`, `#panel-kurir` and `#panel-setting` toggled by
+`#panel-kategori`, `#panel-kurir`, `#panel-bank` and `#panel-setting` toggled by
 `AdminUI.selectTab` via `aria-selected` on the `[role="tab"]` buttons. The
 orders tab shows a badge with the count of `PENDING_DP` orders.
 
 The **Katalog** tab is gone. Categories and couriers have one tab each, shaped
 like Produk (form card on top, list card below), and store-wide settings
-(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`) live on **Setting**.
-Trip-specific fields stay on **Trip**. The old Katalog markup and its `els`
-handles were removed; do not reintroduce a shared tab for the two lists.
+(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`, `Zona waktu admin`) live
+on **Setting**. **Bank** follows the same form-plus-list shape and is where the
+transfer accounts are managed. Trip-specific fields stay on **Trip**. The old
+Katalog markup and its `els` handles were removed; do not reintroduce a shared
+tab for the two lists.
 
 ### Validation quirks worth keeping
 

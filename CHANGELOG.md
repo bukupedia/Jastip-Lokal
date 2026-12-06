@@ -11,6 +11,26 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Configurable admin timezone.** `trip_settings.admin_timezone` (IANA name,
+  default `Asia/Jakarta`) drives every date and `datetime-local` input in the
+  admin panel. The Setting tab edits it with a datalist of known zones; an
+  invalid or missing value falls back to `Asia/Jakarta` instead of throwing and
+  blanking the screen. The trip close date is read and written in that zone, so
+  an admin in WITA types the same wall clock the panel and order timestamps
+  show. The storefront keeps WIB; this is an operator preference, not a change
+  to stored timestamps. Apply
+  `supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql`; until it runs
+  the field is disabled with a note and the panel keeps WIB.
+
+- **Selected bank accounts.** `public.bank_accounts` stores the admin's
+  transfer accounts. The new **Bank** tab adds, edits and deletes them and marks
+  at most two as shown to buyers; a partial unique index and
+  `admin_set_bank_selection()` enforce the limit in the database. Checkout lists
+  the selected accounts, the order-confirmation WhatsApp message includes them,
+  and the payment/balance templates can use `{{akun_bank}}`, `{{akun_bank_1}}`
+  or `{{akun_bank_2}}`. Buyers (anon or signed in) can read only selected rows,
+  so hidden accounts never leave the database.
+
 - **Jastip terms and checkout consent.** `trip_settings.terms_text` holds the
   rules the buyer must accept — payment deadlines, stock/event/price changes,
   cancellation/refund, and courier delivery. Checkout shows a consent block

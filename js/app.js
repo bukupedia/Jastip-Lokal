@@ -159,9 +159,26 @@ const ApiService = (() => {
   const fetchCategories = () => fetchLookupList('categories', CATEGORIES.slice(1));
   const fetchCouriers = () => fetchLookupList('couriers', COURIERS);
 
+  /**
+   * The selected transfer accounts. RLS already limits anon to selected rows;
+   * a project without 0.18.0 returns an empty list, not a broken checkout.
+   * @returns {Promise<object[]>}
+   */
+  const fetchBankAccounts = async () => {
+    const { data, error } = await getClient()
+      .from('bank_accounts')
+      .select('id, bank_name, account_number, selected_rank')
+      .order('selected_rank', { ascending: true });
+    if (error) {
+      console.warn('[ApiService] bank_accounts unavailable, continuing without bank info', error);
+      return [];
+    }
+    return Array.isArray(data) ? data : [];
+  };
+
   return {
     getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder,
-    fetchCategories, fetchCouriers, OrderError,
+    fetchCategories, fetchCouriers, fetchBankAccounts, OrderError,
   };
 })();
 
@@ -183,6 +200,7 @@ const Store = (() => {
     // the database lists once load() returns.
     categories: CATEGORIES,
     couriers: COURIERS,
+    bankAccounts: [],
     category: 'all',
     search: '',
     cart: readCart(),
@@ -512,6 +530,7 @@ const UI = (() => {
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
       'terms-dialog-body', 'terms-close', 'terms-accept',
+      'checkout-banks', 'checkout-bank-list',
       'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-track',
@@ -831,6 +850,25 @@ const UI = (() => {
     if (!hasItems && !onSuccess) setCartStep('cart');
   };
 
+  const renderBankAccounts = (accounts) => {
+    if (!els.checkoutBanks || !els.checkoutBankList) return;
+    const list = (Array.isArray(accounts) ? accounts : [])
+      .filter((bank) => Number(bank?.selected_rank) > 0)
+      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
+      .map(formatBankAccount)
+      .filter(Boolean);
+
+    els.checkoutBanks.classList.toggle('hidden', list.length === 0);
+    els.checkoutBankList.replaceChildren(
+      ...list.map((label) => {
+        const item = document.createElement('li');
+        item.className = 'font-mono text-sm font-semibold text-slate-800';
+        item.textContent = label;
+        return item;
+      })
+    );
+  };
+
   const renderCheckoutSummary = (summary) => {
     if (els.coTotal) els.coTotal.textContent = formatRupiah(summary.grandTotal);
     if (els.coDue) els.coDue.textContent = formatRupiah(summary.due);
@@ -885,7 +923,7 @@ const UI = (() => {
     if (els.checkoutTerms) els.checkoutTerms.dataset.termsVersion = version;
   };
 
-  const buildOrderConfirmationLink = (digits, order, trip) => {
+  const buildOrderConfirmationLink = (digits, order, trip, bankAccounts = []) => {
     const city = String(trip?.destination_city ?? '').trim();
     const isFull = order.scheme === PAYMENT.FULL;
     const header = city
@@ -909,6 +947,13 @@ const UI = (() => {
           `Sisa pelunasan: ${formatRupiah(order.remaining)}`,
         ];
 
+    const bankLabels = (Array.isArray(bankAccounts) ? bankAccounts : [])
+      .filter((bank) => Number(bank?.selected_rank) > 0)
+      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
+      .map(formatBankAccount)
+      .filter(Boolean);
+    const bankLines = bankLabels.length ? [`Transfer ke: ${bankLabels.join(' / ')}`] : [];
+
     const closing = isFull
       ? `Saya akan transfer LUNAS sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`
       : `Saya akan transfer DP sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`;
@@ -925,6 +970,7 @@ const UI = (() => {
       '',
       `Grand total: ${formatRupiah(order.total)}`,
       ...paymentLines,
+      ...bankLines,
       '',
       closing,
     ].join('\n');
@@ -988,7 +1034,7 @@ const UI = (() => {
     showToast('Kode pesanan disalin.', 'success');
   };
 
-  const renderSuccess = (order, trip) => {
+  const renderSuccess = (order, trip, bankAccounts = []) => {
     resetCopyButton();
     if (els.successCode) els.successCode.textContent = order.code || '—';
     if (els.successTrack) {
@@ -1013,7 +1059,7 @@ const UI = (() => {
 
     if (els.successWa) {
       if (canConfirm) {
-        els.successWa.href = buildOrderConfirmationLink(digits, order, trip);
+        els.successWa.href = buildOrderConfirmationLink(digits, order, trip, bankAccounts);
         els.successWa.classList.remove('pointer-events-none', 'opacity-50');
         els.successWa.removeAttribute('aria-disabled');
       } else {
@@ -1115,6 +1161,7 @@ const UI = (() => {
     setCartStep,
     fillCouriers,
     renderCheckoutSummary,
+    renderBankAccounts,
     setCheckoutPending,
     showCheckoutError,
     clearCheckoutError,
@@ -1148,6 +1195,7 @@ const App = (() => {
       tripOpen,
     });
     UI.renderCart(Store.getCartSummary(), state.trip, tripOpen);
+    UI.renderBankAccounts(state.bankAccounts);
   };
 
   /**
@@ -1189,11 +1237,12 @@ const App = (() => {
       console.warn('[App] release_expired_orders failed', error);
     }
 
-    const [tripResult, productsResult, categoriesResult, couriersResult] = await Promise.allSettled([
+    const [tripResult, productsResult, categoriesResult, couriersResult, banksResult] = await Promise.allSettled([
       ApiService.fetchTripSettings(),
       ApiService.fetchProducts(),
       ApiService.fetchCategories(),
       ApiService.fetchCouriers(),
+      ApiService.fetchBankAccounts(),
     ]);
 
     // The two lists are presentation only: a failed request keeps the built-in
@@ -1203,6 +1252,7 @@ const App = (() => {
         ? [{ value: 'all', label: 'Semua' }, ...categoriesResult.value]
         : CATEGORIES,
       couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
+      bankAccounts: banksResult.status === 'fulfilled' ? banksResult.value : [],
     });
     UI.renderCategories();
     UI.fillCouriers();
@@ -1406,7 +1456,7 @@ const App = (() => {
 
       UI.setCartStep('success'); // before clearCart, so the empty-cart guard leaves us here
       Store.clearCart();
-      UI.renderSuccess(order, Store.getState().trip);
+      UI.renderSuccess(order, Store.getState().trip, Store.getState().bankAccounts);
       UI.showToast(`Pesanan ${order.code || ''} berhasil dibuat.`.trim(), 'success');
       window.setTimeout(() => UI.els.successWa?.focus(), 60);
 

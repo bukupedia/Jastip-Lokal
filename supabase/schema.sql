@@ -198,6 +198,22 @@ alter table public.trip_settings
 comment on column public.trip_settings.terms_text is
   'Terms and rules shown at checkout. Blank/null hides the consent block and checkout does not require acceptance.';
 
+-- 0.18.0: the admin's display timezone. The browser validates it with Intl and
+-- falls back to Asia/Jakarta when the value is blank, unknown, or the column is
+-- absent. Stored as an IANA name so a rename such as WIB -> WITA is a setting,
+-- not a code change.
+alter table public.trip_settings
+  add column if not exists admin_timezone text not null default 'Asia/Jakarta';
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_timezone_len_chk;
+alter table public.trip_settings
+  add constraint trip_settings_timezone_len_chk
+  check (length(btrim(admin_timezone)) between 1 and 64);
+
+comment on column public.trip_settings.admin_timezone is
+  'IANA timezone used by the admin panel for dates and datetime-local inputs. Defaults to Asia/Jakarta.';
+
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).
 -- The Trip tab creates the first trip and opens it. Existing rows keep their
@@ -268,10 +284,33 @@ create table if not exists public.couriers (
   constraint couriers_name_len_chk check (length(btrim(name)) between 1 and 40)
 );
 
+-- 0.18.0: transfer accounts. `selected_rank` is null for a bank the admin keeps
+-- but does not show; 1 and 2 are the two buyers may transfer to. The partial
+-- unique index is the database half of "at most two selected", so a direct
+-- write cannot create a third.
+create table if not exists public.bank_accounts (
+  id             uuid        primary key default gen_random_uuid(),
+  bank_name      text        not null,
+  account_number text        not null,
+  selected_rank  smallint,
+  created_at     timestamptz not null default now(),
+  constraint bank_accounts_name_len_chk check (length(btrim(bank_name)) between 1 and 60),
+  constraint bank_accounts_number_len_chk check (length(btrim(account_number)) between 4 and 40),
+  constraint bank_accounts_rank_chk check (selected_rank is null or selected_rank in (1, 2))
+);
+
+create unique index if not exists bank_accounts_selected_rank_idx
+  on public.bank_accounts (selected_rank)
+  where selected_rank is not null;
+
 comment on table public.categories is
   'Product categories. products.category references this by name, so a rename cascades.';
 comment on table public.couriers is
   'Shipping couriers offered at checkout. orders.courier references this by name, so a rename keeps old orders matching their filter.';
+comment on table public.bank_accounts is
+  'Admin-managed transfer accounts. selected_rank 1/2 marks the at-most-two accounts shown to buyers.';
+comment on column public.bank_accounts.selected_rank is
+  '1 or 2 for a selected account; null when the account is kept but hidden. A partial unique index enforces the maximum of two.';
 
 -- The four categories and six couriers the frontend shipped before 0.15.0.
 insert into public.categories (name) values
@@ -657,6 +696,7 @@ alter table public.order_events  enable row level security;
 alter table public.trips         enable row level security;
 alter table public.categories    enable row level security;
 alter table public.couriers      enable row level security;
+alter table public.bank_accounts enable row level security;
 
 -- trip_settings ---------------------------------------------------------------
 drop policy if exists trip_settings_public_read on public.trip_settings;
@@ -784,10 +824,45 @@ create policy couriers_admin_delete
   to authenticated
   using (public.is_admin());
 
+-- bank_accounts (0.18.0) -----------------------------------------------------
+-- Buyers (anon or signed in) only see the selected accounts. Admins see every
+-- account so they can manage the hidden ones too.
+drop policy if exists bank_accounts_public_read on public.bank_accounts;
+create policy bank_accounts_public_read
+  on public.bank_accounts for select
+  to anon, authenticated
+  using (selected_rank is not null);
+
+drop policy if exists bank_accounts_admin_read on public.bank_accounts;
+create policy bank_accounts_admin_read
+  on public.bank_accounts for select
+  to authenticated
+  using (public.is_admin());
+
+drop policy if exists bank_accounts_admin_insert on public.bank_accounts;
+create policy bank_accounts_admin_insert
+  on public.bank_accounts for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists bank_accounts_admin_update on public.bank_accounts;
+create policy bank_accounts_admin_update
+  on public.bank_accounts for update
+  to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists bank_accounts_admin_delete on public.bank_accounts;
+create policy bank_accounts_admin_delete
+  on public.bank_accounts for delete
+  to authenticated
+  using (public.is_admin());
+
 -- Explicit grants as well as policies: Supabase's default privileges cover new
--- tables, but a project that hardened them should not lose the two lists.
+-- tables, but a project that hardened them should not lose the lists.
 grant select on public.categories, public.couriers to anon, authenticated;
 grant insert, update, delete on public.categories, public.couriers to authenticated;
+grant select on public.bank_accounts to anon, authenticated;
+grant insert, update, delete on public.bank_accounts to authenticated;
 
 -- orders ----------------------------------------------------------------------
 -- Removed in v0.5.0: `orders_public_insert` and `order_items_public_insert`
@@ -1668,6 +1743,65 @@ comment on function public.admin_start_trip(text, timestamptz, text) is
 revoke all on function public.admin_start_trip(text, timestamptz, text)
   from public, anon, authenticated, service_role;
 grant execute on function public.admin_start_trip(text, timestamptz, text) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 6b2. admin_set_bank_selection — choose the at-most-two accounts buyers see
+--
+--    One transaction clears the old ranks before assigning the new ones, so the
+--    partial unique index never sees a transient duplicate. The function takes
+--    ids in display order: p_ids[1] becomes rank 1, p_ids[2] rank 2.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_set_bank_selection(p_ids uuid[] default '{}')
+returns setof public.bank_accounts
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_count int := coalesce(array_length(p_ids, 1), 0);
+  v_found int;
+begin
+  perform public.assert_admin();
+
+  if v_count > 2 then
+    raise exception 'Maksimal 2 rekening bank yang bisa ditampilkan.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if v_count > 0 then
+    select count(*) into v_found
+      from public.bank_accounts
+     where id = any(p_ids);
+    if v_found <> v_count then
+      raise exception 'Ada rekening bank yang tidak ditemukan.'
+        using errcode = 'P0002', hint = 'BANK_NOT_FOUND';
+    end if;
+  end if;
+
+  update public.bank_accounts
+     set selected_rank = null
+   where selected_rank is not null;
+
+  if v_count >= 1 then
+    update public.bank_accounts set selected_rank = 1 where id = p_ids[1];
+  end if;
+  if v_count >= 2 then
+    update public.bank_accounts set selected_rank = 2 where id = p_ids[2];
+  end if;
+
+  return query
+    select b.*
+      from public.bank_accounts b
+     order by b.selected_rank nulls last, b.bank_name;
+end;
+$fn$;
+
+comment on function public.admin_set_bank_selection(uuid[]) is
+  'Selects up to two bank accounts for buyers, in display order. Admins only.';
+
+revoke all on function public.admin_set_bank_selection(uuid[])
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_set_bank_selection(uuid[]) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6c. release_expired_orders — public garbage collection

@@ -24,9 +24,11 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    the `DISIAPKAN` status, `orders.tracking_number` / `tracking_url`,
    `trip_settings.message_templates`, and the `categories` / `couriers` tables),
    `0.15.1-tracking-url-scheme.sql` (restricts tracking links to `http(s)`),
-   `0.16.0-forward-only-status.sql` (keeps status moves forward-only), and
+   `0.16.0-forward-only-status.sql` (keeps status moves forward-only),
    `0.17.0-terms-consent.sql` (adds `trip_settings.terms_text` and the
-   `orders.terms_accepted_at` / `terms_version` audit columns).
+   `orders.terms_accepted_at` / `terms_version` audit columns), and
+   `0.18.0-admin-timezone-bank-accounts.sql` (adds
+   `trip_settings.admin_timezone` and the `bank_accounts` table).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -176,15 +178,21 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    Pesanan tab is every order still waiting for payment, not just the ones on
    screen.
 4. **Setting** — store-wide fields that must survive a trip change: the admin
-   WhatsApp number, the footer tagline and the *Syarat & Ketentuan* text. Blank
-   tagline means no footer line; blank terms means checkout does not ask for
-   consent. Both are saved separately from the trip RPC.
+   WhatsApp number, the panel timezone, the footer tagline and the *Syarat &
+   Ketentuan* text. Blank tagline means no footer line; blank terms means
+   checkout does not ask for consent. The timezone is an IANA name
+   (`Asia/Jakarta` by default) used for every date and `datetime-local` input in
+   the panel. All are saved separately from the trip RPC.
 5. **Kategori** and **Kurir** — one editor each, shaped like Produk (form above,
    list below). Renames cascade to products and old orders; deletes are refused
    while a row is still in use.
-6. **Pesan** — WhatsApp templates. The defaults ship in `js/config.js`; the
+6. **Bank** — transfer accounts, also shaped like Produk. Tick at most two to
+   show them at checkout and in the order-confirmation WhatsApp message; the
+   database enforces the limit. Hidden accounts stay out of the storefront.
+7. **Pesan** — WhatsApp templates. The defaults ship in `js/config.js`; the
    admin's edits are stored as overrides, so a blank textarea means "use the
-   default". Unknown `{{tokens}}` are refused at save time.
+   default". Unknown `{{tokens}}` are refused at save time. Payment templates
+   can use `{{akun_bank}}`, `{{akun_bank_1}}` and `{{akun_bank_2}}`.
 
 When the terms text is filled in, checkout shows a consent block. The buyer can
 open the full text in a dialog and must tick the box before `Buat Pesanan` is

@@ -93,15 +93,18 @@ const AdminApi = (() => {
     'pending_dp_expiry_minutes';
   const TRIP_COLUMNS_NO_SCHEME = `${TRIP_COLUMNS_BASE}, footer_tagline`;
   const TRIP_COLUMNS_NO_TERMS = `${TRIP_COLUMNS_NO_SCHEME}, default_payment_scheme`;
-  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_TERMS}, terms_text`;
+  const TRIP_COLUMNS_NO_TIMEZONE = `${TRIP_COLUMNS_NO_TERMS}, terms_text`;
+  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_TIMEZONE}, admin_timezone`;
 
   /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
   let schemeSupported = false;
   let termsSupported = false;
+  let timezoneSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
   const supportsTerms = () => termsSupported;
+  const supportsTimezone = () => timezoneSupported;
 
   /**
    * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
@@ -109,10 +112,11 @@ const AdminApi = (() => {
    * the panel may offer — an un-migrated database must show a note instead of
    * letting the operator pick a status its CHECK constraint would reject.
    */
-  let features = { tracking: false, templates: false, taxonomy: false };
+  let features = { tracking: false, templates: false, taxonomy: false, banks: false };
   const supportsTracking = () => features.tracking;
   const supportsTemplates = () => features.templates;
   const supportsTaxonomy = () => features.taxonomy;
+  const supportsBanks = () => features.banks;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -124,12 +128,13 @@ const AdminApi = (() => {
         return false;
       }
     };
-    const [tracking, templates, taxonomy] = await Promise.all([
+    const [tracking, templates, taxonomy, banks] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
+      has('bank_accounts', 'id'),
     ]);
-    features = { tracking, templates, taxonomy };
+    features = { tracking, templates, taxonomy, banks };
     return features;
   };
 
@@ -151,23 +156,33 @@ const AdminApi = (() => {
       taglineSupported = true;
       schemeSupported = true;
       termsSupported = true;
+      timezoneSupported = true;
     } else if (isMissingSchema(error)) {
-      termsSupported = false;
-      console.warn('[Admin] trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql');
-      ({ data, error } = await read(TRIP_COLUMNS_NO_TERMS));
+      timezoneSupported = false;
+      console.warn('[Admin] trip_settings lacks admin_timezone — run supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
+      ({ data, error } = await read(TRIP_COLUMNS_NO_TIMEZONE));
       if (!error) {
         taglineSupported = true;
         schemeSupported = true;
+        termsSupported = true;
       } else if (isMissingSchema(error)) {
-        schemeSupported = false;
-        console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
-        ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
+        termsSupported = false;
+        console.warn('[Admin] trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql');
+        ({ data, error } = await read(TRIP_COLUMNS_NO_TERMS));
         if (!error) {
           taglineSupported = true;
+          schemeSupported = true;
         } else if (isMissingSchema(error)) {
-          taglineSupported = false;
-          console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
-          ({ data, error } = await read(TRIP_COLUMNS_BASE));
+          schemeSupported = false;
+          console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
+          ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
+          if (!error) {
+            taglineSupported = true;
+          } else if (isMissingSchema(error)) {
+            taglineSupported = false;
+            console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
+            ({ data, error } = await read(TRIP_COLUMNS_BASE));
+          }
         }
       }
     }
@@ -246,16 +261,17 @@ const AdminApi = (() => {
 
   /**
    * Store-wide settings live on the same singleton row but are not trip state.
-   * One write carries every supported column, so three capability flags never
-   * mean three round trips. `admin_whatsapp` has existed since the first
-   * schema; the other two are skipped on an older database.
+   * One write carries every supported column, so four capability flags never
+   * mean four round trips. `admin_whatsapp` has existed since the first
+   * schema; the others are skipped on an older database.
    * @param {{ admin_whatsapp?: string|null, footer_tagline?: string|null,
-   *           terms_text?: string|null }} patch
+   *           terms_text?: string|null, admin_timezone?: string|null }} patch
    */
   const saveSettings = async (patch) => {
     const values = { admin_whatsapp: patch.admin_whatsapp ?? null };
     if (taglineSupported) values.footer_tagline = patch.footer_tagline ?? null;
     if (termsSupported) values.terms_text = patch.terms_text ?? null;
+    if (timezoneSupported) values.admin_timezone = normalizeTimezone(patch.admin_timezone);
 
     const { error } = await getClient()
       .from('trip_settings')
@@ -481,6 +497,63 @@ const AdminApi = (() => {
     if (error) throw error;
   };
 
+  /* ------------------------------------------------------------ bank accounts */
+  const BANK_COLUMNS = 'id, bank_name, account_number, selected_rank, created_at';
+
+  const sortBanks = (rows) => [...rows].sort((left, right) => {
+    const leftRank = Number(left?.selected_rank);
+    const rightRank = Number(right?.selected_rank);
+    const leftSelected = Number.isFinite(leftRank) && leftRank > 0;
+    const rightSelected = Number.isFinite(rightRank) && rightRank > 0;
+    if (leftSelected !== rightSelected) return leftSelected ? -1 : 1;
+    if (leftSelected && leftRank !== rightRank) return leftRank - rightRank;
+    return String(left?.bank_name ?? '').localeCompare(String(right?.bank_name ?? ''), 'id');
+  });
+
+  const fetchBankAccounts = async () => {
+    const { data, error } = await getClient()
+      .from('bank_accounts')
+      .select(BANK_COLUMNS)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    return sortBanks(Array.isArray(data) ? data : []);
+  };
+
+  const createBankAccount = async (row) => {
+    const { data, error } = await getClient()
+      .from('bank_accounts')
+      .insert(row)
+      .select(BANK_COLUMNS)
+      .single();
+    if (error) throw error;
+    return data;
+  };
+
+  const updateBankAccount = async (id, row) => {
+    const { data, error } = await getClient()
+      .from('bank_accounts')
+      .update(row)
+      .eq('id', id)
+      .select(BANK_COLUMNS)
+      .single();
+    if (error) throw error;
+    return data;
+  };
+
+  const deleteBankAccount = async (id) => {
+    const { error } = await getClient().from('bank_accounts').delete().eq('id', id);
+    if (error) throw error;
+  };
+
+  /** @param {string[]} ids in display order; at most two */
+  const saveBankSelection = async (ids) => {
+    const { data, error } = await getClient().rpc('admin_set_bank_selection', {
+      p_ids: Array.isArray(ids) ? ids.slice(0, 2) : [],
+    });
+    if (error) throw error;
+    return sortBanks(Array.isArray(data) ? data : []);
+  };
+
   /* ------------------------------------------------- categories and couriers */
   /** @param {'categories'|'couriers'} table */
   const fetchLookupRows = async (table) => {
@@ -520,9 +593,11 @@ const AdminApi = (() => {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip, saveSettings, fetchTrips, startTrip, isMissingSchema,
-    supportsTagline, supportsScheme, supportsTerms,
-    probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy,
+    supportsTagline, supportsScheme, supportsTerms, supportsTimezone,
+    probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     fetchMessageTemplates, saveMessageTemplates,
+    fetchBankAccounts, createBankAccount, updateBankAccount, deleteBankAccount,
+    saveBankSelection,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, createProduct, updateProduct, deleteProduct,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
@@ -545,9 +620,12 @@ const AdminStore = (() => {
     ordersTotal: 0,    // rows matching the current status/search/trip/courier filter
     ordersPending: 0,  // PENDING_DP across all pages
     ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
-    // WhatsApp overrides (template id -> body) and the two editable lists.
+    // WhatsApp overrides (template id -> body), the two editable lists and the
+    // bank accounts buyers may be told to transfer to.
     messageTemplates: {},
     lookups: { categories: [], couriers: [] },
+    bankAccounts: [],
+    editingBankId: null,
     editingId: null,
     loaded: false,
   };
@@ -582,6 +660,8 @@ const AdminStore = (() => {
       ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
       messageTemplates: {},
       lookups: { categories: [], couriers: [] },
+      bankAccounts: [],
+      editingBankId: null,
       editingId: null,
       loaded: false,
     });
@@ -631,7 +711,11 @@ const AdminUI = (() => {
       'category-list', 'category-error', 'categories-count', 'categories-empty',
       'panel-kurir', 'courier-note', 'courier-form', 'courier-new', 'courier-add',
       'courier-list', 'courier-error', 'couriers-count', 'couriers-empty',
-      'panel-setting', 'settings-form', 'setting-wa', 'setting-tagline', 'setting-tagline-note',
+      'panel-bank', 'bank-note', 'bank-form', 'bank-form-title', 'bank-cancel', 'bank-id',
+      'bank-name', 'bank-number', 'bank-error', 'bank-error-text', 'bank-submit',
+      'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
+      'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-note',
+      'setting-tagline', 'setting-tagline-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
@@ -649,7 +733,7 @@ const AdminUI = (() => {
     els.panels = {
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
       pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
-      setting: els.panelSetting,
+      bank: els.panelBank, setting: els.panelSetting,
     };
   };
 
@@ -698,13 +782,7 @@ const AdminUI = (() => {
   };
 
   /* ----------------------------------------------------------------- trip */
-  const toLocalInput = (value) => {
-    if (!value) return '';
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return '';
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  };
+  const toLocalInput = (value) => toZonedDateTimeInput(value, getDisplayTimezone());
 
   const TRIP_STATE_STYLES = {
     open: 'bg-emerald-50 text-emerald-700',
@@ -737,7 +815,8 @@ const AdminUI = (() => {
   /** Warns while the date typed into the form is already in the past. */
   const syncCloseHint = () => {
     if (!els.tripCloseHint) return;
-    const closesAt = new Date(String(els.tripClose?.value ?? '').trim() || NaN).getTime();
+    const iso = fromZonedDateTimeInput(els.tripClose?.value, getDisplayTimezone());
+    const closesAt = iso ? new Date(iso).getTime() : NaN;
     els.tripCloseHint.classList.toggle('hidden', !(Number.isFinite(closesAt) && closesAt <= Date.now()));
   };
 
@@ -759,8 +838,12 @@ const AdminUI = (() => {
   const fillSettingsForm = (trip) => {
     if (!trip) return;
     if (els.settingWa) els.settingWa.value = String(trip.admin_whatsapp ?? '');
+    if (els.settingTimezone) {
+      els.settingTimezone.value = normalizeTimezone(trip.admin_timezone);
+    }
     if (els.settingTagline) els.settingTagline.value = String(trip.footer_tagline ?? '');
     if (els.settingTerms) els.settingTerms.value = String(trip.terms_text ?? '');
+    setTimezoneAvailable(AdminApi.supportsTimezone());
     setTaglineAvailable(AdminApi.supportsTagline());
     setTermsAvailable(AdminApi.supportsTerms());
   };
@@ -982,6 +1065,11 @@ const AdminUI = (() => {
     const lookup = new URL('cek.html', window.location.href);
     lookup.searchParams.set('kode', code);
 
+    const banks = (AdminStore.get().bankAccounts ?? [])
+      .filter((bank) => Number(bank?.selected_rank) > 0)
+      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank));
+    const bankLabels = banks.map(formatBankAccount).filter(Boolean);
+
     const message = renderMessageTemplate(
       messageTemplateBody(id, AdminStore.get().messageTemplates),
       {
@@ -990,6 +1078,9 @@ const AdminUI = (() => {
         total: formatRupiah(order?.total_amount),
         dibayar: formatRupiah(order?.dp_amount),
         sisa: formatRupiah(order?.remaining_amount),
+        akun_bank: formatBankAccounts(banks),
+        akun_bank_1: bankLabels[0] ?? '',
+        akun_bank_2: bankLabels[1] ?? '',
         kurir: String(order?.courier ?? '—'),
         resi: String(order?.tracking_number ?? '').trim() || '—',
         link: String(order?.tracking_url ?? '').trim() || '—',
@@ -1544,6 +1635,155 @@ const AdminUI = (() => {
     els.templatesError.classList.toggle('hidden', !message);
   };
 
+  /* -------------------------------------------------------------- timezone */
+  const FALLBACK_TIMEZONES = [
+    'Asia/Jakarta', 'Asia/Pontianak', 'Asia/Makassar', 'Asia/Jayapura',
+    'Asia/Singapore', 'Asia/Kuala_Lumpur', 'Asia/Bangkok', 'Asia/Tokyo',
+    'Asia/Shanghai', 'Asia/Dubai', 'Australia/Perth', 'Europe/London', 'UTC',
+  ];
+
+  const renderTimezoneOptions = () => {
+    const list = document.getElementById('timezone-options');
+    if (!list) return;
+    let zones = FALLBACK_TIMEZONES;
+    try {
+      if (typeof Intl.supportedValuesOf === 'function') {
+        zones = Intl.supportedValuesOf('timeZone');
+      }
+    } catch {
+      zones = FALLBACK_TIMEZONES;
+    }
+    list.replaceChildren(
+      ...zones.map((zone) => {
+        const option = document.createElement('option');
+        option.value = zone;
+        return option;
+      })
+    );
+  };
+
+  const setTimezoneAvailable = (available) => {
+    if (els.settingTimezone) els.settingTimezone.disabled = !available;
+    if (els.settingTimezoneNote) {
+      els.settingTimezoneNote.textContent = available
+        ? ''
+        : 'Kolom ini belum ada di database. Jalankan supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql.';
+      els.settingTimezoneNote.classList.toggle('hidden', available);
+    }
+  };
+
+  /* ----------------------------------------------------------- bank accounts */
+  const showBankError = (message) => {
+    const text = String(message ?? '').trim();
+    els.bankError?.classList.toggle('hidden', !text);
+    if (els.bankErrorText) els.bankErrorText.textContent = text;
+  };
+
+  const setBankBusy = (busy) => {
+    if (els.bankSubmit) {
+      els.bankSubmit.disabled = busy;
+      els.bankSubmit.setAttribute('aria-busy', String(busy));
+    }
+    els.bankSubmitSpinner?.classList.toggle('hidden', !busy);
+    if (els.bankSubmitLabel) {
+      els.bankSubmitLabel.textContent = busy
+        ? 'Menyimpan…'
+        : (String(els.bankId?.value ?? '').trim() ? 'Simpan perubahan' : 'Tambah bank');
+    }
+  };
+
+  const renderBankForm = (bank) => {
+    const editing = Boolean(bank?.id);
+    if (els.bankFormTitle) els.bankFormTitle.textContent = editing ? 'Ubah Bank' : 'Tambah Bank';
+    if (els.bankId) els.bankId.value = editing ? String(bank.id) : '';
+    if (els.bankName) els.bankName.value = editing ? String(bank.bank_name ?? '') : '';
+    if (els.bankNumber) els.bankNumber.value = editing ? String(bank.account_number ?? '') : '';
+    if (els.bankSubmitLabel) els.bankSubmitLabel.textContent = editing ? 'Simpan perubahan' : 'Tambah bank';
+    els.bankCancel?.classList.toggle('hidden', !editing);
+    showBankError('');
+  };
+
+  const setBankAvailable = (available) => {
+    if (els.bankNote) {
+      els.bankNote.textContent = available
+        ? ''
+        : 'Tabel rekening bank belum ada. Jalankan supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql, lalu muat ulang.';
+      els.bankNote.classList.toggle('hidden', available);
+    }
+    [els.bankName, els.bankNumber, els.bankSubmit].forEach((node) => {
+      if (node) node.disabled = !available;
+    });
+    els.banksBody?.querySelectorAll('input, button').forEach((node) => {
+      node.disabled = !available;
+    });
+  };
+
+  const renderBankList = (rows) => {
+    if (!els.banksBody) return;
+    const list = Array.isArray(rows) ? rows : [];
+    const selected = list.filter((row) => Number(row?.selected_rank) > 0);
+    if (els.banksCount) {
+      els.banksCount.textContent = list.length
+        ? `${list.length} rekening · ${selected.length}/2 ditampilkan`
+        : '';
+    }
+    els.banksEmpty?.classList.toggle('hidden', list.length > 0);
+
+    const fragment = document.createDocumentFragment();
+    list.forEach((bank) => {
+      const row = document.createElement('tr');
+      row.className = 'border-t border-slate-100 align-middle';
+      row.dataset.bankId = String(bank.id ?? '');
+
+      const name = document.createElement('td');
+      name.className = 'px-3 py-3';
+      const nameText = document.createElement('p');
+      nameText.className = 'text-sm font-semibold text-slate-800';
+      nameText.textContent = String(bank.bank_name ?? '—');
+      const numberText = document.createElement('p');
+      numberText.className = 'font-mono text-[11px] text-slate-500';
+      numberText.textContent = String(bank.account_number ?? '');
+      name.append(nameText, numberText);
+
+      const selectedCell = document.createElement('td');
+      selectedCell.className = 'px-3 py-3';
+      const label = document.createElement('label');
+      label.className = 'inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'h-4 w-4 accent-brand-600';
+      checkbox.dataset.bankSelect = '';
+      checkbox.checked = Number(bank.selected_rank) > 0;
+      checkbox.disabled = !AdminApi.supportsBanks();
+      checkbox.setAttribute('aria-label', `Tampilkan ${String(bank.bank_name ?? 'bank')} ke pembeli`);
+      const selectedText = document.createElement('span');
+      selectedText.textContent = checkbox.checked ? 'Ditampilkan' : 'Disembunyikan';
+      label.append(checkbox, selectedText);
+      selectedCell.append(label);
+
+      const actions = document.createElement('td');
+      actions.className = 'whitespace-nowrap px-3 py-3 text-right';
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'btn-ghost px-3 py-1.5 text-xs';
+      edit.dataset.bankAction = 'edit';
+      edit.textContent = 'Ubah';
+      edit.disabled = !AdminApi.supportsBanks();
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-danger px-3 py-1.5 text-xs';
+      remove.dataset.bankAction = 'delete';
+      remove.textContent = 'Hapus';
+      remove.disabled = !AdminApi.supportsBanks();
+      actions.append(edit, remove);
+
+      row.append(name, selectedCell, actions);
+      fragment.append(row);
+    });
+
+    els.banksBody.replaceChildren(fragment);
+  };
+
   const setTemplatesAvailable = (available) => {
     if (els.templatesSave) els.templatesSave.disabled = !available;
     if (els.templatesNote) {
@@ -1729,6 +1969,13 @@ const AdminUI = (() => {
     renderTokens,
     setTemplatesAvailable,
     showTemplatesError,
+    renderTimezoneOptions,
+    setTimezoneAvailable,
+    showBankError,
+    setBankBusy,
+    renderBankForm,
+    setBankAvailable,
+    renderBankList,
     renderLookupList,
     showLookupError,
     setLookupBusy,
@@ -1762,7 +2009,7 @@ const AdminUI = (() => {
  * ==========================================================================*/
 const AdminApp = (() => {
   const { els } = AdminUI;
-  const busy = { login: false, trip: false, startTrip: false, settings: false, product: false, orders: false };
+  const busy = { login: false, trip: false, startTrip: false, settings: false, product: false, orders: false, bank: false };
   let authSubscription = null;
 
   /* ------------------------------------------------------------ rendering */
@@ -1770,6 +2017,7 @@ const AdminApp = (() => {
     if (!state.session) return; // signed out: nothing to paint
     AdminUI.setSessionEmail(state.session.user?.email);
     AdminUI.renderProducts(state.products);
+    AdminUI.renderBankList(state.bankAccounts);
     AdminUI.renderOrders(state.orders, state.products, {
       total: state.ordersTotal,
       page: state.ordersQuery.page,
@@ -1815,6 +2063,7 @@ const AdminApp = (() => {
     if (code === 'PGRST202') {
       return 'Fungsi database belum diperbarui. Jalankan ulang supabase/schema.sql di Supabase.';
     }
+    if (error?.hint === 'BANK_NOT_FOUND') return 'Rekening bank sudah tidak ada. Muat ulang halaman.';
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
@@ -1827,18 +2076,22 @@ const AdminApp = (() => {
   const loadAll = async () => {
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
-    const [probe, tripResult, productsResult, ordersResult, tripsResult] = await Promise.allSettled([
+    const [probe, tripResult, productsResult, ordersResult, tripsResult, banksResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts(),
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
       AdminApi.fetchTrips(),
+      AdminApi.fetchBankAccounts(),
     ]);
     const features = probe.status === 'fulfilled'
       ? probe.value
-      : { tracking: false, templates: false, taxonomy: false };
+      : { tracking: false, templates: false, taxonomy: false, banks: false };
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
+    // Dates are formatted after this, so switch the shared formatter before the
+    // store notification paints the first order row.
+    setDisplayTimezone(trip?.admin_timezone);
     const orders =
       ordersResult.status === 'fulfilled'
         ? ordersResult.value
@@ -1846,6 +2099,7 @@ const AdminApp = (() => {
     const trips = tripsResult.status === 'fulfilled' ? tripsResult.value : [];
     // Both must hold: the columns on orders, and the table to label them with.
     const attribution = orders.attribution !== false && tripsResult.status === 'fulfilled';
+    const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
 
     AdminStore.set({
       trip,
@@ -1854,6 +2108,7 @@ const AdminApp = (() => {
       orders: orders.rows,
       ordersTotal: orders.total,
       ordersPending: orders.pending,
+      bankAccounts,
       loaded: true,
     });
 
@@ -1863,6 +2118,7 @@ const AdminApp = (() => {
     }
     AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
     AdminUI.setTermsAvailable(AdminApi.supportsTerms());
+    AdminUI.setTimezoneAvailable(AdminApi.supportsTimezone());
     AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
@@ -1871,6 +2127,8 @@ const AdminApp = (() => {
     AdminUI.renderOrderFilterOptions();
     AdminUI.setTemplatesAvailable(features.templates);
     AdminUI.setTaxonomyAvailable(features.taxonomy);
+    AdminUI.setBankAvailable(features.banks);
+    AdminUI.renderBankList(bankAccounts);
 
     if (features.templates) {
       try {
@@ -2104,6 +2362,7 @@ const AdminApp = (() => {
     AdminUI.renderOrderSortOptions();
     AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
     AdminUI.renderTokens();
+    AdminUI.renderTimezoneOptions();
     AdminUI.selectTab('trip');
     bindEvents();
     AdminStore.subscribe(render);
@@ -2165,8 +2424,9 @@ const AdminApp = (() => {
     if (!expiryRaw || !Number.isInteger(expiry) || expiry < 0 || expiry > 20160) {
       return { ok: false, message: 'Batas bayar DP harus angka bulat 0–20160 menit.', focus: els.tripExpiry };
     }
-    if (closeRaw && Number.isNaN(new Date(closeRaw).getTime())) {
-      return { ok: false, message: 'Tanggal tutup PO tidak valid.', focus: els.tripClose };
+    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, getDisplayTimezone()) : null;
+    if (closeRaw && !closeIso) {
+      return { ok: false, message: 'Tanggal tutup PO tidak valid di zona waktu admin.', focus: els.tripClose };
     }
     if (arrival.length > 120) {
       return { ok: false, message: 'Estimasi tiba maksimal 120 karakter.', focus: els.tripArrival };
@@ -2177,7 +2437,7 @@ const AdminApp = (() => {
       patch: {
         destination_city: city,
         pending_dp_expiry_minutes: expiry,
-        close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
+        close_date: closeIso,
         arrival_estimate: arrival || null,
         default_payment_scheme: scheme,
         is_open: Boolean(els.tripOpen.checked),
@@ -2201,6 +2461,7 @@ const AdminApp = (() => {
 
     try {
       const saved = await AdminApi.saveTrip(values.patch);
+      setDisplayTimezone(saved?.admin_timezone);
       AdminStore.set({ trip: saved });
       AdminUI.fillTripForm(saved);
       AdminUI.setTripSavedAt(new Date());
@@ -2219,11 +2480,15 @@ const AdminApp = (() => {
   /* ---------------------------------------------------------------- settings */
   const readSettingsForm = () => {
     const wa = String(els.settingWa?.value ?? '').trim();
+    const timezoneRaw = String(els.settingTimezone?.value ?? '').trim();
     const tagline = String(els.settingTagline?.value ?? '').trim();
     const terms = String(els.settingTerms?.value ?? '').trim();
 
     if (wa && !isValidWaNumber(wa)) {
       return { ok: false, message: 'Nomor WhatsApp admin tidak valid (contoh: 08123456789).', focus: els.settingWa };
+    }
+    if (AdminApi.supportsTimezone() && timezoneRaw && !isValidTimezone(timezoneRaw)) {
+      return { ok: false, message: 'Zona waktu tidak dikenal. Gunakan nama IANA, misalnya Asia/Jakarta.', focus: els.settingTimezone };
     }
     if (AdminApi.supportsTagline() && tagline.length > 200) {
       return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.settingTagline };
@@ -2236,6 +2501,7 @@ const AdminApp = (() => {
       ok: true,
       patch: {
         admin_whatsapp: wa ? normalizePhoneId(wa) : null,
+        admin_timezone: normalizeTimezone(timezoneRaw),
         footer_tagline: tagline || null,
         terms_text: terms || null,
       },
@@ -2259,7 +2525,9 @@ const AdminApp = (() => {
 
     try {
       const saved = await AdminApi.saveSettings(values.patch);
+      setDisplayTimezone(saved?.admin_timezone);
       AdminStore.set({ trip: saved });
+      AdminUI.fillTripForm(saved);
       AdminUI.fillSettingsForm(saved);
       AdminUI.setSettingsSavedAt(new Date());
       AdminUI.showToast('Pengaturan toko disimpan.', 'success');
@@ -2303,8 +2571,9 @@ const AdminApp = (() => {
       els.tripStartCity?.focus();
       return;
     }
-    if (closeRaw && Number.isNaN(new Date(closeRaw).getTime())) {
-      AdminUI.showToast('Tanggal tutup PO tidak valid.', 'error');
+    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, getDisplayTimezone()) : null;
+    if (closeRaw && !closeIso) {
+      AdminUI.showToast('Tanggal tutup PO tidak valid di zona waktu admin.', 'error');
       els.tripStartClose?.focus();
       return;
     }
@@ -2328,7 +2597,7 @@ const AdminApp = (() => {
     try {
       const started = await AdminApi.startTrip({
         city,
-        close_date: closeRaw ? new Date(closeRaw).toISOString() : null,
+        close_date: closeIso,
         arrival_estimate: eta || null,
       });
 
@@ -2337,6 +2606,7 @@ const AdminApp = (() => {
       // would otherwise keep showing the old remainders.
       await refreshProductQuotas();
       const mirror = await AdminApi.fetchTrip().catch(() => null);
+      setDisplayTimezone(mirror?.admin_timezone);
       AdminStore.set({
         trip: mirror,
         ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
@@ -2672,6 +2942,162 @@ const AdminApp = (() => {
     }
   };
 
+  /* ------------------------------------------------------------ bank accounts */
+  const refreshBanks = async () => {
+    if (!AdminApi.supportsBanks()) return;
+    try {
+      const rows = await AdminApi.fetchBankAccounts();
+      AdminStore.set({ bankAccounts: rows });
+      AdminUI.renderBankList(rows);
+    } catch (error) {
+      console.error('[Admin] fetchBankAccounts failed', error);
+      AdminUI.showBankError(mapDbError(error));
+    }
+  };
+
+  const readBankForm = () => {
+    const name = String(els.bankName?.value ?? '').trim();
+    const number = String(els.bankNumber?.value ?? '').trim();
+    if (name.length < 1 || name.length > 60) {
+      return { ok: false, message: 'Nama bank harus 1-60 karakter.', focus: els.bankName };
+    }
+    if (number.length < 4 || number.length > 40) {
+      return { ok: false, message: 'Nomor rekening harus 4-40 karakter.', focus: els.bankNumber };
+    }
+    return { ok: true, patch: { bank_name: name, account_number: number } };
+  };
+
+  const handleBankSubmit = async (event) => {
+    event.preventDefault();
+    if (!AdminApi.supportsBanks() || busy.bank) return;
+
+    const values = readBankForm();
+    if (!values.ok) {
+      AdminUI.showBankError(values.message);
+      values.focus?.focus();
+      return;
+    }
+
+    const id = String(els.bankId?.value ?? '').trim();
+    busy.bank = true;
+    AdminUI.setBankBusy(true);
+    AdminUI.showBankError('');
+
+    try {
+      if (id) await AdminApi.updateBankAccount(id, values.patch);
+      else await AdminApi.createBankAccount(values.patch);
+      AdminStore.set({ editingBankId: null });
+      AdminUI.renderBankForm(null);
+      await refreshBanks();
+      AdminUI.showToast(id ? 'Rekening bank diperbarui.' : 'Rekening bank ditambahkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] save bank failed', error);
+      AdminUI.showBankError(mapDbError(error));
+    } finally {
+      busy.bank = false;
+      AdminUI.setBankBusy(false);
+    }
+  };
+
+  const startEditBank = (bankId) => {
+    const bank = AdminStore.get().bankAccounts.find((item) => item.id === bankId);
+    if (!bank) {
+      AdminUI.showToast('Rekening bank tidak ditemukan. Muat ulang halaman.', 'error');
+      return;
+    }
+    AdminStore.set({ editingBankId: bank.id });
+    AdminUI.renderBankForm(bank);
+    AdminUI.selectTab('bank');
+    els.bankForm?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    window.setTimeout(() => els.bankName?.focus(), 220);
+  };
+
+  const cancelEditBank = () => {
+    AdminStore.set({ editingBankId: null });
+    AdminUI.renderBankForm(null);
+  };
+
+  const resetBankDeleteButton = (button) => {
+    delete button.dataset.armed;
+    button.textContent = 'Hapus';
+    button.classList.remove('!border-rose-600', '!bg-rose-600', '!text-white');
+    button.setAttribute('aria-label', 'Hapus rekening bank');
+  };
+
+  const armBankDeleteButton = (button) => {
+    button.dataset.armed = '1';
+    button.textContent = 'Yakin?';
+    button.classList.add('!border-rose-600', '!bg-rose-600', '!text-white');
+    button.setAttribute('aria-label', 'Klik lagi untuk menghapus rekening bank');
+    window.setTimeout(() => {
+      if (button.isConnected && button.dataset.armed === '1') resetBankDeleteButton(button);
+    }, 4000);
+  };
+
+  const deleteBank = async (bankId, button) => {
+    if (button?.disabled) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await AdminApi.deleteBankAccount(bankId);
+      if (AdminStore.get().editingBankId === bankId) {
+        AdminStore.set({ editingBankId: null });
+        AdminUI.renderBankForm(null);
+      }
+      await refreshBanks();
+      AdminUI.showToast('Rekening bank dihapus.', 'success');
+    } catch (error) {
+      console.error('[Admin] deleteBankAccount failed', error);
+      AdminUI.showBankError(mapDbError(error));
+      if (button) {
+        button.disabled = false;
+        resetBankDeleteButton(button);
+      }
+    }
+  };
+
+  const handleBankSelection = async (checkbox) => {
+    const bankId = checkbox.closest('[data-bank-id]')?.dataset.bankId;
+    if (!bankId || !AdminApi.supportsBanks()) return;
+
+    const selected = AdminStore.get().bankAccounts
+      .filter((bank) => Number(bank.selected_rank) > 0)
+      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
+      .map((bank) => bank.id);
+    let ids = selected.filter((id) => id !== bankId);
+    if (checkbox.checked) ids = [...ids, bankId];
+
+    if (ids.length > 2) {
+      checkbox.checked = false;
+      AdminUI.showBankError('Maksimal 2 rekening bank yang bisa ditampilkan. Matikan salah satu dulu.');
+      return;
+    }
+
+    // One request at a time: two quick ticks would each send the old selection
+    // plus their own id, and the slower answer would overwrite the other.
+    const setBoxesDisabled = (disabled) => {
+      els.banksBody?.querySelectorAll('[data-bank-select]').forEach((node) => {
+        node.disabled = disabled;
+      });
+    };
+    setBoxesDisabled(true);
+    try {
+      const rows = await AdminApi.saveBankSelection(ids);
+      AdminStore.set({ bankAccounts: rows });
+      AdminUI.renderBankList(rows);
+      AdminUI.showBankError('');
+      AdminUI.showToast(ids.length ? 'Pilihan rekening bank disimpan.' : 'Tidak ada rekening yang ditampilkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] saveBankSelection failed', error);
+      checkbox.checked = !checkbox.checked;
+      AdminUI.showBankError(mapDbError(error));
+    } finally {
+      setBoxesDisabled(!AdminApi.supportsBanks());
+    }
+  };
+
   const lookupLabel = (kind) => (kind === 'categories' ? 'Kategori' : 'Kurir');
 
   const refreshLookups = async () => {
@@ -2864,6 +3290,24 @@ const AdminApp = (() => {
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.productForm?.addEventListener('submit', handleProductSubmit);
     els.productCancel?.addEventListener('click', cancelEditProduct);
+
+    els.bankForm?.addEventListener('submit', handleBankSubmit);
+    els.bankCancel?.addEventListener('click', cancelEditBank);
+    els.banksBody?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-bank-action]');
+      if (!button) return;
+      const bankId = button.closest('[data-bank-id]')?.dataset.bankId;
+      if (!bankId) return;
+      if (button.dataset.bankAction === 'edit') startEditBank(bankId);
+      else if (button.dataset.bankAction === 'delete') {
+        if (button.dataset.armed === '1') deleteBank(bankId, button);
+        else armBankDeleteButton(button);
+      }
+    });
+    els.banksBody?.addEventListener('change', (event) => {
+      const checkbox = event.target.closest('[data-bank-select]');
+      if (checkbox) handleBankSelection(checkbox);
+    });
 
     els.productsBody?.addEventListener('click', (event) => {
       const button = event.target.closest('[data-action]');

@@ -4,6 +4,9 @@
  * COURIER_DEFAULT,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, formatCountdown, formatTripCountdown,
+ * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
+ * timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput,
+ * formatBankAccount, formatBankAccounts,
  * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
@@ -170,16 +173,78 @@ function formatDurationId(value) {
   return minutes === 0 ? `${hours} jam` : `${hours} jam ${minutes} menit`;
 }
 
-const dateTimeFormatter = new Intl.DateTimeFormat(CONFIG.CURRENCY_LOCALE, {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-  timeZone: CONFIG.TIMEZONE,
+/**
+ * True when `value` is an IANA timezone name Intl understands. A bad value must
+ * never reach Intl at render time: one RangeError would blank every date.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isValidTimezone(value) {
+  const candidate = String(value ?? '').trim();
+  if (!candidate) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** @param {unknown} value @returns {string} a valid IANA zone, Asia/Jakarta when unsure */
+function normalizeTimezone(value) {
+  return isValidTimezone(value) ? String(value).trim() : CONFIG.TIMEZONE;
+}
+
+/** The zone the current page formats dates in. Admin sets it from trip_settings. */
+let displayTimezone = normalizeTimezone(CONFIG.TIMEZONE);
+
+/** @param {unknown} value @returns {string} the zone actually in force */
+function setDisplayTimezone(value) {
+  displayTimezone = normalizeTimezone(value);
+  return displayTimezone;
+}
+
+/** @returns {string} */
+function getDisplayTimezone() {
+  return displayTimezone;
+}
+
+const TIMEZONE_LABELS = Object.freeze({
+  'Asia/Jakarta': 'WIB',
+  'Asia/Pontianak': 'WIB',
+  'Asia/Makassar': 'WITA',
+  'Asia/Jayapura': 'WIT',
 });
 
-const dateFormatter = new Intl.DateTimeFormat(CONFIG.CURRENCY_LOCALE, {
-  dateStyle: 'medium',
-  timeZone: CONFIG.TIMEZONE,
-});
+/** Short label shown after a formatted time: WIB/WITA/WIT, else the Intl short name. */
+function timezoneLabel(timeZone = displayTimezone, date = new Date()) {
+  if (TIMEZONE_LABELS[timeZone]) return TIMEZONE_LABELS[timeZone];
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'short',
+    }).formatToParts(date);
+    return parts.find((part) => part.type === 'timeZoneName')?.value || timeZone;
+  } catch {
+    return timeZone;
+  }
+}
+
+const dateFormatterCache = new Map();
+
+function dateFormatterFor(withTime) {
+  const key = `${displayTimezone}|${withTime ? 'time' : 'date'}`;
+  let formatter = dateFormatterCache.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(CONFIG.CURRENCY_LOCALE, {
+      dateStyle: 'medium',
+      ...(withTime ? { timeStyle: 'short' } : {}),
+      timeZone: displayTimezone,
+    });
+    dateFormatterCache.set(key, formatter);
+  }
+  return formatter;
+}
 
 /**
  * @param {string|number|Date|null|undefined} value
@@ -190,8 +255,90 @@ function formatDateTimeId(value, options = {}) {
   if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
-  const formatter = options.withTime === false ? dateFormatter : dateTimeFormatter;
-  return `${formatter.format(date)}${options.withTime === false ? '' : ' WIB'}`;
+  const withTime = options.withTime !== false;
+  const formatted = dateFormatterFor(withTime).format(date);
+  return withTime ? `${formatted} ${timezoneLabel(displayTimezone, date)}` : formatted;
+}
+
+const zonedPartsFormatters = new Map();
+
+/** @returns {{year:number, month:number, day:number, hour:number, minute:number}|null} */
+function zonedParts(value, timeZone) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const zone = normalizeTimezone(timeZone);
+  let formatter = zonedPartsFormatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    zonedPartsFormatters.set(zone, formatter);
+  }
+  const parts = formatter.formatToParts(date);
+  const part = (type) => Number(parts.find((item) => item.type === type)?.value);
+  const parsed = {
+    year: part('year'),
+    month: part('month'),
+    day: part('day'),
+    hour: part('hour'),
+    minute: part('minute'),
+  };
+  return Object.values(parsed).every(Number.isFinite) ? parsed : null;
+}
+
+/**
+ * The `datetime-local` value for an instant, in the configured zone. Using the
+ * browser's local zone here made the form show a different wall clock from the
+ * one the panel formats everywhere else.
+ * @param {string|number|Date|null|undefined} value
+ * @param {string} [timeZone]
+ * @returns {string} "YYYY-MM-DDTHH:mm", or '' when invalid
+ */
+function toZonedDateTimeInput(value, timeZone = displayTimezone) {
+  const parts = zonedParts(value, timeZone);
+  if (!parts) return '';
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}T${pad(parts.hour)}:${pad(parts.minute)}`;
+}
+
+/**
+ * Parse a `datetime-local` wall clock as a time in the configured zone and
+ * return the matching UTC instant. Returns null for a malformed value or a
+ * local time that does not exist (a DST gap).
+ * @param {unknown} value "YYYY-MM-DDTHH:mm"
+ * @param {string} [timeZone]
+ * @returns {string|null} ISO timestamp
+ */
+function fromZonedDateTimeInput(value, timeZone = displayTimezone) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(value ?? '').trim());
+  if (!match) return null;
+  const [, year, month, day, hour, minute] = match.map(Number);
+  const desired = Date.UTC(year, month - 1, day, hour, minute);
+  const zone = normalizeTimezone(timeZone);
+
+  let actual = desired;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = zonedParts(actual, zone);
+    if (!parts) return null;
+    const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+    const next = desired - (asUtc - actual);
+    if (next === actual) break;
+    actual = next;
+  }
+
+  const check = zonedParts(actual, zone);
+  if (!check
+    || check.year !== year || check.month !== month || check.day !== day
+    || check.hour !== hour || check.minute !== minute) {
+    return null;
+  }
+  return new Date(actual).toISOString();
 }
 
 const jakartaDayFormatter = new Intl.DateTimeFormat('en-US', {
@@ -551,6 +698,30 @@ function statusHint(status, scheme) {
 
 /* ---------------------------------------------------------------- messages */
 
+/** @param {object|null|undefined} account @returns {string} "BCA 1234567890" */
+function formatBankAccount(account) {
+  const bank = String(account?.bank_name ?? '').trim();
+  const number = String(account?.account_number ?? '').trim();
+  if (!bank && !number) return '';
+  return [bank, number].filter(Boolean).join(' ');
+}
+
+/**
+ * The transfer list a buyer should see. `akun_bank` is the clean combined form:
+ * one bank, two banks joined by " / ", or a plain fallback when the admin has
+ * not selected any. Individual placeholders stay available for custom copy.
+ * @param {object[]|null|undefined} accounts
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function formatBankAccounts(accounts, fallback = 'rekening admin') {
+  const list = (Array.isArray(accounts) ? accounts : [])
+    .slice(0, 2)
+    .map(formatBankAccount)
+    .filter(Boolean);
+  return list.length ? list.join(' / ') : fallback;
+}
+
 /**
  * Placeholders a template may use. The renderer fills the ones it is given and
  * leaves anything else untouched, so a typo stays visible in the panel preview
@@ -562,6 +733,9 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'total', label: 'Total tagihan' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
+  { token: 'akun_bank', label: 'Daftar rekening bank terpilih (1–2 bank)' },
+  { token: 'akun_bank_1', label: 'Rekening bank terpilih 1' },
+  { token: 'akun_bank_2', label: 'Rekening bank terpilih 2' },
   { token: 'kurir', label: 'Kurir' },
   { token: 'resi', label: 'Nomor resi' },
   { token: 'link', label: 'Link tracking kurir' },
@@ -581,13 +755,13 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'confirmed',
     label: 'Konfirmasi pesanan',
     statuses: ['PENDING_DP'],
-    body: 'Halo {{nama}}, pesanan {{kode}} sudah kami terima. Total {{total}}, dibayar sekarang {{dibayar}}. Mohon transfer lalu kirim bukti transfernya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah kami terima. Total {{total}}, dibayar sekarang {{dibayar}}. Mohon transfer ke {{akun_bank}} lalu kirim bukti transfernya di chat ini ya. Terima kasih!',
   },
   {
     id: 'payment_reminder',
     label: 'Pengingat pembayaran',
     statuses: ['PENDING_DP'],
-    body: 'Halo {{nama}}, kami belum menerima pembayaran pesanan {{kode}}. Yang perlu ditransfer {{dibayar}} dari total {{total}}. Kalau sudah transfer, kirim buktinya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, kami belum menerima pembayaran pesanan {{kode}}. Yang perlu ditransfer {{dibayar}} dari total {{total}}. Mohon transfer ke {{akun_bank}} lalu kirim buktinya di chat ini ya. Terima kasih!',
   },
   {
     id: 'paid',
@@ -617,7 +791,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'remaining_balance',
     label: 'Tagih sisa pelunasan',
     statuses: [],
-    body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon transfer sisa pembayaran lalu kirim buktinya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon transfer sisa pembayaran ke {{akun_bank}} lalu kirim buktinya di chat ini ya. Terima kasih!',
   },
   {
     id: 'completed',

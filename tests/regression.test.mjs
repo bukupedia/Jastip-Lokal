@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts };`,
   configCtx
 );
 const {
@@ -59,6 +59,9 @@ const {
   messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
   unknownMessageTokens, hasOutstandingBalance,
   termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
+  isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
+  timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput,
+  formatBankAccount, formatBankAccounts,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
@@ -66,6 +69,7 @@ const migration0151 = read('supabase/migrations/0.15.1-tracking-url-scheme.sql')
 const schemaSrc = read('supabase/schema.sql');
 const migration016 = read('supabase/migrations/0.16.0-forward-only-status.sql');
 const migration017 = read('supabase/migrations/0.17.0-terms-consent.sql');
+const migration018 = read('supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -1145,16 +1149,20 @@ check('the panel disables the select when 0.14.0 is missing', () => {
   assert.match(adminSrc, /AdminUI\.setSchemeAvailable\(AdminApi\.supportsScheme\(\)\)/);
 });
 
-check('the panel reads the newest column list and walks back three times', () => {
-  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_TERMS\}, terms_text`/,
-    'the newest list adds the terms to the scheme list');
+check('the panel reads the newest column list and walks back four times', () => {
+  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_TIMEZONE\}, admin_timezone`/,
+    'the newest list adds the timezone to the terms list');
+  assert.match(adminSrc, /const TRIP_COLUMNS_NO_TIMEZONE = `\$\{TRIP_COLUMNS_NO_TERMS\}, terms_text`/,
+    'the next list keeps the terms');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_TERMS = `\$\{TRIP_COLUMNS_NO_SCHEME\}, default_payment_scheme`/,
     'the next list keeps the scheme');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_SCHEME = `\$\{TRIP_COLUMNS_BASE\}, footer_tagline`/,
     'the oldest list still carries the tagline');
   assert.match(adminSrc, /read\(TRIP_COLUMNS_BASE\)/, 'oldest list still readable');
+  assert.match(adminSrc, /timezoneSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_TIMEZONE\)/,
+    'a missing timezone column demotes one step');
   assert.match(adminSrc, /termsSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_TERMS\)/,
-    'a missing terms column demotes one step');
+    'a missing terms column demotes another step');
   assert.match(adminSrc, /schemeSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_SCHEME\)/,
     'a missing scheme column demotes one step further');
 });
@@ -1658,6 +1666,147 @@ check('the 0.17.0 migration carries the same RPC as schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
   assert.ok(sqlBlock(migration017, marker), 'the migration must redefine the RPC');
   assert.equal(sqlBlock(migration017, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+});
+
+/* ==========================================================================
+ * Admin timezone
+ * ==========================================================================*/
+section('admin timezone');
+
+check('an unknown timezone falls back to Asia/Jakarta instead of throwing', () => {
+  assert.equal(isValidTimezone('Asia/Jakarta'), true);
+  assert.equal(isValidTimezone('Not/AZone'), false);
+  assert.equal(isValidTimezone(''), false);
+  assert.equal(normalizeTimezone('Not/AZone'), 'Asia/Jakarta');
+  assert.equal(normalizeTimezone(null), 'Asia/Jakarta');
+  assert.equal(normalizeTimezone('Asia/Makassar'), 'Asia/Makassar');
+});
+
+check('the display formatter follows the configured zone', () => {
+  setDisplayTimezone('Asia/Jayapura');
+  assert.equal(getDisplayTimezone(), 'Asia/Jayapura');
+  assert.match(formatDateTimeId('2026-01-01T00:00:00Z'), /09[.:]00 WIT/);
+  assert.equal(toZonedDateTimeInput('2026-01-01T00:00:00Z'), '2026-01-01T09:00');
+  setDisplayTimezone('Asia/Jakarta');
+  assert.match(formatDateTimeId('2026-01-01T00:00:00Z'), /07[.:]00 WIB/);
+  assert.equal(toZonedDateTimeInput('2026-01-01T00:00:00Z'), '2026-01-01T07:00');
+});
+
+check('a datetime-local value round-trips through the configured zone', () => {
+  assert.equal(
+    fromZonedDateTimeInput('2026-01-01T07:00', 'Asia/Jakarta'),
+    '2026-01-01T00:00:00.000Z'
+  );
+  assert.equal(
+    fromZonedDateTimeInput('2026-01-01T09:00', 'Asia/Jayapura'),
+    '2026-01-01T00:00:00.000Z'
+  );
+  assert.equal(fromZonedDateTimeInput('2026-13-99T99:99', 'Asia/Jakarta'), null);
+  assert.equal(fromZonedDateTimeInput('', 'Asia/Jakarta'), null);
+});
+
+check('the panel stores and reads the timezone in the settings row', () => {
+  const field = adminDoc.getElementById('setting-timezone');
+  assert.ok(field, 'Setting tab needs a timezone field');
+  assert.equal(field.getAttribute('list'), 'timezone-options');
+  assert.ok(adminDoc.getElementById('timezone-options'), 'the datalist must exist');
+  assert.match(adminSrc, /admin_timezone: normalizeTimezone\(timezoneRaw\)/);
+  assert.match(adminSrc, /if \(timezoneSupported\) values\.admin_timezone = normalizeTimezone\(patch\.admin_timezone\)/);
+  assert.match(adminSrc, /normalizeTimezone\(trip\.admin_timezone\)/);
+  assert.match(adminSrc, /setDisplayTimezone\(trip\?\.admin_timezone\)/);
+  assert.match(adminSrc, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
+});
+
+check('the trip form reads and writes datetime-local in the admin zone', () => {
+  assert.match(adminSrc, /const toLocalInput = \(value\) => toZonedDateTimeInput\(value, getDisplayTimezone\(\)\)/);
+  assert.match(adminSrc, /fromZonedDateTimeInput\(closeRaw, getDisplayTimezone\(\)\)/);
+  assert.match(adminSrc, /fromZonedDateTimeInput\(els\.tripClose\?\.value, getDisplayTimezone\(\)\)/);
+  assert.doesNotMatch(adminSrc, /new Date\(closeRaw\)\.toISOString\(\)/);
+});
+
+check('the timezone column and its migration are idempotent', () => {
+  assert.match(schemaSrc, /add column if not exists admin_timezone text not null default 'Asia\/Jakarta'/);
+  assert.match(schemaSrc, /trip_settings_timezone_len_chk/);
+  assert.match(migration018, /add column if not exists admin_timezone text not null default 'Asia\/Jakarta'/);
+  assert.match(migration018, /trip_settings_timezone_len_chk/);
+});
+
+/* ==========================================================================
+ * Bank accounts
+ * ==========================================================================*/
+section('bank accounts');
+
+check('bank labels are combined without inventing a bank', () => {
+  assert.equal(formatBankAccount({ bank_name: 'BCA', account_number: '1234567890' }), 'BCA 1234567890');
+  assert.equal(formatBankAccount({ bank_name: '', account_number: '123' }), '123');
+  assert.equal(formatBankAccount({}), '');
+  assert.equal(formatBankAccounts([]), 'rekening admin');
+  assert.equal(
+    formatBankAccounts([{ bank_name: 'BCA', account_number: '1' }, { bank_name: 'Mandiri', account_number: '2' }]),
+    'BCA 1 / Mandiri 2'
+  );
+  assert.equal(formatBankAccounts([{}, { bank_name: 'BCA', account_number: '1' }]), 'BCA 1');
+});
+
+check('the bank table and its two-account guard are in the schema and migration', () => {
+  for (const sql of [schemaSrc, migration018]) {
+    assert.match(sql, /create table if not exists public\.bank_accounts/);
+    assert.match(sql, /selected_rank\s+smallint/);
+    assert.match(sql, /create unique index if not exists bank_accounts_selected_rank_idx/);
+    assert.match(sql, /admin_set_bank_selection/);
+  }
+  assert.match(schemaSrc, /alter table public\.bank_accounts enable row level security/);
+  assert.match(schemaSrc, /bank_accounts_public_read[\s\S]{0,120}to anon, authenticated[\s\S]{0,80}using \(selected_rank is not null\)/);
+  assert.match(schemaSrc, /grant select on public\.bank_accounts to anon, authenticated/);
+});
+
+check('only an admin can change the selected accounts', () => {
+  const fn = sqlBlock(migration018, 'create or replace function public.admin_set_bank_selection');
+  assert.ok(fn, 'the selection RPC must exist');
+  assert.match(fn, /perform public\.assert_admin\(\)/);
+  assert.match(fn, /v_count > 2/, 'more than two ids is rejected');
+  assert.match(fn, /selected_rank = null/, 'old ranks are cleared first');
+  assert.match(fn, /selected_rank = 1 where id = p_ids\[1\]/);
+  assert.match(fn, /selected_rank = 2 where id = p_ids\[2\]/);
+  assert.match(migration018, /revoke all on function public\.admin_set_bank_selection\(uuid\[\]\)[\s\S]{0,120}from public, anon, authenticated, service_role/);
+});
+
+check('the admin Bank tab is a form plus a list, like Produk', () => {
+  const bankDoc = new JSDOM(adminHtml).window.document;
+  assert.ok(bankDoc.getElementById('tab-bank'));
+  assert.ok(bankDoc.getElementById('panel-bank'));
+  assert.ok(bankDoc.getElementById('bank-form'));
+  assert.ok(bankDoc.getElementById('bank-name'));
+  assert.ok(bankDoc.getElementById('bank-number'));
+  assert.ok(bankDoc.getElementById('banks-body'));
+  assert.match(adminSrc, /const handleBankSubmit = async \(event\) =>/);
+  assert.match(adminSrc, /await AdminApi\.createBankAccount/);
+  assert.match(adminSrc, /await AdminApi\.updateBankAccount/);
+  assert.match(adminSrc, /await AdminApi\.deleteBankAccount/);
+  assert.match(adminSrc, /await AdminApi\.saveBankSelection/);
+  assert.match(adminSrc, /Maksimal 2 rekening bank/);
+});
+
+check('the storefront shows selected banks and puts them in the WhatsApp message', () => {
+  const bankDoc = new JSDOM(html).window.document;
+  assert.ok(bankDoc.getElementById('checkout-banks'));
+  assert.ok(bankDoc.getElementById('checkout-bank-list'));
+  assert.match(appSrc, /const fetchBankAccounts = async \(\) =>/);
+  assert.match(appSrc, /bankAccounts: banksResult\.status === 'fulfilled' \? banksResult\.value : \[\]/);
+  assert.match(appSrc, /UI\.renderBankAccounts\(state\.bankAccounts\)/);
+  assert.match(appSrc, /renderSuccess\(order, Store\.getState\(\)\.trip, Store\.getState\(\)\.bankAccounts\)/);
+  assert.match(appSrc, /Transfer ke: \$\{bankLabels\.join\(' \/ '\)\}/);
+});
+
+check('payment templates can name the transfer account', () => {
+  const tokens = MESSAGE_TOKENS.map((entry) => entry.token);
+  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2']) {
+    assert.ok(tokens.includes(token), `missing token: ${token}`);
+  }
+  for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
+    const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
+    assert.match(template.body, /\{\{akun_bank\}\}/, `${id} should tell the buyer where to transfer`);
+  }
 });
 
 /* ==========================================================================
