@@ -45,12 +45,13 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
   calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy,
-  msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
+  msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown,
+  formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint,
   sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
   ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusTargets,
   MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID,
@@ -212,6 +213,48 @@ check('the deadline timer only arms for a future close', () => {
   assert.equal(msUntilTripClose({ close_date: new Date(now + 5_000).toISOString() }, now), 5_000);
   assert.equal(msUntilTripClose({ close_date: new Date(now).toISOString() }, now), null);
   assert.equal(msUntilTripClose({ close_date: null }, now), null);
+});
+
+check('the countdown compares WIB calendar days, not 24-hour windows', () => {
+  // 23.00 WIB on 6 Dec to 10.00 WIB on 7 Dec is only 11 hours away, but it is
+  // tomorrow in Jakarta. The old elapsed-ms floor called it "hari ini".
+  const lateTonight = Date.parse('2026-12-06T23:00:00+07:00');
+  assert.equal(formatRelativeDays('2026-12-07T10:00:00+07:00', lateTonight), 'Berakhir besok');
+  assert.equal(formatCountdown('2026-12-07T10:00:00+07:00', lateTonight), '11 jam lagi');
+  assert.equal(formatTripCountdown('2026-12-07T10:00:00+07:00', lateTonight),
+    'Berakhir besok · 11 jam lagi');
+
+  // The WIB date is still 6 Dec even though UTC has already rolled to 7 Dec.
+  const earlyMorning = Date.parse('2026-12-06T00:30:00+07:00');
+  assert.equal(formatRelativeDays('2026-12-06T23:30:00+07:00', earlyMorning), 'Berakhir hari ini');
+  assert.equal(formatTripCountdown('2026-12-06T23:30:00+07:00', earlyMorning),
+    'Berakhir hari ini · 23 jam lagi');
+
+  const morning = Date.parse('2026-12-06T10:00:00+07:00');
+  assert.equal(formatTripCountdown('2026-12-06T13:15:00+07:00', morning),
+    'Berakhir hari ini · 3 jam 15 menit lagi');
+  assert.equal(formatRelativeDays('2026-12-08T09:00:00+07:00', morning), 'Tersisa 2 hari');
+  assert.equal(formatTripCountdown('2026-12-08T09:00:00+07:00', morning), 'Tersisa 2 hari');
+});
+
+check('a passed or broken deadline has no countdown', () => {
+  const now = Date.parse('2026-12-06T10:00:00+07:00');
+  assert.equal(formatRelativeDays('2026-12-06T09:59:00+07:00', now), 'Sudah berakhir');
+  assert.equal(formatCountdown('2026-12-06T09:59:00+07:00', now), '');
+  assert.equal(formatTripCountdown('2026-12-06T09:59:00+07:00', now), 'Sudah berakhir');
+  assert.equal(formatRelativeDays('bukan tanggal', now), '');
+  assert.equal(formatCountdown('bukan tanggal', now), '');
+  assert.equal(formatTripCountdown('bukan tanggal', now), '');
+});
+
+check('the banner keeps the exact WIB close time and refreshes the countdown', () => {
+  assert.equal(formatDateTimeId('2026-12-07T10:00:00+07:00'), '7 Des 2026, 10.00 WIB');
+  assert.ok(/id="trip-close"/.test(html), 'the exact close time must stay in the banner');
+  assert.ok(/id="trip-countdown"/.test(html), 'the countdown line must stay in the banner');
+  assert.ok(/formatDateTimeId\(trip\.close_date\)/.test(appSrc), 'trip-close keeps the formatted date');
+  assert.ok(/formatTripCountdown\(trip\.close_date\)/.test(appSrc), 'trip-countdown uses the WIB helper');
+  assert.ok(/UI\.renderTripCountdown\(state\.trip\)/.test(appSrc),
+    'the periodic watcher must refresh the countdown even while the open state is unchanged');
 });
 
 check('the storefront repaints when the window closes', () => {

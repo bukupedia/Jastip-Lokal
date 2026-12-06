@@ -530,6 +530,11 @@ const UI = (() => {
   };
 
   /* ---------------------------------------------------------------- banner */
+  const renderTripCountdown = (trip) => {
+    if (!els.tripCountdown) return;
+    els.tripCountdown.textContent = trip?.close_date ? formatTripCountdown(trip.close_date) : '';
+  };
+
   const renderBanner = ({ status, trip, tripOpen }) => {
     const isLoading = status === 'idle' || status === 'loading';
     els.bannerSkeleton?.classList.toggle('hidden', !isLoading);
@@ -544,7 +549,7 @@ const UI = (() => {
     els.tripStatusText.textContent = trip ? (open ? 'PO Dibuka' : 'PO Ditutup') : 'Info belum tersedia';
 
     els.tripClose.textContent = trip?.close_date ? formatDateTimeId(trip.close_date) : 'Belum ditentukan';
-    els.tripCountdown.textContent = trip?.close_date ? formatRelativeDays(trip.close_date) : '';
+    renderTripCountdown(trip);
     els.tripArrival.textContent = String(trip?.arrival_estimate ?? '').trim() || 'Belum ditentukan';
 
     els.tripDp.textContent = `DP ${PAYMENT.DP_PERCENTAGE}% / Full Payment`;
@@ -1101,6 +1106,7 @@ const UI = (() => {
     els,
     cacheElements,
     renderBanner,
+    renderTripCountdown,
     renderCategories,
     syncCategories,
     syncSearch,
@@ -1147,15 +1153,18 @@ const App = (() => {
   /**
    * The window closes on its own: the RPC starts rejecting orders the moment
    * `close_date` passes, but a page left open keeps advertising an open PO
-   * until something re-renders. Repaint once, at the moment the answer flips.
+   * until something re-renders. The same tick keeps the countdown honest;
+   * the full banner repaint only happens when the open/closed answer flips.
    */
   const tripWatch = { timer: 0, open: null };
 
   const watchTripWindow = () => {
+    const state = Store.getState();
+    UI.renderTripCountdown(state.trip);
     const open = Store.isTripOpen();
     if (tripWatch.open === open) return;
     tripWatch.open = open;
-    render(Store.getState());
+    render(state);
   };
 
   /** A timer for the exact deadline; the interval covers sleep and clock drift. */

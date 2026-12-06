@@ -632,13 +632,25 @@ no cron to drift, no stale flag to re-open by hand, and moving the date forward
 reopens the shop in one save. If a future feature needs the stored flag itself to
 flip, that belongs in a server-side sweep with a migration, not in the browser.
 
+The banner keeps both pieces of information. `#trip-close` is the exact WIB
+date/time from `formatDateTimeId()`; `#trip-countdown` is the relative label from
+`formatTripCountdown()`. The relative label compares **WIB calendar days**, not
+elapsed 24-hour windows: at 23.00 WIB on 6 Dec, a deadline of 10.00 WIB on 7 Dec
+is "Berakhir besok", even though it is only 11 hours away. Once the deadline is
+today or tomorrow the label also carries the finer `formatCountdown()` value
+("Berakhir besok · 11 jam lagi", "Berakhir hari ini · 3 jam 15 menit lagi").
+Comparing UTC days would be wrong too — at 00.30 WIB the UTC date is still the
+previous day.
+
 The window is watched, not just read at load. `App` arms a `setTimeout` for the
 exact deadline plus a 15 s interval and a `visibilitychange` re-check (background
-tabs get their timers throttled), and repaints only when the answer changes. A
-tab left open on the storefront used to advertise "PO Dibuka" and live "Tambah"
-buttons indefinitely after the deadline; the RPC still rejected the order, so the
-damage was a customer filling a cart they could not submit. `armTripWatch()` runs
-after every trip load, so an admin extending the date re-arms the timer without a
+tabs get their timers throttled), and repaints only when the answer changes. The
+same 15 s tick calls `UI.renderTripCountdown()` even when the open/closed answer
+has not changed, so the countdown advances without a full re-render. A tab left
+open on the storefront used to advertise "PO Dibuka" and live "Tambah" buttons
+indefinitely after the deadline; the RPC still rejected the order, so the damage
+was a customer filling a cart they could not submit. `armTripWatch()` runs after
+every trip load, so an admin extending the date re-arms the timer without a
 reload.
 
 The admin panel follows the same rule: the pill reads "Ditutup otomatis" (amber)

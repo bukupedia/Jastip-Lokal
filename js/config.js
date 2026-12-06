@@ -3,7 +3,8 @@
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * COURIER_DEFAULT,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
- * formatRelativeDays, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
+ * formatRelativeDays, formatCountdown, formatTripCountdown,
+ * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
@@ -193,24 +194,98 @@ function formatDateTimeId(value, options = {}) {
   return `${formatter.format(date)}${options.withTime === false ? '' : ' WIB'}`;
 }
 
+const jakartaDayFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: CONFIG.TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 /**
- * Human-friendly distance to a deadline, e.g. "Tersisa 3 hari".
+ * The calendar day number in WIB. Comparing these instead of elapsed
+ * milliseconds is what makes "hari ini" and "besok" mean the day the buyer
+ * sees in Jakarta, not a rolling 24-hour window.
+ * @param {number} timestamp epoch milliseconds
+ * @returns {number|null}
+ */
+function jakartaDayIndex(timestamp) {
+  if (!Number.isFinite(timestamp)) return null;
+  const parts = jakartaDayFormatter.formatToParts(new Date(timestamp));
+  const part = (type) => Number(parts.find((item) => item.type === type)?.value);
+  const year = part('year');
+  const month = part('month');
+  const day = part('day');
+  if (![year, month, day].every(Number.isFinite)) return null;
+  return Date.UTC(year, month - 1, day) / 86_400_000;
+}
+
+/**
+ * Human-friendly distance to a deadline in WIB calendar days:
+ * "Berakhir hari ini", "Berakhir besok", or "Tersisa 3 hari".
  * @param {string|number|Date|null|undefined} value
+ * @param {number} [now] epoch milliseconds, injectable for tests
  * @returns {string}
  */
-function formatRelativeDays(value) {
+function formatRelativeDays(value, now = Date.now()) {
   if (!value) return '';
   const target = new Date(value).getTime();
-  if (!Number.isFinite(target)) return '';
+  const current = new Date(now).getTime();
+  if (!Number.isFinite(target) || !Number.isFinite(current)) return '';
+  if (target <= current) return 'Sudah berakhir';
 
-  const dayMs = 86_400_000;
-  const diff = target - Date.now();
-  if (diff <= 0) return 'Sudah berakhir';
+  const targetDay = jakartaDayIndex(target);
+  const currentDay = jakartaDayIndex(current);
+  if (targetDay === null || currentDay === null) return '';
 
-  const days = Math.floor(diff / dayMs);
-  if (days === 0) return 'Berakhir hari ini';
-  if (days === 1) return 'Tersisa 1 hari';
+  const days = targetDay - currentDay;
+  if (days <= 0) return 'Berakhir hari ini';
+  if (days === 1) return 'Berakhir besok';
   return `Tersisa ${days} hari`;
+}
+
+/**
+ * Remaining time in hours/minutes (or days/hours for long windows), e.g.
+ * "3 jam 15 menit lagi". Empty once the deadline has passed.
+ * @param {string|number|Date|null|undefined} value
+ * @param {number} [now] epoch milliseconds, injectable for tests
+ * @returns {string}
+ */
+function formatCountdown(value, now = Date.now()) {
+  if (!value) return '';
+  const target = new Date(value).getTime();
+  const current = new Date(now).getTime();
+  if (!Number.isFinite(target) || !Number.isFinite(current) || target <= current) return '';
+
+  const totalMinutes = Math.max(1, Math.ceil((target - current) / 60_000));
+  if (totalMinutes < 60) return `${totalMinutes} menit lagi`;
+
+  const totalHours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return minutes === 0 ? `${totalHours} jam lagi` : `${totalHours} jam ${minutes} menit lagi`;
+  }
+
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours === 0 ? `${days} hari lagi` : `${days} hari ${hours} jam lagi`;
+}
+
+/**
+ * The banner's countdown line. Keeps the day label, and adds the finer
+ * countdown once the deadline is today or tomorrow.
+ * @param {string|number|Date|null|undefined} value
+ * @param {number} [now] epoch milliseconds, injectable for tests
+ * @returns {string}
+ */
+function formatTripCountdown(value, now = Date.now()) {
+  const relative = formatRelativeDays(value, now);
+  if (!relative || relative === 'Sudah berakhir') return relative;
+
+  const countdown = formatCountdown(value, now);
+  if (!countdown) return relative;
+  return relative === 'Berakhir hari ini' || relative === 'Berakhir besok'
+    ? `${relative} · ${countdown}`
+    : relative;
 }
 
 /**

@@ -142,6 +142,13 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- The storefront banner keeps the exact WIB closing date/time in `#trip-close`
+  and now adds a WIB-calendar countdown in `#trip-countdown`. "Berakhir hari
+  ini" and "Berakhir besok" are based on the Jakarta calendar day, not a rolling
+  24-hour window, so 23.00 WIB on 6 Dec for a 10.00 WIB deadline on 7 Dec reads
+  "Berakhir besok · 11 jam lagi" instead of "hari ini". The countdown refreshes
+  on the existing 15 s trip watcher, including while the page stays open.
+
 - The Pesan tab helper now reads "Kosongkan untuk menggunakan teks default."
   The default `Pesanan disiapkan` copy says the order is being prepared for the
   courier and that the resi follows after dispatch, and the default `Pesanan
