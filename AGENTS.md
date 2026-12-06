@@ -814,12 +814,14 @@ panel was concerned.
   so a typo shows up in the panel instead of vanishing from the message — which
   is why `unknownMessageTokens()` guards the save: a body carrying a token the
   renderer cannot fill is refused rather than shipped to a buyer.
-- `messageTemplateApplies()` decides which templates a row's `Pesan lain…`
-  picker offers. The ones the order contradicts are dropped — a payment nudge on
-  an order that is cancelled or already paid, a balance reminder with nothing to
-  collect, a shipping note with no resi — because those ask the buyer for money
-  they do not owe or quote a resi that does not exist. Everything else stays,
-  since re-sending an earlier message is deliberate.
+- `messageOptionsForOrder()` builds the row's `Pesan lain…` menu, and it is
+  status-specific. `PENDING_DP` offers `Pengingat pembayaran`; `DP_PAID` offers
+  only `Pesan custom`; `PURCHASED`, `DISIAPKAN`, `SHIPPED` and `COMPLETED` offer
+  `Tagih sisa pelunasan` plus `Pesan custom`; `CANCELLED` offers only
+  `Pesan custom`. The balance reminder still passes through
+  `messageTemplateApplies()`, so it disappears when nothing is left to collect.
+  `Pesan custom` is not a template: it opens `wa.me` with no prefilled text, and
+  `buildContactLink()` returns that bare URL before reading any template.
 - The picker only stages a choice; the row's `Kirim` button sends it. A native
   select fires `change` on every arrow key, so sending from there opened one
   WhatsApp tab per keypress — the same trap the status column already avoids.

@@ -965,12 +965,15 @@ const AdminUI = (() => {
    * The wa.me URL for one order. The wording is the admin's: the template body
    * comes from trip_settings (or js/config.js when it was never edited) and is
    * filled with plain text, then encoded once here. Nothing in this path
-   * touches innerHTML.
+   * touches innerHTML. A custom message is the exception: it opens the chat
+   * with no prefilled text at all.
    * @param {object} order
    * @param {string} digits normalised phone number
    * @param {string} [templateId] defaults to the one that matches the status
    */
   const buildContactLink = (order, digits, templateId) => {
+    if (templateId === CUSTOM_MESSAGE_ID) return `https://wa.me/${digits}`;
+
     const firstName = String(order?.customer_name ?? '').trim().split(/\s+/)[0] || 'Kak';
     const code = String(order?.order_code ?? '');
     const status = String(order?.status ?? '');
@@ -1104,24 +1107,23 @@ const AdminUI = (() => {
     contact.href = buildContactLink(order, digits);
     contact.setAttribute('aria-label', `Hubungi ${order.customer_name ?? 'pembeli'} via WhatsApp`);
 
-    // Only the templates whose premise this row still satisfies: a payment
-    // nudge on a cancelled order, or a balance reminder with nothing left to
-    // collect, would ask the buyer for money they do not owe.
+    // The picker is status-specific: the next useful template plus "Pesan
+    // custom", which opens the chat without prefilled text.
     const message = row.querySelector('[data-message]');
     const messageSend = row.querySelector('[data-message-send]');
     if (message) {
-      const templates = messageTemplatesForOrder(order);
-      const options = templates.map((template) => {
-        const option = document.createElement('option');
-        option.value = template.id;
-        option.textContent = template.label;
-        return option;
+      const options = messageOptionsForOrder(order);
+      const elements = options.map((option) => {
+        const element = document.createElement('option');
+        element.value = option.id;
+        element.textContent = option.label;
+        return element;
       });
-      message.append(...options);
+      message.append(...elements);
       message.value = '';
-      message.disabled = !digits || templates.length === 0;
-      message.classList.toggle('hidden', templates.length === 0);
-      messageSend?.classList.toggle('hidden', templates.length === 0);
+      message.disabled = !digits || options.length === 0;
+      message.classList.toggle('hidden', options.length === 0);
+      messageSend?.classList.toggle('hidden', options.length === 0);
       syncMessageAction(row);
     }
 

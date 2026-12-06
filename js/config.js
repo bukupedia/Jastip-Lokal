@@ -7,9 +7,10 @@
  * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
- * MESSAGE_TOKENS, MESSAGE_TEMPLATES, findMessageTemplate, messageTemplateBody,
- * renderMessageTemplate, messageTemplateFor, messageTemplateApplies,
- * messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
+ * MESSAGE_TOKENS, MESSAGE_TEMPLATES, CUSTOM_MESSAGE_ID, findMessageTemplate,
+ * messageTemplateBody, renderMessageTemplate, messageTemplateFor,
+ * messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
+ * unknownMessageTokens, hasOutstandingBalance,
  * termsVersion,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
@@ -557,6 +558,26 @@ const MESSAGE_TEMPLATES = Object.freeze([
   },
 ]);
 
+/** The picker's escape hatch: a chat with no template and no prefilled text. */
+const CUSTOM_MESSAGE_ID = 'custom';
+const CUSTOM_MESSAGE_OPTION = Object.freeze({ id: CUSTOM_MESSAGE_ID, label: 'Pesan custom' });
+
+/**
+ * The `Pesan lain…` menu is status-specific on purpose: it offers the next
+ * useful message, not a library of everything already sent. `remaining_balance`
+ * is still filtered by `messageTemplateApplies()` because a zero balance has
+ * nothing to collect.
+ */
+const ORDER_MESSAGE_TEMPLATE_IDS = Object.freeze({
+  PENDING_DP: Object.freeze(['payment_reminder']),
+  DP_PAID: Object.freeze([]),
+  PURCHASED: Object.freeze(['remaining_balance']),
+  DISIAPKAN: Object.freeze(['remaining_balance']),
+  SHIPPED: Object.freeze(['remaining_balance']),
+  COMPLETED: Object.freeze(['remaining_balance']),
+  CANCELLED: Object.freeze([]),
+});
+
 /**
  * @param {unknown} id
  * @returns {{id: string, label: string, statuses: string[], body: string} | null}
@@ -622,10 +643,10 @@ function hasOutstandingBalance(order) {
 }
 
 /**
- * Whether a template's premise still holds for this order. Only the ones a row
- * contradicts are dropped — a payment nudge on a dead or already-paid order, a
- * balance reminder with nothing to collect, a "shipped" note with no resi. The
- * rest stay available, because re-sending an earlier message is deliberate.
+ * Whether a template's premise still holds for this order. The status menu in
+ * `ORDER_MESSAGE_TEMPLATE_IDS` narrows the list first; this drops the remaining
+ * contradictions — a balance reminder with nothing to collect, or a shipping
+ * note with no resi if a caller asks about that template directly.
  * @param {{id: string}} template
  * @param {object} order
  * @returns {boolean}
@@ -660,10 +681,24 @@ function messageTemplateApplies(template, order) {
 
 /**
  * @param {object} order
- * @returns {object[]} the templates worth offering for this row
+ * @returns {object[]} the templates the row's status allows
  */
 function messageTemplatesForOrder(order) {
-  return MESSAGE_TEMPLATES.filter((template) => messageTemplateApplies(template, order));
+  const status = String(order?.status ?? '').trim().toUpperCase();
+  const allowed = ORDER_MESSAGE_TEMPLATE_IDS[status] ?? [];
+  return MESSAGE_TEMPLATES.filter(
+    (template) => allowed.includes(template.id) && messageTemplateApplies(template, order)
+  );
+}
+
+/**
+ * The full `Pesan lain…` menu: the status-specific templates plus the custom
+ * chat option, which deliberately carries no body.
+ * @param {object} order
+ * @returns {object[]}
+ */
+function messageOptionsForOrder(order) {
+  return [...messageTemplatesForOrder(order), CUSTOM_MESSAGE_OPTION];
 }
 
 /**

@@ -41,7 +41,7 @@ Versions track the build phases: the minor number moves when a phase lands, and
   resi or a link tracking (one of the two, enforced by
   `apply_order_status()` as well as by the dialog). The resi and link travel in
   the WhatsApp message, appear on `cek.html` so the buyer can follow the parcel
-  without asking, and can be corrected later from the row's `Isi resi` button.
+  without asking, and can be corrected later from the row's `Update resi` button.
   The link must be `http(s)` — checked on write and again before it becomes an
   `href`, so a stored `javascript:` URL cannot run.
 
@@ -50,8 +50,9 @@ Versions track the build phases: the minor number moves when a phase lands, and
   preparing, shipped + resi, remaining balance, completed, cancelled). Defaults
   live in `js/config.js`; only the admin's overrides are stored in
   `trip_settings.message_templates`, so a blank box restores the default. The
-  row's WhatsApp button uses the template that matches the status, and a
-  `Pesan lain…` picker reaches the rest.
+  row's WhatsApp button uses the template that matches the status, and the
+  `Pesan lain…` picker offers the status-specific next messages plus a custom
+  chat with no prefilled text.
 
 - **Editable categories and couriers.** The Kategori and Kurir tabs add,
   rename and delete both lists. They moved from `js/config.js` into
@@ -146,6 +147,13 @@ Versions track the build phases: the minor number moves when a phase lands, and
   courier and that the resi follows after dispatch, and the default `Pesanan
   selesai` copy thanks the buyer and closes with "sampai jumpa lagi di trip
   berikutnya".
+
+- The order row's `Pesan lain…` menu now follows the status: a payment reminder
+  while the first payment is outstanding, a balance reminder from `Barang
+  Dibeli` through `Selesai` when money is still owed, and `Pesan custom`
+  everywhere. Custom opens the buyer's WhatsApp chat with no prefilled text.
+  The tracking action now reads `Update resi`, since it edits an existing resi
+  as often as it fills the first one.
 
 - `Kota tujuan` is now `Lokasi` on the Trip form, the `Mulai trip baru` form,
   and the storefront fallback. Jastip trips are not always city-bound: they can

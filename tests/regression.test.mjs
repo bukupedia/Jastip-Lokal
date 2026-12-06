@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl };`,
   configCtx
 );
 const {
@@ -53,9 +53,10 @@ const {
   msUntilTripClose, tripLabel, quotaAvailableForCapacity, statusLabel, statusHint,
   sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
   ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusTargets,
-  MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX,
+  MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID,
   renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
-  messageTemplateApplies, messageTemplatesForOrder, unknownMessageTokens, hasOutstandingBalance,
+  messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
+  unknownMessageTokens, hasOutstandingBalance,
   termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
 } = configCtx.__c;
 
@@ -532,55 +533,68 @@ check('the status filter rebuilds its options instead of stacking copies', () =>
 
 section('WhatsApp templates');
 
-const templateIds = (order) => messageTemplatesForOrder(order).map((template) => template.id);
+const optionIds = (order) => [...messageOptionsForOrder(order)].map((option) => option.id);
 const makeOrder = (fields) => ({
   status: 'DP_PAID', payment_scheme: 'DP', total_amount: 38000, dp_amount: 19000,
   remaining_amount: 19000, tracking_number: null, tracking_url: null, ...fields,
 });
 
+check('the message picker follows the status menu', () => {
+  assert.deepEqual(optionIds(makeOrder({ status: 'PENDING_DP', payment_scheme: 'DP' })),
+    ['payment_reminder', 'custom']);
+  assert.deepEqual(optionIds(makeOrder({ status: 'PENDING_DP', payment_scheme: 'FULL' })),
+    ['payment_reminder', 'custom']);
+  assert.deepEqual(optionIds(makeOrder({ status: 'DP_PAID', payment_scheme: 'DP' })), ['custom']);
+  assert.deepEqual(optionIds(makeOrder({ status: 'DP_PAID', payment_scheme: 'FULL' })), ['custom']);
+  for (const status of ['PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED']) {
+    assert.deepEqual(optionIds(makeOrder({ status })), ['remaining_balance', 'custom'], status);
+  }
+  assert.deepEqual(optionIds(makeOrder({ status: 'CANCELLED' })), ['custom']);
+
+  const custom = [...messageOptionsForOrder(makeOrder({ status: 'CANCELLED' }))]
+    .find((option) => option.id === 'custom');
+  assert.equal(custom.label, 'Pesan custom');
+});
+
 check('a balance reminder is only offered when there is a balance to chase', () => {
   // "Tagih sisa pelunasan" on a cancelled order asked the buyer to transfer
   // money for an order that no longer exists.
-  assert.ok(templateIds(makeOrder({ status: 'CANCELLED' })).every((id) => id !== 'remaining_balance'));
-  assert.ok(templateIds(makeOrder({ status: 'DP_PAID', remaining_amount: 0 })).every((id) => id !== 'remaining_balance'));
-  assert.ok(templateIds(makeOrder({ status: 'PENDING_DP', remaining_amount: 19000 })).every((id) => id !== 'remaining_balance'),
+  assert.ok(!optionIds(makeOrder({ status: 'CANCELLED' })).includes('remaining_balance'));
+  assert.ok(!optionIds(makeOrder({ status: 'PENDING_DP' })).includes('remaining_balance'),
     'before the DP the next ask is the DP, not the balance');
-  assert.ok(templateIds(makeOrder({ status: 'DISIAPKAN' })).includes('remaining_balance'));
-  assert.ok(templateIds(makeOrder({ status: 'COMPLETED' })).includes('remaining_balance'),
+  assert.ok(!optionIds(makeOrder({ status: 'DP_PAID' })).includes('remaining_balance'),
+    'the status menu keeps the reminder for the post-purchase steps');
+  assert.ok(!optionIds(makeOrder({ status: 'COMPLETED', remaining_amount: 0 }))
+    .includes('remaining_balance'), 'nothing left to collect');
+  assert.ok(optionIds(makeOrder({ status: 'COMPLETED' })).includes('remaining_balance'),
     'a finished order can still carry an unpaid balance');
 });
 
-check('a payment nudge is only offered while the first payment is outstanding', () => {
-  const pending = templateIds(makeOrder({ status: 'PENDING_DP' }));
-  assert.ok(pending.includes('confirmed') && pending.includes('payment_reminder'));
-  assert.ok(!pending.includes('paid'), 'cannot claim a payment that has not arrived');
-
-  for (const status of ['DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED']) {
-    const ids = templateIds(makeOrder({ status }));
-    assert.ok(!ids.includes('confirmed') && !ids.includes('payment_reminder'), `${status} is already paid`);
-    assert.ok(ids.includes('paid'), `${status} can re-send the receipt`);
-  }
-
-  for (const id of ['confirmed', 'payment_reminder', 'paid', 'remaining_balance']) {
-    assert.ok(!templateIds(makeOrder({ status: 'CANCELLED' })).includes(id), `${id} must not reach a cancelled order`);
+check('the payment nudge is limited to the first-payment status', () => {
+  assert.ok(optionIds(makeOrder({ status: 'PENDING_DP' })).includes('payment_reminder'));
+  for (const status of ['DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED']) {
+    assert.ok(!optionIds(makeOrder({ status })).includes('payment_reminder'), status);
   }
 });
 
-check('a shipping note is only offered when there is tracking to quote', () => {
-  assert.ok(!templateIds(makeOrder({ status: 'SHIPPED' })).includes('shipped'), 'no resi, no link');
-  assert.ok(templateIds(makeOrder({ status: 'SHIPPED', tracking_number: 'JNE1' })).includes('shipped'));
-  assert.ok(templateIds(makeOrder({ status: 'SHIPPED', tracking_url: 'https://jne.co.id/x' })).includes('shipped'));
-  assert.ok(!templateIds(makeOrder({ status: 'CANCELLED', tracking_number: 'JNE1' })).includes('shipped'));
+check('the shipped template still refuses to quote a missing resi', () => {
+  const shipped = findMessageTemplate('shipped');
+  assert.ok(!messageTemplateApplies(shipped, makeOrder({ status: 'SHIPPED' })), 'no resi, no link');
+  assert.ok(messageTemplateApplies(shipped, makeOrder({ status: 'SHIPPED', tracking_number: 'JNE1' })));
+  assert.ok(messageTemplateApplies(shipped, makeOrder({ status: 'SHIPPED', tracking_url: 'https://jne.co.id/x' })));
+  assert.ok(!messageTemplateApplies(shipped, makeOrder({ status: 'CANCELLED', tracking_number: 'JNE1' })));
 });
 
-check('the picker still offers the informational templates', () => {
-  // Filtering must not empty the menu: re-sending an earlier message is the
-  // reason the picker exists at all.
-  const ids = templateIds(makeOrder({ status: 'DP_PAID' }));
-  for (const id of ['purchased', 'preparing', 'completed', 'cancelled']) {
-    assert.ok(ids.includes(id), `${id} should stay reachable`);
-  }
-  assert.ok(ids.length >= 6, 'a normal row keeps a usable menu');
+check('Pesan custom opens a WhatsApp chat with no prefilled text', () => {
+  assert.equal(CUSTOM_MESSAGE_ID, 'custom');
+  const link = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) => {');
+  assert.match(link, /if \(templateId === CUSTOM_MESSAGE_ID\) return `https:\/\/wa\.me\/\$\{digits\}`;/);
+
+  const ctx = vm.createContext({ CUSTOM_MESSAGE_ID });
+  vm.runInContext(`${link}\n;globalThis.__link = buildContactLink;`, ctx);
+  const custom = ctx.__link({}, '628123456789', 'custom');
+  assert.equal(custom, 'https://wa.me/628123456789');
+  assert.ok(!custom.includes('text='), 'custom means an empty chat, not a default message');
 });
 
 check('a template with an unknown placeholder cannot be saved', () => {
@@ -1307,6 +1321,11 @@ check('a shipped order cannot be saved without a resi or a link', () => {
   assert.ok(adminDoc.getElementById('tracking-number') && adminDoc.getElementById('tracking-url'));
 });
 
+check('the tracking action is labelled Update resi', () => {
+  assert.match(adminHtml, /data-tracking[\s\S]{0,250}Update resi/);
+  assert.ok(!/Isi resi/.test(adminHtml), 'the old label must not linger');
+});
+
 check('the old RPC signatures are dropped, not left beside the new ones', () => {
   assert.match(migration015, /drop function if exists public\.admin_set_order_status\(uuid, text\);/);
   assert.match(migration015, /drop function if exists public\.apply_order_status\(uuid, text, uuid\);/);
@@ -1415,7 +1434,7 @@ check('the order row sends the template, and offers the ones that apply', () => 
   assert.match(link, /resi: String\(order\?\.tracking_number/, 'the shipped template can quote the resi');
 
   const row = blockAt(adminSrc, 'const buildOrderRow = (order, productsById, tripsById = new Map()) => {');
-  assert.match(row, /messageTemplatesForOrder\(order\)/, 'the row picker lists the templates that still apply');
+  assert.match(row, /messageOptionsForOrder\(order\)/, 'the row picker lists the status-specific options');
   assert.ok(!/MESSAGE_TEMPLATES\.map/.test(row), 'not all of them: a cancelled row must not offer a payment nudge');
   assert.match(row, /buildContactLink\(order, digits\)/, 'and the default message still matches the status');
 });
