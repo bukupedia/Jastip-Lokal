@@ -1273,7 +1273,7 @@ check('Disiapkan sits between Dibeli and Dikirim, in every list that names it', 
   );
 
   assert.equal(ORDER_STATUS_SHORT.DISIAPKAN, 'Disiapkan');
-  assert.match(statusHint('DISIAPKAN', 'DP'), /kemas/);
+  assert.match(statusHint('DISIAPKAN', 'DP'), /siapkan/);
   assert.match(statusHint('PURCHASED', 'DP'), /dibeli/);
 
   // The buyer's trail has to show the step, or a Disiapkan order looks stuck.
