@@ -120,7 +120,9 @@ const AdminApi = (() => {
    * letting the operator pick a status its CHECK constraint would reject.
    */
   let features = { tracking: false, templates: false, taxonomy: false, banks: false };
-  const supportsTracking = () => features.tracking;
+  // The probe is one signal; the order select is the other. Once the select has
+  // answered, trust it over a transient probe failure.
+  const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
   const supportsTemplates = () => features.templates;
   const supportsTaxonomy = () => features.taxonomy;
   const supportsBanks = () => features.banks;
@@ -389,10 +391,12 @@ const AdminApi = (() => {
 
   /** 0.11.0 attribution, asked for separately so a database without it still lists orders. */
   const ORDER_SELECT_TRIP = ', trip_id, trip_city';
-  const ORDER_SELECT = ORDER_SELECT_BASE + ORDER_SELECT_TRIP;
+  /** 0.15.0 tracking, asked for separately for the same reason. */
+  const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url';
 
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
+  let trackingColumns = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 25;
@@ -424,17 +428,18 @@ const AdminApi = (() => {
    */
   const fetchOrders = async (query = {}) => {
     const client = getClient();
-    const status = String(query.status ?? 'ALL');
-    const trip = String(query.trip ?? 'ALL');
-    const courier = String(query.courier ?? 'ALL');
+    const status = String(query.status || 'ALL');
+    const trip = String(query.trip || 'ALL');
+    const courier = String(query.courier || 'ALL');
     const sortBy = findOrderSort(query.sort).by;
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip) => {
-      let request = client
-        .from('orders')
-        .select(withTrip ? ORDER_SELECT : ORDER_SELECT_BASE, { count: 'exact' });
+    const buildPage = (withTrip, withTracking) => {
+      const columns = ORDER_SELECT_BASE
+        + (withTracking ? ORDER_SELECT_TRACKING : '')
+        + (withTrip ? ORDER_SELECT_TRIP : '');
+      let request = client.from('orders').select(columns, { count: 'exact' });
       if (status !== 'ALL') request = request.eq('status', status);
       if (withTrip && trip !== 'ALL') request = request.eq('trip_id', trip);
       // Exact match on purpose: every value the storefront writes comes from
@@ -463,21 +468,38 @@ const AdminApi = (() => {
       return ordered.range(from, to);
     };
 
-    const wantTrip = tripAttribution !== false;
+    // Each optional column pair arrived in its own migration. Try the newest
+    // shape first, then drop whichever pair the database rejects, so an older
+    // project still lists orders instead of blanking the tab.
+    const attempts = [];
+    const addAttempt = (withTrip, withTracking) => {
+      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}`;
+      if (!attempts.some((attempt) => attempt.key === key)) {
+        attempts.push({ key, withTrip, withTracking });
+      }
+    };
+    if (tripAttribution !== false) addAttempt(true, trackingColumns !== false);
+    addAttempt(false, trackingColumns !== false);
+    if (tripAttribution !== false) addAttempt(true, false);
+    addAttempt(false, false);
+
     const [firstPage, pendingResult] = await Promise.all([
-      buildPage(wantTrip),
+      buildPage(attempts[0].withTrip, attempts[0].withTracking),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
     ]);
 
     let pageResult = firstPage;
-    if (pageResult.error && wantTrip && isMissingSchema(pageResult.error)) {
-      // 0.11.0 not applied yet: attribution is unavailable, but the list is not.
-      tripAttribution = false;
-      pageResult = await buildPage(false);
-    } else if (!pageResult.error && wantTrip) {
-      tripAttribution = true;
+    let chosen = attempts[0];
+    for (let index = 1; index < attempts.length && pageResult.error && isMissingSchema(pageResult.error); index += 1) {
+      chosen = attempts[index];
+      pageResult = await buildPage(chosen.withTrip, chosen.withTracking);
+    }
+
+    if (!pageResult.error) {
+      tripAttribution = chosen.withTrip;
+      trackingColumns = chosen.withTracking;
     }
 
     if (pageResult.error) throw pageResult.error;
@@ -722,6 +744,7 @@ const AdminUI = (() => {
   const els = {};
   let editingKey = '';
   let lastFocused = null;
+  let lastOrdersRender = null;
 
   const TOAST_STYLES = {
     success: 'fa-circle-check text-emerald-600',
@@ -1130,7 +1153,9 @@ const AdminUI = (() => {
         akun_bank_2: bankLabels[1] ?? '',
         kurir: String(order?.courier ?? '—'),
         resi: String(order?.tracking_number ?? '').trim() || '—',
-        link: String(order?.tracking_url ?? '').trim() || '—',
+        // A resi without a URL is allowed, so the default template must still
+        // read as a sentence instead of "Lacak paketnya di —".
+        link: String(order?.tracking_url ?? '').trim() || 'halaman cek pesanan',
         link_cek: lookup.href,
       }
     );
@@ -1513,12 +1538,37 @@ const AdminUI = (() => {
     const size = Math.max(1, Math.trunc(Number(AdminApi.ORDER_PAGE_SIZE) || 25));
     const pages = Math.max(1, Math.ceil(total / size));
     const page = Math.min(Math.max(1, Math.trunc(Number(meta.page) || 1)), pages);
-    const filtering = (meta.status ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
-      || (meta.trip ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
-      || (meta.courier ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
-      || Boolean(meta.search);
+    const status = String(meta.status || ORDER_FILTER_ALL);
+    const trip = String(meta.trip || ORDER_FILTER_ALL);
+    const courier = String(meta.courier || ORDER_FILTER_ALL);
+    const search = String(meta.search ?? '');
+    const filtering = status !== ORDER_FILTER_ALL
+      || trip !== ORDER_FILTER_ALL
+      || courier !== ORDER_FILTER_ALL
+      // A term that sanitises to nothing (for example "%") did not filter.
+      || Boolean(sanitizeFilterTerm(search));
 
     const pending = Math.max(0, Math.trunc(Number(meta.pending) || 0));
+    // The store notifies for unrelated changes (templates, banks, lookups). Do
+    // not rebuild the rows then: it would discard a staged status or message.
+    const sameRender = lastOrdersRender
+      && lastOrdersRender.orders === orders
+      && lastOrdersRender.products === products
+      && lastOrdersRender.trips === meta.trips
+      && lastOrdersRender.total === total
+      && lastOrdersRender.page === page
+      && lastOrdersRender.pending === pending
+      && lastOrdersRender.status === status
+      && lastOrdersRender.trip === trip
+      && lastOrdersRender.courier === courier
+      && lastOrdersRender.search === search
+      && lastOrdersRender.timezone === getDisplayTimezone();
+    if (sameRender) return;
+    lastOrdersRender = {
+      orders, products, trips: meta.trips, total, page, pending,
+      status, trip, courier, search, timezone: getDisplayTimezone(),
+    };
+
     if (els.ordersCount) {
       els.ordersCount.textContent = String(pending);
       els.ordersCount.classList.toggle('hidden', pending === 0);
@@ -1552,19 +1602,27 @@ const AdminUI = (() => {
 
   /** Mirrors the query into the controls, so they always show what is on screen. */
   const renderOrderQuery = (query = {}) => {
-    const status = String(query.status ?? ORDER_FILTER_ALL);
+    const status = String(query.status || ORDER_FILTER_ALL);
     const search = String(query.search ?? '');
-    const trip = String(query.trip ?? ORDER_FILTER_ALL);
+    const trip = String(query.trip || ORDER_FILTER_ALL);
+    const courier = String(query.courier || ORDER_FILTER_ALL);
+    const sort = AdminApi.normalizeOrderSort(query.sort);
     if (els.ordersStatus) els.ordersStatus.value = status;
     if (els.ordersTrip) els.ordersTrip.value = trip;
-    if (els.ordersKurir) els.ordersKurir.value = String(query.courier ?? ORDER_FILTER_ALL);
-    if (els.ordersSort) els.ordersSort.value = AdminApi.normalizeOrderSort(query.sort);
+    if (els.ordersKurir) els.ordersKurir.value = courier;
+    if (els.ordersSort) els.ordersSort.value = sort;
     if (els.ordersSearch && document.activeElement !== els.ordersSearch) {
       els.ordersSearch.value = search;
     }
+    // Reset clears every control, not just the search box: it has to appear
+    // whenever any of them differs from the default.
     els.ordersSearchClear?.classList.toggle(
       'hidden',
-      !search.trim() && status === ORDER_FILTER_ALL && trip === ORDER_FILTER_ALL
+      !search.trim()
+        && status === ORDER_FILTER_ALL
+        && trip === ORDER_FILTER_ALL
+        && courier === ORDER_FILTER_ALL
+        && sort === AdminApi.ORDER_SORT_DEFAULT
     );
   };
 
@@ -1582,8 +1640,9 @@ const AdminUI = (() => {
     // The search box stays usable mid-request: typing ahead is normal, and the
     // debounce already collapses it into one query. Paging buttons are left to
     // renderOrders(), which owns their enabled state — a second click while a
-    // request runs is absorbed by the busy flag in loadOrders().
+    // request runs is queued by loadOrders().
     if (els.ordersStatus) els.ordersStatus.disabled = busy;
+    if (els.ordersTrip) els.ordersTrip.disabled = busy;
     if (els.ordersKurir) els.ordersKurir.disabled = busy;
     if (els.ordersSort) els.ordersSort.disabled = busy;
     els.ordersBody?.setAttribute('aria-busy', String(busy));
@@ -1592,6 +1651,8 @@ const AdminUI = (() => {
   /** Wipes every rendered value; used on sign-out. */
   const clearSensitive = () => {
     editingKey = '';
+    lastOrdersRender = null;
+    els.trackingDialog?.close?.();
     els.tripForm?.reset();
     els.settingsForm?.reset();
     els.productForm?.reset();
@@ -2215,6 +2276,18 @@ const AdminApp = (() => {
     product: false, orders: false, bank: false, defaultCourier: false,
   };
   let authSubscription = null;
+  let ordersReloadQueued = false;
+  let ordersRevision = 0;
+  const trackingRequest = { orderId: '', control: null };
+
+  const orderQueryKey = (query = {}) => [
+    query.status ?? 'ALL',
+    query.search ?? '',
+    query.trip ?? 'ALL',
+    query.courier ?? 'ALL',
+    query.sort ?? '',
+    query.page ?? 1,
+  ].join('\u0001');
 
   /* ------------------------------------------------------------ rendering */
   const render = (state) => {
@@ -2285,6 +2358,7 @@ const AdminApp = (() => {
 
   /* ------------------------------------------------------------------ data */
   const loadAll = async () => {
+    const loadedQueryKey = orderQueryKey(AdminStore.get().ordersQuery);
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
     const [probe, tripResult, productsResult, ordersResult, tripsResult, banksResult] = await Promise.allSettled([
@@ -2311,14 +2385,17 @@ const AdminApp = (() => {
     // Both must hold: the columns on orders, and the table to label them with.
     const attribution = orders.attribution !== false && tripsResult.status === 'fulfilled';
     const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
+    // A filter changed while the first read was running: its rows belong to a
+    // query the controls no longer show, so leave the order state to that load.
+    const orderState = orderQueryKey(AdminStore.get().ordersQuery) === loadedQueryKey
+      ? { orders: orders.rows, ordersTotal: orders.total, ordersPending: orders.pending }
+      : {};
 
     AdminStore.set({
       trip,
       trips: attribution ? trips : [],
       products: productsResult.status === 'fulfilled' ? productsResult.value : [],
-      orders: orders.rows,
-      ordersTotal: orders.total,
-      ordersPending: orders.pending,
+      ...orderState,
       bankAccounts,
       loaded: true,
     });
@@ -2360,9 +2437,11 @@ const AdminApp = (() => {
       AdminUI.renderLookupList('couriers', []);
     }
 
-    AdminUI.showOrdersError(
-      ordersResult.status === 'rejected' ? mapDbError(ordersResult.reason) : ''
-    );
+    if (orderQueryKey(AdminStore.get().ordersQuery) === loadedQueryKey) {
+      AdminUI.showOrdersError(
+        ordersResult.status === 'rejected' ? mapDbError(ordersResult.reason) : ''
+      );
+    }
 
     if (tripResult.status === 'rejected') {
       AdminUI.showToast(`Pengaturan trip gagal dimuat: ${mapDbError(tripResult.reason)}`, 'error');
@@ -2375,16 +2454,32 @@ const AdminApp = (() => {
     }
   };
 
-  /** One page of orders for the current status/search/page. */
+  /**
+   * One page of orders for the current status/search/page.
+   * A filter or page change that lands while a request is in flight is queued,
+   * not dropped: otherwise the controls would show a query the table never ran.
+   */
   const loadOrders = async ({ quiet = false } = {}) => {
-    if (busy.orders) return false;
+    if (!AdminStore.get().session) return false;
+    if (busy.orders) {
+      ordersReloadQueued = true;
+      return false;
+    }
     busy.orders = true;
     AdminUI.setOrdersBusy(true);
     if (!quiet) AdminUI.showOrdersError('');
 
     try {
       let query = AdminStore.get().ordersQuery;
+      let requestedKey = orderQueryKey(query);
+      const revision = ordersRevision;
       let result = await AdminApi.fetchOrders(query);
+
+      // A newer filter/page owns the screen now; let the queued load paint it.
+      if (orderQueryKey(AdminStore.get().ordersQuery) !== requestedKey) {
+        ordersReloadQueued = true;
+        return false;
+      }
 
       // A page can fall off the end: cancelling an order while the last page is
       // open, or keeping a page number after a filter that matches less. Step
@@ -2393,7 +2488,19 @@ const AdminApp = (() => {
       if (result.rows.length === 0 && result.total > 0 && query.page > pages) {
         query = { ...query, page: pages };
         AdminStore.set({ ordersQuery: query });
+        requestedKey = orderQueryKey(query);
         result = await AdminApi.fetchOrders(query);
+        if (orderQueryKey(AdminStore.get().ordersQuery) !== requestedKey) {
+          ordersReloadQueued = true;
+          return false;
+        }
+      }
+
+      // A status or resi change landed while this request was running; its
+      // payload is older than the local row. Re-read instead of overwriting.
+      if (revision !== ordersRevision) {
+        ordersReloadQueued = true;
+        return false;
       }
 
       AdminStore.set({ orders: result.rows, ordersTotal: result.total, ordersPending: result.pending });
@@ -2405,14 +2512,18 @@ const AdminApp = (() => {
     } finally {
       busy.orders = false;
       AdminUI.setOrdersBusy(false);
+      if (ordersReloadQueued) {
+        ordersReloadQueued = false;
+        if (AdminStore.get().session) loadOrders({ quiet: true });
+      }
     }
   };
 
   /** Reads the controls and reloads from page 1: a filter change makes the old page number meaningless. */
   const applyOrderFilters = () => {
-    const status = String(els.ordersStatus?.value ?? 'ALL');
-    const trip = String(els.ordersTrip?.value ?? 'ALL');
-    const courier = String(els.ordersKurir?.value ?? 'ALL');
+    const status = String(els.ordersStatus?.value || 'ALL');
+    const trip = String(els.ordersTrip?.value || 'ALL');
+    const courier = String(els.ordersKurir?.value || 'ALL');
     const sort = AdminApi.normalizeOrderSort(els.ordersSort?.value);
     const search = String(els.ordersSearch?.value ?? '').trim();
     AdminUI.renderOrderQuery({ status, search, trip, courier, sort });
@@ -2457,20 +2568,24 @@ const AdminApp = (() => {
     const previous = orders.find((order) => order.id === orderId);
     let rows = orders.map((order) => (order.id === orderId ? { ...order, status: nextStatus } : order));
     let total = ordersTotal;
+    let removed = false;
 
     if (ordersQuery.status !== 'ALL' && nextStatus !== ordersQuery.status) {
       rows = rows.filter((order) => order.id !== orderId);
       total = Math.max(0, total - 1);
+      removed = true;
     }
 
     const pendingDelta =
       (nextStatus === 'PENDING_DP' ? 1 : 0) - (previous?.status === 'PENDING_DP' ? 1 : 0);
 
+    ordersRevision += 1;
     AdminStore.set({
       orders: rows,
       ordersTotal: total,
       ordersPending: Math.max(0, ordersPending + pendingDelta),
     });
+    return { removed, remaining: rows.length, total };
   };
 
   /** Keeps a row's resi line in step without refetching the page. */
@@ -2484,6 +2599,7 @@ const AdminApp = (() => {
         }
         : order
     ));
+    ordersRevision += 1;
     AdminStore.set({ orders });
   };
 
@@ -2562,6 +2678,10 @@ const AdminApp = (() => {
       console.error('[Admin] sign-out failed', error);
     }
     authSubscription?.unsubscribe?.();
+    trackingRequest.orderId = '';
+    trackingRequest.control = null;
+    ordersReloadQueued = false;
+    ordersRevision = 0;
     AdminStore.reset();
     AdminUI.clearSensitive();
     AdminUI.showPhase('auth');
@@ -2615,6 +2735,10 @@ const AdminApp = (() => {
     authSubscription = AdminApi.onAuthChange((event, session) => {
       window.setTimeout(() => {
         if (event === 'SIGNED_OUT' || !session) {
+          trackingRequest.orderId = '';
+          trackingRequest.control = null;
+          ordersReloadQueued = false;
+          ordersRevision = 0;
           AdminStore.reset();
           AdminUI.clearSensitive();
           AdminUI.showPhase('auth');
@@ -3074,9 +3198,6 @@ const AdminApp = (() => {
   };
 
   /** @returns {Promise<boolean>} true when the database accepted the change. */
-  /** Remembers which row asked for the tracking dialog. */
-  const trackingRequest = { orderId: '', control: null };
-
   const applyStatus = async (orderId, status, control, tracking = null) => {
     if (!orderId || !status) return false;
 
@@ -3104,8 +3225,14 @@ const AdminApp = (() => {
     try {
       const result = await AdminApi.setOrderStatus(orderId, status, tracking ?? {});
       const nextStatusValue = result?.status ?? status;
-      applyStatusLocally(orderId, nextStatusValue);
+      const local = applyStatusLocally(orderId, nextStatusValue);
       if (result?.tracking_number || result?.tracking_url) applyTrackingLocally(orderId, result);
+      // The removed row was the last one on this filtered page. Fetch the page
+      // again so the next matching order fills it instead of leaving a summary
+      // that promises rows the table no longer has.
+      if (local.removed && local.remaining === 0 && local.total > 0) {
+        loadOrders({ quiet: true });
+      }
 
       if (result?.changed === false) {
         AdminUI.showToast('Status pesanan sudah sama, tidak ada yang berubah.', 'info');
@@ -3387,6 +3514,17 @@ const AdminApp = (() => {
     AdminUI.renderCourierDefaultOptions();
     AdminUI.renderCategoryOptions();
     AdminUI.renderCourierFilterOptions();
+    // A rename cascades into orders.courier; the old filter value no longer
+    // matches anything. Fall back to "Semua kurir" and reload instead of
+    // leaving the table filtered by a label the menu no longer shows.
+    const query = AdminStore.get().ordersQuery;
+    const courier = String(els.ordersKurir?.value || ORDER_FILTER_ALL);
+    if (courier !== query.courier) {
+      const next = { ...query, courier, page: 1 };
+      AdminStore.set({ ordersQuery: next });
+      AdminUI.renderOrderQuery(next);
+      loadOrders({ quiet: true });
+    }
   };
 
   const lookupInput = (kind) => (kind === 'categories' ? els.categoryNew : els.courierNew);

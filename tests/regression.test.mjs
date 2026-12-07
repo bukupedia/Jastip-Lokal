@@ -91,6 +91,24 @@ const blockAt = (src, marker) => {
   return '';
 };
 
+/** Like blockAt, but skips destructured/default parameter braces. */
+const arrowBlockAt = (src, marker) => {
+  const start = src.indexOf(marker);
+  if (start < 0) return '';
+  const arrow = src.indexOf('=>', start);
+  if (arrow < 0) return '';
+  const open = src.indexOf('{', arrow);
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  return '';
+};
+
 /* ==========================================================================
  * Money — integers only, and the browser must agree with Postgres
  * ==========================================================================*/
@@ -788,8 +806,8 @@ check('the order list sorts in the query, not on the page', () => {
   });
   assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
-  // Re-sorting the loaded rows would order 50 of N; the request must do it.
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
+  // Re-sorting the loaded rows would order 25 of N; the request must do it.
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking) => {');
   assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
@@ -812,17 +830,20 @@ check('the courier filter narrows the query', () => {
   assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking) => {');
   assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
     'the filter must narrow the request, not the rows on screen');
-  assert.ok(/const courier = String\(query\.courier \?\? 'ALL'\)/.test(adminSrc), 'read from the query');
+  assert.ok(/const courier = String\(query\.courier \|\| 'ALL'\)/.test(adminSrc), 'read from the query');
 
   // Filtering, not sorting: the summary and the empty state must say so.
-  assert.ok(/\(meta\.courier \?\? ORDER_FILTER_ALL\) !== ORDER_FILTER_ALL/.test(adminSrc),
-    'a courier filter counts as filtering for the "(difilter)" summary');
+  assert.ok(/const courier = String\(meta\.courier \|\| ORDER_FILTER_ALL\)/.test(adminSrc)
+    && /courier !== ORDER_FILTER_ALL/.test(adminSrc),
+  'a courier filter counts as filtering for the "(difilter)" summary');
 
   const applyBlock = blockAt(adminSrc, 'const applyOrderFilters = () => {');
   assert.ok(/els\.ordersKurir\?\.value/.test(applyBlock), 'the control feeds the query');
+  assert.ok(/String\(els\.ordersKurir\?\.value \|\| 'ALL'\)/.test(applyBlock),
+    'an empty select must mean "Semua kurir", not a filter on ""');
   assert.ok(/ordersQuery: \{ status, search, trip, courier, sort, page: 1 \}/.test(applyBlock),
     'and it is kept alongside the other filters');
   assert.ok(/els\.ordersKurir\?\.addEventListener\('change', applyOrderFilters\)/.test(adminSrc),
@@ -845,6 +866,65 @@ check('.hidden actually hides, even on a .btn', () => {
   // beat .hidden: the Reset button and the WhatsApp link both stayed visible.
   assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(adminHtml), 'admin.html needs the guard');
   assert.ok(/\.hidden\s*\{\s*display:\s*none\s*!important;/.test(read('cek.html')), 'cek.html needs it too');
+});
+
+check('Reset appears for a courier or sort change too', () => {
+  const block = arrowBlockAt(adminSrc, 'const renderOrderQuery = (query = {}) => {');
+  assert.ok(/courier === ORDER_FILTER_ALL/.test(block), 'the courier filter must count as a change');
+  assert.ok(/sort === AdminApi\.ORDER_SORT_DEFAULT/.test(block), 'a non-default sort must count as a change');
+});
+
+check('the order list asks for the resi columns it renders', () => {
+  assert.match(adminSrc, /tracking_number, tracking_url/,
+    'fetching without these columns made a shipped order print "—" for its resi');
+  const rowBlock = blockAt(adminSrc, 'const buildOrderRow = (order, productsById, tripsById = new Map()) => {');
+  assert.match(rowBlock, /order\.tracking_number/);
+  assert.match(rowBlock, /order\.tracking_url/);
+});
+
+check('a search term that sanitises away does not claim to filter', () => {
+  const block = arrowBlockAt(adminSrc, 'const renderOrders = (orders, products, meta = {}) => {');
+  assert.match(block, /Boolean\(sanitizeFilterTerm\(search\)\)/,
+    'a "%" search is stripped to nothing before the request');
+});
+
+check('a filter change during a request is queued, not dropped', () => {
+  const block = arrowBlockAt(adminSrc, 'const loadOrders = async ({ quiet = false } = {}) => {');
+  assert.match(block, /ordersReloadQueued = true/, 'a busy load must remember the newer query');
+  assert.match(block, /orderQueryKey\(AdminStore\.get\(\)\.ordersQuery\) !== requestedKey/,
+    'an older response must not paint over the newer controls');
+  assert.match(block, /revision !== ordersRevision/,
+    'a status change during the fetch must win over the stale response');
+  assert.match(block, /loadOrders\(\{ quiet: true \}\)/, 'the queued load must run after the request');
+});
+
+check('a filtered page reloads when its last row leaves', () => {
+  const local = blockAt(adminSrc, 'const applyStatusLocally = (orderId, nextStatus) => {');
+  assert.match(local, /return \{ removed, remaining: rows\.length, total \}/);
+  const apply = blockAt(adminSrc, 'const applyStatus = async (orderId, status, control, tracking = null) => {');
+  assert.match(apply, /local\.removed && local\.remaining === 0 && local\.total > 0/);
+  assert.match(apply, /loadOrders\(\{ quiet: true \}\)/, 'an empty page must fetch the next match');
+});
+
+check('a renamed courier resets an active courier filter', () => {
+  const block = blockAt(adminSrc, 'const refreshLookups = async () => {');
+  assert.match(block, /const courier = String\(els\.ordersKurir\?\.value/);
+  assert.match(block, /courier !== query\.courier/);
+  assert.match(block, /loadOrders\(\{ quiet: true \}\)/, 'the table must not stay filtered by the old label');
+});
+
+check('unrelated store updates do not rebuild the order rows', () => {
+  const block = arrowBlockAt(adminSrc, 'const renderOrders = (orders, products, meta = {}) => {');
+  assert.match(block, /lastOrdersRender\.orders === orders/);
+  assert.match(block, /if \(sameRender\) return;/, 'a staged status or message must survive');
+});
+
+check('sign-out closes the tracking dialog and drops queued work', () => {
+  assert.match(adminSrc, /trackingRequest\.orderId = ''/);
+  assert.match(adminSrc, /trackingDialog\?\.close/);
+  assert.match(adminSrc, /ordersReloadQueued = false/);
+  assert.match(adminSrc, /if \(!AdminStore\.get\(\)\.session\) return false/,
+    'a signed-out panel must not fetch orders');
 });
 
 /* ==========================================================================
@@ -928,15 +1008,19 @@ check('two trips to the same city are distinguishable', () => {
   assert.equal(tripLabel(null), 'Trip tanpa kota');
 });
 
-check('the order list still renders without 0.11.0', () => {
-  // The column cannot be asked for before it exists: the list must survive the
-  // first request failing and come back without attribution.
+check('the order list still renders without 0.11.0 or 0.15.0', () => {
+  // Each optional column pair cannot be asked for before it exists: the list
+  // must walk back to the oldest shape instead of blanking the panel.
   assert.match(adminSrc, /const ORDER_SELECT_BASE =/);
+  assert.match(adminSrc, /const ORDER_SELECT_TRIP = ', trip_id, trip_city'/);
+  assert.match(adminSrc, /const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url'/);
+  assert.match(adminSrc, /addAttempt\(false, false\)/, 'the oldest shape must be an attempt');
   assert.match(
     adminSrc,
-    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(false\)/,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(chosen\.withTrip, chosen\.withTracking\)/,
     'a missing column must retry, not blank the panel'
   );
+  assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
   assert.match(adminSrc, /attribution: tripAttribution !== false/);
 });
 
@@ -1391,6 +1475,12 @@ check('the old RPC signatures are dropped, not left beside the new ones', () => 
   assert.match(migration015, /p_tracking_number text default null/,
     'defaults keep a two-argument call valid');
   assert.match(migration015, /grant execute on function public\.admin_set_order_status\(uuid, text, text, text\) to authenticated/);
+});
+
+check('a resi-only order still gets a readable shipped message', () => {
+  const block = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) => {');
+  assert.match(block, /link: String\(order\?\.tracking_url \?\? ''\)\.trim\(\) \|\| 'halaman cek pesanan'/,
+    'the shipped template must not print "Lacak paketnya di —"');
 });
 
 check('the tracking link is only ever http(s)', () => {

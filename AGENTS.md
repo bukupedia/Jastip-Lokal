@@ -904,11 +904,16 @@ tab for the two lists.
 
 ### Order list: one page at a time
 
-`AdminApi.fetchOrders({ status, search, page })` asks for `ORDER_PAGE_SIZE` (50)
+`AdminApi.fetchOrders({ status, search, page })` asks for `ORDER_PAGE_SIZE` (25)
 rows with `.range(from, to)` and `count: 'exact'`. Until 0.11.0 it pulled 200 rows
 with `.limit(200)` and said nothing, so order 201 did not exist as far as the
 panel was concerned.
 
+- Optional column pairs are composed, not assumed: `ORDER_SELECT_BASE` plus
+  `ORDER_SELECT_TRACKING` (0.15.0) plus `ORDER_SELECT_TRIP` (0.11.0). The first
+  request asks for the newest shape; on `42703`/`PGRST204` it retries with each
+  pair dropped, ending at the base list. `trackingColumns` remembers the answer,
+  so a database without tracking still lists orders and hides Update resi.
 - Status filter: `eq('status', …)`. Search: one `or()` over `order_code`,
   `customer_name`, `customer_wa`.
 - Courier filter: `eq('courier', …)`, options built from `COURIERS` in
@@ -969,6 +974,22 @@ panel was concerned.
 - A page can fall off the end after a filter change or a cancellation;
   `loadOrders()` steps back one page once instead of showing an empty list under
   "Halaman 4 dari 2".
+- A filter change that lands while a request is in flight is queued
+  (`ordersReloadQueued`), and an older response is discarded if the query key or
+  `ordersRevision` moved. Without that, the controls could show a query the table
+  never ran, or a status change could be painted over by a stale page.
+- The controls and the query agree on empty: an empty `<select>` becomes `ALL`,
+  and a search term that `sanitizeFilterTerm()` reduces to nothing does not make
+  the summary claim "(difilter)". Reset appears for a courier or sort change too.
+- `renderOrders()` memoises its last inputs. Unrelated store notifications
+  (templates, banks, lookups) must not rebuild the rows, or a staged status or
+  message selection disappears mid-edit.
+- Sign-out clears the queue, revision and tracking dialog; `loadOrders()` refuses
+  to run without a session.
+- A status change updates the row in place, including the resi line
+  (`applyTrackingLocally`), and reloads when it removed the last row on a
+  filtered page. A resi without a URL uses "halaman cek pesanan" as the shipped
+  message's link text instead of printing an em dash.
 
 ### Order status updates
 
