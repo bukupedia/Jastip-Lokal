@@ -587,11 +587,15 @@ const AdminApi = (() => {
     return sortBanks(Array.isArray(data) ? data : []);
   };
 
+  // The select must match the schema fetchBankAccounts detected: asking for
+  // account_holder_name on a 0.18.0 database makes an otherwise valid save fail.
+  const bankWriteColumns = () => (bankHolderSupported ? BANK_COLUMNS : BANK_COLUMNS_LEGACY);
+
   const createBankAccount = async (row) => {
     const { data, error } = await getClient()
       .from('bank_accounts')
       .insert(row)
-      .select(BANK_COLUMNS)
+      .select(bankWriteColumns())
       .single();
     if (error) throw error;
     return data;
@@ -602,7 +606,7 @@ const AdminApi = (() => {
       .from('bank_accounts')
       .update(row)
       .eq('id', id)
-      .select(BANK_COLUMNS)
+      .select(bankWriteColumns())
       .single();
     if (error) throw error;
     return data;
@@ -691,6 +695,8 @@ const AdminStore = (() => {
     // WhatsApp overrides (template id -> body), the two editable lists and the
     // bank accounts buyers may be told to transfer to.
     messageTemplates: {},
+    settingsLoaded: false,   // false after a failed trip/settings read
+    templatesLoaded: false,  // false when the overrides could not be read
     lookups: { categories: [], couriers: [] },
     bankAccounts: [],
     editingBankId: null,
@@ -727,6 +733,8 @@ const AdminStore = (() => {
       ordersPending: 0,
       ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
       messageTemplates: {},
+      settingsLoaded: false,
+      templatesLoaded: false,
       lookups: { categories: [], couriers: [] },
       bankAccounts: [],
       editingBankId: null,
@@ -1661,12 +1669,37 @@ const AdminUI = (() => {
     els.productCancel.classList.add('hidden');
     els.productsBody.replaceChildren();
     els.ordersBody.replaceChildren();
+    // Bank rows and the bank form are PII too: a hidden dashboard must not
+    // leave account numbers in the DOM for the next session to find.
+    bankRows = [];
+    els.banksBody?.replaceChildren();
+    els.bankForm?.reset();
+    if (els.bankId) els.bankId.value = '';
+    if (els.bankFormTitle) els.bankFormTitle.textContent = 'Tambah Bank';
+    if (els.bankSubmitLabel) els.bankSubmitLabel.textContent = 'Tambah bank';
+    els.bankCancel?.classList.add('hidden');
+    if (els.banksCount) els.banksCount.textContent = '';
+    els.banksEmpty?.classList.add('hidden');
+    els.categoryList?.replaceChildren();
+    els.courierList?.replaceChildren();
+    if (els.categoryList) els.categoryList.dataset.stamp = '';
+    if (els.courierList) els.courierList.dataset.stamp = '';
+    if (els.categoriesCount) els.categoriesCount.textContent = '';
+    if (els.couriersCount) els.couriersCount.textContent = '';
+    els.categoriesEmpty?.classList.add('hidden');
+    els.couriersEmpty?.classList.add('hidden');
+    els.templatesList?.replaceChildren();
+    if (els.templatesList) els.templatesList.dataset.stamp = '';
+    showBankError('');
+    showTemplatesError('');
+    showLookupError('categories', '');
+    showLookupError('couriers', '');
+    showCourierDefaultError('');
     els.ordersCount?.classList.add('hidden');
     if (els.ordersCount) els.ordersCount.textContent = '';
-    if (els.ordersStatus) {
-      els.ordersStatus.value = ORDER_FILTER_ALL;
-      els.ordersStatus.disabled = false;
-    }
+    [els.ordersStatus, els.ordersTrip, els.ordersKurir, els.ordersSort, els.ordersRefresh]
+      .forEach((node) => { if (node) node.disabled = false; });
+    if (els.ordersStatus) els.ordersStatus.value = ORDER_FILTER_ALL;
     if (els.ordersSearch) els.ordersSearch.value = '';
     if (els.ordersTrip) els.ordersTrip.value = ORDER_FILTER_ALL;
     if (els.ordersKurir) els.ordersKurir.value = ORDER_FILTER_ALL;
@@ -1750,6 +1783,7 @@ const AdminUI = (() => {
       area.className = 'field resize-y';
       area.placeholder = template.body;
       area.value = typeof map[template.id] === 'string' ? map[template.id] : '';
+      area.disabled = !AdminApi.supportsTemplates();
 
       const hint = document.createElement('p');
       hint.className = 'mt-1 text-[11px] text-slate-500';
@@ -1931,12 +1965,17 @@ const AdminUI = (() => {
       const numberText = document.createElement('p');
       numberText.className = 'font-mono text-[11px] text-slate-500';
       numberText.textContent = String(bank.account_number ?? '');
-      const holderText = document.createElement('p');
-      holderText.className = 'text-[11px] text-slate-500';
-      holderText.textContent = String(bank.account_holder_name ?? '').trim()
-        ? `a.n. ${String(bank.account_holder_name).trim()}`
-        : 'Nama nasabah belum diisi';
-      name.append(nameText, numberText, holderText);
+      name.append(nameText, numberText);
+      // On a 0.18.0 database the column does not exist; do not imply every
+      // account is missing data the panel cannot store.
+      if (AdminApi.supportsBankHolder()) {
+        const holderText = document.createElement('p');
+        holderText.className = 'text-[11px] text-slate-500';
+        holderText.textContent = String(bank.account_holder_name ?? '').trim()
+          ? `a.n. ${String(bank.account_holder_name).trim()}`
+          : 'Nama nasabah belum diisi';
+        name.append(holderText);
+      }
 
       const selectedCell = document.createElement('td');
       selectedCell.className = 'px-3 py-3';
@@ -2216,6 +2255,8 @@ const AdminUI = (() => {
     setTripBusy,
     setStartTripBusy,
     setTripSavedAt,
+    categoryList,
+    courierList,
     renderCategoryOptions,
     renderProductForm,
     showProductError,
@@ -2359,6 +2400,7 @@ const AdminApp = (() => {
   /* ------------------------------------------------------------------ data */
   const loadAll = async () => {
     const loadedQueryKey = orderQueryKey(AdminStore.get().ordersQuery);
+    const session = AdminStore.get().session;
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
     const [probe, tripResult, productsResult, ordersResult, tripsResult, banksResult] = await Promise.allSettled([
@@ -2369,6 +2411,9 @@ const AdminApp = (() => {
       AdminApi.fetchTrips(),
       AdminApi.fetchBankAccounts(),
     ]);
+    // Signed out (or replaced by another session) while the reads were running:
+    // never paint the old admin's data into the next view.
+    if (!session || AdminStore.get().session !== session) return;
     const features = probe.status === 'fulfilled'
       ? probe.value
       : { tracking: false, templates: false, taxonomy: false, banks: false };
@@ -2393,6 +2438,7 @@ const AdminApp = (() => {
 
     AdminStore.set({
       trip,
+      settingsLoaded: tripResult.status === 'fulfilled',
       trips: attribution ? trips : [],
       products: productsResult.status === 'fulfilled' ? productsResult.value : [],
       ...orderState,
@@ -2423,9 +2469,16 @@ const AdminApp = (() => {
 
     if (features.templates) {
       try {
-        AdminStore.set({ messageTemplates: await AdminApi.fetchMessageTemplates() });
+        const templates = await AdminApi.fetchMessageTemplates();
+        if (AdminStore.get().session !== session) return;
+        AdminStore.set({ messageTemplates: templates, templatesLoaded: true });
       } catch (error) {
+        if (AdminStore.get().session !== session) return;
+        AdminStore.set({ templatesLoaded: false });
         console.warn('[Admin] message_templates unreadable', error);
+        AdminUI.showTemplatesError(
+          'Template tersimpan gagal dimuat. Muat ulang halaman sebelum menyimpan, agar template lama tidak tertimpa.'
+        );
       }
     }
     AdminUI.renderTemplates(AdminStore.get().messageTemplates);
@@ -2460,7 +2513,8 @@ const AdminApp = (() => {
    * not dropped: otherwise the controls would show a query the table never ran.
    */
   const loadOrders = async ({ quiet = false } = {}) => {
-    if (!AdminStore.get().session) return false;
+    const session = AdminStore.get().session;
+    if (!session) return false;
     if (busy.orders) {
       ordersReloadQueued = true;
       return false;
@@ -2474,6 +2528,7 @@ const AdminApp = (() => {
       let requestedKey = orderQueryKey(query);
       const revision = ordersRevision;
       let result = await AdminApi.fetchOrders(query);
+      if (!session || AdminStore.get().session !== session) return false;
 
       // A newer filter/page owns the screen now; let the queued load paint it.
       if (orderQueryKey(AdminStore.get().ordersQuery) !== requestedKey) {
@@ -2490,6 +2545,7 @@ const AdminApp = (() => {
         AdminStore.set({ ordersQuery: query });
         requestedKey = orderQueryKey(query);
         result = await AdminApi.fetchOrders(query);
+        if (!session || AdminStore.get().session !== session) return false;
         if (orderQueryKey(AdminStore.get().ordersQuery) !== requestedKey) {
           ordersReloadQueued = true;
           return false;
@@ -2533,13 +2589,17 @@ const AdminApp = (() => {
 
   /** Re-reads the trip list and repaints the filter. Follow-up work: never throws. */
   const refreshTrips = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return [];
     try {
       const trips = await AdminApi.fetchTrips();
+      if (AdminStore.get().session !== session) return [];
       AdminStore.set({ trips });
       AdminUI.renderTripFilterOptions(trips);
       AdminUI.setTripAttributionAvailable(true);
       return trips;
     } catch (error) {
+      if (AdminStore.get().session !== session) return [];
       if (!AdminApi.isMissingSchema(error)) console.error('[Admin] refresh trips failed', error);
       return [];
     }
@@ -2786,6 +2846,10 @@ const AdminApp = (() => {
   const handleTripSubmit = async (event) => {
     event.preventDefault();
     if (busy.trip) return;
+    if (!AdminStore.get().settingsLoaded) {
+      AdminUI.showToast('Pengaturan trip belum berhasil dimuat. Muat ulang halaman dulu.', 'error');
+      return;
+    }
 
     const values = readTripForm();
     if (!values.ok) {
@@ -2849,6 +2913,12 @@ const AdminApp = (() => {
   const handleSettingsSubmit = async (event) => {
     event.preventDefault();
     if (busy.settings) return;
+    if (!AdminStore.get().settingsLoaded) {
+      AdminUI.showSettingsError(
+        'Pengaturan toko belum berhasil dimuat. Muat ulang halaman sebelum menyimpan, agar nilai lama tidak tertimpa.'
+      );
+      return;
+    }
 
     const values = readSettingsForm();
     if (!values.ok) {
@@ -2865,8 +2935,12 @@ const AdminApp = (() => {
       const saved = await AdminApi.saveSettings(values.patch);
       setDisplayTimezone(saved?.admin_timezone);
       AdminStore.set({ trip: saved });
+      // The trip form's datetime-local value is interpreted in the display
+      // timezone, so it has to be repainted when that zone changes.
       AdminUI.fillTripForm(saved);
       AdminUI.fillSettingsForm(saved);
+      // Trip labels in the Pesanan filter carry formatted dates too.
+      AdminUI.renderTripFilterOptions(AdminStore.get().trips);
       AdminUI.setSettingsSavedAt(new Date());
       AdminUI.showToast('Pengaturan toko disimpan.', 'success');
     } catch (error) {
@@ -2881,6 +2955,10 @@ const AdminApp = (() => {
   /* --------------------------------------------------- default courier */
   const handleDefaultCourierChange = async () => {
     if (!AdminApi.supportsDefaultCourier() || busy.defaultCourier) return;
+    if (!AdminStore.get().settingsLoaded) {
+      AdminUI.showCourierDefaultError('Pengaturan toko belum berhasil dimuat. Muat ulang halaman dulu.');
+      return;
+    }
     const select = els.courierDefault;
     const value = String(select?.value ?? '').trim();
     const previous = String(AdminStore.get().trip?.default_courier ?? '').trim();
@@ -2893,7 +2971,8 @@ const AdminApp = (() => {
     try {
       const saved = await AdminApi.saveDefaultCourier(value || null);
       AdminStore.set({ trip: saved });
-      AdminUI.fillTripForm(saved);
+      // Only the default select changed; do not repaint the whole Trip form and
+      // discard edits the admin has not saved yet.
       AdminUI.renderCourierDefaultOptions();
       AdminUI.showToast(
         value ? `Kurir default checkout: ${value}.` : 'Kurir default checkout mengikuti bawaan.',
@@ -2933,6 +3012,8 @@ const AdminApp = (() => {
     event.preventDefault();
     if (busy.startTrip) return;
 
+    const session = AdminStore.get().session;
+    if (!session) return;
     const city = String(els.tripStartCity?.value ?? '').trim();
     const closeRaw = String(els.tripStartClose?.value ?? '').trim();
     const eta = String(els.tripStartArrival?.value ?? '').trim();
@@ -2971,15 +3052,18 @@ const AdminApp = (() => {
         close_date: closeIso,
         arrival_estimate: eta || null,
       });
+      if (AdminStore.get().session !== session) return;
 
       await refreshTrips();
       // Every product was restocked to its per-trip allowance; the Produk tab
       // would otherwise keep showing the old remainders.
       await refreshProductQuotas();
       const mirror = await AdminApi.fetchTrip().catch(() => null);
+      if (AdminStore.get().session !== session) return;
       setDisplayTimezone(mirror?.admin_timezone);
       AdminStore.set({
         trip: mirror,
+        settingsLoaded: Boolean(mirror),
         ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
       });
       if (mirror) AdminUI.fillTripForm(mirror);
@@ -3021,7 +3105,9 @@ const AdminApp = (() => {
     if (description.length > 500) {
       return { ok: false, message: 'Deskripsi maksimal 500 karakter.', focus: els.productDescription };
     }
-    if (!CATEGORIES.some((item) => item.value === category && item.value !== 'all')) {
+    // The admin can add categories in the Kategori tab, so validate against the
+    // live list, not the built-in fallback.
+    if (!AdminUI.categoryList().some((item) => item.value === category)) {
       return { ok: false, message: 'Pilih kategori produk.', focus: els.productCategory };
     }
     if (!priceRaw || !Number.isFinite(price) || price < 0) {
@@ -3189,10 +3275,14 @@ const AdminApp = (() => {
   /* Quota is compensated inside the RPC; re-read it so the product tab stops
      showing the pre-cancel numbers. Failures are non-fatal. */
   const refreshProductQuotas = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return;
     try {
       const products = await AdminApi.fetchProducts();
+      if (AdminStore.get().session !== session) return;
       AdminStore.set({ products });
     } catch (error) {
+      if (AdminStore.get().session !== session) return;
       console.error('[Admin] quota refresh failed', error);
     }
   };
@@ -3217,6 +3307,11 @@ const AdminApp = (() => {
 
     if (control) control.disabled = true;
 
+    const session = AdminStore.get().session;
+    if (!session) {
+      if (control) control.disabled = false;
+      return false;
+    }
     const order = AdminStore.get().orders.find((item) => item.id === orderId);
     const previous = order?.status ?? '';
     const scheme = order?.payment_scheme === 'FULL' ? 'FULL' : 'DP';
@@ -3224,6 +3319,7 @@ const AdminApp = (() => {
 
     try {
       const result = await AdminApi.setOrderStatus(orderId, status, tracking ?? {});
+      if (AdminStore.get().session !== session) return false;
       const nextStatusValue = result?.status ?? status;
       const local = applyStatusLocally(orderId, nextStatusValue);
       if (result?.tracking_number || result?.tracking_url) applyTrackingLocally(orderId, result);
@@ -3275,6 +3371,12 @@ const AdminApp = (() => {
   /* ------------------------------------------------- templates + catalogue */
   const saveTemplates = async () => {
     if (!AdminApi.supportsTemplates()) return;
+    if (!AdminStore.get().templatesLoaded) {
+      AdminUI.showTemplatesError(
+        'Template tersimpan belum berhasil dimuat. Muat ulang halaman sebelum menyimpan.'
+      );
+      return;
+    }
     const areas = Array.from(els.templatesList?.querySelectorAll('[data-template]') ?? []);
     const overrides = {};
 
@@ -3305,7 +3407,7 @@ const AdminApp = (() => {
 
     try {
       await AdminApi.saveMessageTemplates(overrides);
-      AdminStore.set({ messageTemplates: overrides });
+      AdminStore.set({ messageTemplates: overrides, templatesLoaded: true });
       AdminUI.showToast('Template pesan disimpan.', 'success');
     } catch (error) {
       console.error('[Admin] saveMessageTemplates failed', error);
@@ -3319,12 +3421,16 @@ const AdminApp = (() => {
   /* ------------------------------------------------------------ bank accounts */
   const refreshBanks = async () => {
     if (!AdminApi.supportsBanks()) return;
+    const session = AdminStore.get().session;
+    if (!session) return;
     try {
       const rows = await AdminApi.fetchBankAccounts();
+      if (AdminStore.get().session !== session) return;
       AdminStore.set({ bankAccounts: rows });
       AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
       AdminUI.renderBankList(rows);
     } catch (error) {
+      if (AdminStore.get().session !== session) return;
       console.error('[Admin] fetchBankAccounts failed', error);
       AdminUI.showBankError(mapDbError(error));
     }
@@ -3478,14 +3584,18 @@ const AdminApp = (() => {
         node.disabled = disabled;
       });
     };
+    const session = AdminStore.get().session;
+    if (!session) return;
     setBoxesDisabled(true);
     try {
       const rows = await AdminApi.saveBankSelection(ids);
+      if (AdminStore.get().session !== session) return;
       AdminStore.set({ bankAccounts: rows });
       AdminUI.renderBankList(rows);
       AdminUI.showBankError('');
       AdminUI.showToast(ids.length ? 'Pilihan rekening bank disimpan.' : 'Tidak ada rekening yang ditampilkan.', 'success');
     } catch (error) {
+      if (AdminStore.get().session !== session) return;
       console.error('[Admin] saveBankSelection failed', error);
       checkbox.checked = !checkbox.checked;
       AdminUI.showBankError(mapDbError(error));
@@ -3497,10 +3607,13 @@ const AdminApp = (() => {
   const lookupLabel = (kind) => (kind === 'categories' ? 'Kategori' : 'Kurir');
 
   const refreshLookups = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return;
     const [categories, couriers] = await Promise.allSettled([
       AdminApi.fetchLookupRows('categories'),
       AdminApi.fetchLookupRows('couriers'),
     ]);
+    if (AdminStore.get().session !== session) return;
     const next = {
       categories: categories.status === 'fulfilled' ? categories.value : AdminStore.get().lookups.categories,
       couriers: couriers.status === 'fulfilled' ? couriers.value : AdminStore.get().lookups.couriers,
@@ -3583,6 +3696,17 @@ const AdminApp = (() => {
         AdminStore.set({ trip: { ...trip, default_courier: name } });
       }
       await refreshLookups();
+      // A category rename cascades into products.category; the Produk tab and
+      // an open edit form must not keep showing the old name.
+      if (kind === 'categories') {
+        await refreshProductQuotas();
+        const editing = AdminStore.get().products.find(
+          (product) => product.id === AdminStore.get().editingId
+        );
+        if (editing && AdminUI.editingId() === editing.id && els.productCategory) {
+          els.productCategory.value = String(editing.category ?? '');
+        }
+      }
       AdminUI.showToast(`${lookupLabel(kind)} diubah menjadi "${name}".`, 'success');
     } catch (error) {
       console.error('[Admin] renameLookupRow failed', error);
@@ -3631,6 +3755,12 @@ const AdminApp = (() => {
       AdminUI.showToast(`${lookupLabel(kind)} dihapus.`, 'success');
     } catch (error) {
       console.error('[Admin] deleteLookupRow failed', error);
+      // Do not leave the button armed after a refused delete: the next click
+      // would retry without the confirmation step.
+      if (button?.isConnected) {
+        delete button.dataset.armed;
+        button.textContent = 'Hapus';
+      }
       AdminUI.showLookupError(kind, error?.code === '23503'
         ? (kind === 'couriers'
           ? 'Kurir ini masih dipakai di pesanan atau menjadi default checkout. Pilih default lain dan ganti data yang memakainya.'

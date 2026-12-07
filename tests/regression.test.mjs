@@ -923,8 +923,10 @@ check('sign-out closes the tracking dialog and drops queued work', () => {
   assert.match(adminSrc, /trackingRequest\.orderId = ''/);
   assert.match(adminSrc, /trackingDialog\?\.close/);
   assert.match(adminSrc, /ordersReloadQueued = false/);
-  assert.match(adminSrc, /if \(!AdminStore\.get\(\)\.session\) return false/,
+  assert.match(adminSrc, /const session = AdminStore\.get\(\)\.session;[\s\S]{0,80}if \(!session\) return false/,
     'a signed-out panel must not fetch orders');
+  assert.match(adminSrc, /result = await AdminApi\.fetchOrders\(query\);[\s\S]{0,120}AdminStore\.get\(\)\.session !== session/,
+    'an in-flight response from the old session must be discarded');
 });
 
 /* ==========================================================================
@@ -1692,6 +1694,42 @@ check('the terms editor saves into the settings row, not the trip RPC', () => {
   assert.match(setter, /settingTermsNote/);
 });
 
+check('a product can use a category added in the Kategori tab', () => {
+  const read = blockAt(adminSrc, 'const readProductForm = () =>');
+  assert.match(read, /AdminUI\.categoryList\(\)\.some\(\(item\) => item\.value === category\)/,
+    'validate against the live category list, not the built-in fallback');
+  assert.doesNotMatch(read, /(?<!AdminUI\.)\bcategoryList\(\)/,
+    'a bare call throws because the helper lives in the AdminUI IIFE');
+  assert.doesNotMatch(read, /CATEGORIES\.some/, 'the built-in list would reject a new category');
+  // categoryList lives in the AdminUI IIFE; a bare call from AdminApp throws
+  // "categoryList is not defined" after the submit handler has already run.
+  assert.match(adminSrc, /    categoryList,\n    courierList,\n    renderCategoryOptions,/,
+    'AdminUI must export the list helper AdminApp validates against');
+});
+
+check('the template editor stays disabled when its column is missing', () => {
+  const render = blockAt(adminSrc, 'const renderTemplates = (overrides) =>');
+  assert.match(render, /area\.disabled = !AdminApi\.supportsTemplates\(\)/,
+    'rebuilding the editor must not re-enable it on an un-migrated database');
+});
+
+check('store-wide saves repaint the timezone-sensitive trip filter', () => {
+  const save = blockAt(adminSrc, 'const handleSettingsSubmit = async');
+  assert.match(save, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
+  assert.match(save, /renderTripFilterOptions\(AdminStore\.get\(\)\.trips\)/,
+    'trip labels carry formatted dates');
+});
+
+check('sign-out wipes bank PII and the render stamps', () => {
+  const clear = blockAt(adminSrc, 'const clearSensitive = () => {');
+  assert.match(clear, /bankRows = \[\]/);
+  assert.match(clear, /banksBody\?\.replaceChildren\(\)/);
+  assert.match(clear, /bankForm\?\.reset\(\)/);
+  assert.match(clear, /categoryList\.dataset\.stamp = ''/);
+  assert.match(clear, /courierList\.dataset\.stamp = ''/);
+  assert.match(clear, /templatesList\.dataset\.stamp = ''/);
+});
+
 section('terms and checkout consent');
 
 check('a terms version changes with the text and is empty for no terms', () => {
@@ -2002,6 +2040,13 @@ check('a 0.18.0 database keeps the bank list and loses only the holder field', (
   assert.match(adminSrc, /const holderRequired = AdminApi\.supportsBankHolder\(\)/);
   assert.match(adminSrc, /\.\.\.\(holderRequired \? \{ account_holder_name: holder \} : \{\}\)/,
     'a legacy save must not send the missing column');
+  assert.match(adminSrc, /const bankWriteColumns = \(\) => \(bankHolderSupported \? BANK_COLUMNS : BANK_COLUMNS_LEGACY\)/,
+    'the write select must match the detected schema');
+  for (const fn of ['createBankAccount', 'updateBankAccount']) {
+    const write = blockAt(adminSrc, `const ${fn} = async`);
+    assert.match(write, /\.select\(bankWriteColumns\(\)\)/,
+      `${fn} must not ask a 0.18.0 database for account_holder_name`);
+  }
   assert.ok(new JSDOM(adminHtml).window.document.getElementById('bank-holder-note'));
 
   const storefrontRead = blockAt(appSrc, 'const fetchBankAccounts = async');

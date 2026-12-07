@@ -888,6 +888,10 @@ tab for the two lists.
 - Numeric inputs are read as trimmed strings first. `Number('')` is `0`, so an
   empty price/quota field would otherwise save as a zero — the raw string is
   checked for emptiness before the numeric range check.
+- `categoryList()` and `courierList()` are `AdminUI` internals. `AdminApp` must
+  call `AdminUI.categoryList()`; a bare call throws after the product submit
+  handler starts, leaving the form filled and the button busy. `npm test`
+  asserts the prefix.
 - The trip form no longer sends `dp_percentage`; `close_date` is converted with
   `new Date(value).toISOString()` and rejected when `NaN`.
 - `admin_whatsapp`, `footer_tagline` and `terms_text` are read and saved by the

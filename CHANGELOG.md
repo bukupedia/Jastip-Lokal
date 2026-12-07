@@ -9,6 +9,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Produk tab saves no longer fail silently.** `readProductForm()` validates
+  against `AdminUI.categoryList()`; the helper lives in the `AdminUI` IIFE, and a
+  bare call threw `categoryList is not defined` after the submit handler ran,
+  leaving the form filled but nothing written.
+- **Admin saves cannot overwrite settings that failed to load.** The Trip,
+  Setting, template and default-courier forms refuse to write until their read
+  succeeds, and template overrides are only saved after they were loaded.
+- **A category rename refreshes the Produk tab and an open edit form**, and a
+  failed lookup delete disarms its button instead of leaving a one-click retry.
+- **Bank writes use the columns the connected database actually has**, so a
+  0.18.0 project without `account_holder_name` can still add and edit accounts.
+- **Session changes cannot paint stale admin data.** In-flight reads stop
+  applying once the session changes, and signing out clears bank rows, catalogue
+  lists and template editors along with customer orders.
+
 ## [0.19.1] — 2026-12-05
 
 ### Changed
