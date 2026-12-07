@@ -250,6 +250,14 @@ otherwise make `Intl.DateTimeFormat` throw a `RangeError` and blank every date i
 the panel. `normalizeTimezone()` is the only fallback — invalid, blank or absent
 becomes `Asia/Jakarta`, never the browser's local zone.
 
+The Setting tab presents `TIMEZONE_OPTIONS` as GMT labels (`GMT+7` is
+`Asia/Jakarta`, `GMT+8` is `Asia/Makassar`, `GMT+9` is `Asia/Jayapura`). The
+label is display only; the option value written to the column stays IANA, so
+existing rows and date formatting do not change. `normalizeTimezone()` also
+accepts `GMT±…` strings for safety. A stored zone outside the menu gets one
+legacy option (`GMT+1 (Europe/London)`) instead of being silently rewritten on
+the next save.
+
 The Trip form's `datetime-local` value is read and written in that zone too:
 `toZonedDateTimeInput()` for display and `fromZonedDateTimeInput()` for parsing,
 which returns `null` for a malformed value or a wall clock inside a DST gap. Do

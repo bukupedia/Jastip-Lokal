@@ -887,9 +887,7 @@ const AdminUI = (() => {
   const fillSettingsForm = (trip) => {
     if (!trip) return;
     if (els.settingWa) els.settingWa.value = String(trip.admin_whatsapp ?? '');
-    if (els.settingTimezone) {
-      els.settingTimezone.value = normalizeTimezone(trip.admin_timezone);
-    }
+    renderTimezoneOptions(trip.admin_timezone);
     if (els.settingTagline) els.settingTagline.value = String(trip.footer_tagline ?? '');
     if (els.settingTerms) els.settingTerms.value = String(trip.terms_text ?? '');
     setTimezoneAvailable(AdminApi.supportsTimezone());
@@ -1725,30 +1723,27 @@ const AdminUI = (() => {
   };
 
   /* -------------------------------------------------------------- timezone */
-  const FALLBACK_TIMEZONES = [
-    'Asia/Jakarta', 'Asia/Pontianak', 'Asia/Makassar', 'Asia/Jayapura',
-    'Asia/Singapore', 'Asia/Kuala_Lumpur', 'Asia/Bangkok', 'Asia/Tokyo',
-    'Asia/Shanghai', 'Asia/Dubai', 'Australia/Perth', 'Europe/London', 'UTC',
-  ];
-
-  const renderTimezoneOptions = () => {
-    const list = document.getElementById('timezone-options');
-    if (!list) return;
-    let zones = FALLBACK_TIMEZONES;
-    try {
-      if (typeof Intl.supportedValuesOf === 'function') {
-        zones = Intl.supportedValuesOf('timeZone');
-      }
-    } catch {
-      zones = FALLBACK_TIMEZONES;
-    }
-    list.replaceChildren(
-      ...zones.map((zone) => {
+  /**
+   * Rebuilds the GMT menu and keeps a stored zone outside the menu selectable,
+   * so an older IANA value is never silently rewritten by a save.
+   */
+  const renderTimezoneOptions = (selectedZone = CONFIG.TIMEZONE) => {
+    const select = els.settingTimezone;
+    if (!select) return;
+    const zone = normalizeTimezone(selectedZone);
+    const exact = TIMEZONE_OPTIONS.some((option) => option.value === zone);
+    const options = exact
+      ? TIMEZONE_OPTIONS
+      : [{ value: zone, label: `${timezoneOffsetLabel(zone)} (${zone})` }, ...TIMEZONE_OPTIONS];
+    select.replaceChildren(
+      ...options.map(({ value, label }) => {
         const option = document.createElement('option');
-        option.value = zone;
+        option.value = value;
+        option.textContent = label;
         return option;
       })
     );
+    select.value = zone;
   };
 
   const setTimezoneAvailable = (available) => {

@@ -9,6 +9,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-05
+
+### Changed
+
+- **Timezone choices are GMT offsets.** The Setting tab now shows `GMT-12`
+  through `GMT+14` (including `GMT+5:30`, `GMT+6:30`, `GMT+8:45`, and other
+  fractional offsets) instead of a datalist of IANA names. The stored value is
+  still an IANA zone, so existing rows, date formatting, and `datetime-local`
+  round-trips are unchanged. `GMT+7` is `Asia/Jakarta` (WIB) and remains the
+  default; a stored zone outside the menu stays selectable and is not rewritten
+  by an unrelated settings save.
+
+- **Payment placeholder labels are shorter.** The `Pesan` tab now lists
+  `Rekening terpilih 1`, `Rekening terpilih 2`, and
+  `Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank` instead of
+  repeating the `Bank Nomor a.n. Nama` formatting in each label.
+
 ## [0.19.0] — 2026-12-05
 
 ### Added

@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts };`,
   configCtx
 );
 const {
@@ -60,7 +60,8 @@ const {
   unknownMessageTokens, hasOutstandingBalance,
   termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
   isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
-  timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput,
+  timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
+  timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
   formatBankAccount, formatBankAccounts,
 } = configCtx.__c;
 
@@ -1686,6 +1687,26 @@ check('an unknown timezone falls back to Asia/Jakarta instead of throwing', () =
   assert.equal(normalizeTimezone('Not/AZone'), 'Asia/Jakarta');
   assert.equal(normalizeTimezone(null), 'Asia/Jakarta');
   assert.equal(normalizeTimezone('Asia/Makassar'), 'Asia/Makassar');
+  assert.equal(normalizeTimezone('GMT+7'), 'Asia/Jakarta');
+  assert.equal(normalizeTimezone('GMT+8'), 'Asia/Makassar');
+  assert.equal(normalizeTimezone('GMT+9'), 'Asia/Jayapura');
+  assert.equal(normalizeTimezone('GMT-5'), 'Etc/GMT+5');
+});
+
+check('the GMT menu maps every label to a real zone with the same offset', () => {
+  const byLabel = Object.fromEntries(TIMEZONE_OPTIONS.map((option) => [option.label, option.value]));
+  assert.equal(byLabel['GMT+7'], 'Asia/Jakarta');
+  assert.equal(byLabel['GMT+8'], 'Asia/Makassar');
+  assert.equal(byLabel['GMT+9'], 'Asia/Jayapura');
+  assert.equal(byLabel['GMT+5:30'], 'Asia/Kolkata');
+  assert.equal(byLabel['GMT-5'], 'Etc/GMT+5');
+  assert.equal(timezoneOffsetMinutes('Asia/Jakarta'), 420);
+  assert.equal(timezoneOffsetLabel('Asia/Jakarta'), 'GMT+7');
+  assert.equal(timezoneOptionValue('Asia/Jakarta'), 'Asia/Jakarta');
+  assert.equal(timezoneOptionValue('Asia/Singapore'), 'Asia/Makassar');
+  for (const option of TIMEZONE_OPTIONS) {
+    assert.equal(timezoneOffsetMinutes(option.value), option.offset, option.label);
+  }
 });
 
 check('the display formatter follows the configured zone', () => {
@@ -1714,11 +1735,18 @@ check('a datetime-local value round-trips through the configured zone', () => {
 check('the panel stores and reads the timezone in the settings row', () => {
   const field = adminDoc.getElementById('setting-timezone');
   assert.ok(field, 'Setting tab needs a timezone field');
-  assert.equal(field.getAttribute('list'), 'timezone-options');
-  assert.ok(adminDoc.getElementById('timezone-options'), 'the datalist must exist');
+  assert.equal(field.tagName, 'SELECT');
+  assert.equal(field.getAttribute('name'), 'admin_timezone');
+  assert.equal(field.options[0].value, 'Asia/Jakarta');
+  assert.equal(field.options[0].textContent, 'GMT+7');
+  assert.equal(adminDoc.getElementById('timezone-options'), null, 'the old datalist is gone');
+  assert.match(adminSrc, /const renderTimezoneOptions = \(selectedZone = CONFIG\.TIMEZONE\)/);
+  assert.match(adminSrc, /TIMEZONE_OPTIONS/);
+  assert.match(adminSrc, /renderTimezoneOptions\(trip\.admin_timezone\)/);
+  assert.match(adminSrc, /timezoneOffsetLabel\(zone\)/);
+  assert.doesNotMatch(adminSrc, /FALLBACK_TIMEZONES/);
   assert.match(adminSrc, /admin_timezone: normalizeTimezone\(timezoneRaw\)/);
   assert.match(adminSrc, /if \(timezoneSupported\) values\.admin_timezone = normalizeTimezone\(patch\.admin_timezone\)/);
-  assert.match(adminSrc, /normalizeTimezone\(trip\.admin_timezone\)/);
   assert.match(adminSrc, /setDisplayTimezone\(trip\?\.admin_timezone\)/);
   assert.match(adminSrc, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
 });
@@ -1947,10 +1975,13 @@ check('checkout copies a selected bank account without changing the message payl
   assert.match(appSrc, /const copied = await writeClipboard\(code\)/, 'order-code copy uses the same helper');
 });
 
-check('payment placeholders name the holder formatting', () => {
-  const bankTokens = MESSAGE_TOKENS.filter((entry) => entry.token.startsWith('akun_bank'));
-  for (const entry of bankTokens) {
-    assert.match(entry.label, /a\.n\./, entry.token);
+check('payment placeholders are short labels, not a.n. formatting', () => {
+  const labels = Object.fromEntries(MESSAGE_TOKENS.map((entry) => [entry.token, entry.label]));
+  assert.equal(labels.akun_bank, 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank');
+  assert.equal(labels.akun_bank_1, 'Rekening terpilih 1');
+  assert.equal(labels.akun_bank_2, 'Rekening terpilih 2');
+  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2']) {
+    assert.doesNotMatch(labels[token], /a\.n\./, token);
   }
   for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
     const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);

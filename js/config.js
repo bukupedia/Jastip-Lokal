@@ -5,7 +5,8 @@
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, formatCountdown, formatTripCountdown,
  * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
- * timezoneLabel, toZonedDateTimeInput, fromZonedDateTimeInput,
+ * timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
+ * timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
  * formatBankAccount, formatBankAccounts,
  * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
  * quotaAvailableForCapacity,
@@ -190,9 +191,107 @@ function isValidTimezone(value) {
   }
 }
 
+/**
+ * GMT choices shown in the admin panel. Each option stores a real IANA zone so
+ * existing rows and Intl keep working; the label is only the operator-facing
+ * name. Whole-hour offsets use Etc/GMT (whose sign is inverted by the IANA
+ * database), while Indonesia and fractional offsets use their canonical zone.
+ */
+const TIMEZONE_OPTIONS = Object.freeze([
+  { value: 'Etc/GMT+12', label: 'GMT-12', offset: -720 },
+  { value: 'Etc/GMT+11', label: 'GMT-11', offset: -660 },
+  { value: 'Etc/GMT+10', label: 'GMT-10', offset: -600 },
+  { value: 'Pacific/Marquesas', label: 'GMT-9:30', offset: -570 },
+  { value: 'Etc/GMT+9', label: 'GMT-9', offset: -540 },
+  { value: 'Etc/GMT+8', label: 'GMT-8', offset: -480 },
+  { value: 'Etc/GMT+7', label: 'GMT-7', offset: -420 },
+  { value: 'Etc/GMT+6', label: 'GMT-6', offset: -360 },
+  { value: 'Etc/GMT+5', label: 'GMT-5', offset: -300 },
+  { value: 'Etc/GMT+4', label: 'GMT-4', offset: -240 },
+  { value: 'Etc/GMT+3', label: 'GMT-3', offset: -180 },
+  { value: 'Etc/GMT+2', label: 'GMT-2', offset: -120 },
+  { value: 'Etc/GMT+1', label: 'GMT-1', offset: -60 },
+  { value: 'UTC', label: 'GMT+0', offset: 0 },
+  { value: 'Etc/GMT-1', label: 'GMT+1', offset: 60 },
+  { value: 'Etc/GMT-2', label: 'GMT+2', offset: 120 },
+  { value: 'Etc/GMT-3', label: 'GMT+3', offset: 180 },
+  { value: 'Asia/Tehran', label: 'GMT+3:30', offset: 210 },
+  { value: 'Etc/GMT-4', label: 'GMT+4', offset: 240 },
+  { value: 'Asia/Kabul', label: 'GMT+4:30', offset: 270 },
+  { value: 'Etc/GMT-5', label: 'GMT+5', offset: 300 },
+  { value: 'Asia/Kolkata', label: 'GMT+5:30', offset: 330 },
+  { value: 'Asia/Kathmandu', label: 'GMT+5:45', offset: 345 },
+  { value: 'Etc/GMT-6', label: 'GMT+6', offset: 360 },
+  { value: 'Asia/Yangon', label: 'GMT+6:30', offset: 390 },
+  { value: 'Asia/Jakarta', label: 'GMT+7', offset: 420 },
+  { value: 'Asia/Makassar', label: 'GMT+8', offset: 480 },
+  { value: 'Australia/Eucla', label: 'GMT+8:45', offset: 525 },
+  { value: 'Asia/Jayapura', label: 'GMT+9', offset: 540 },
+  { value: 'Australia/Darwin', label: 'GMT+9:30', offset: 570 },
+  { value: 'Etc/GMT-10', label: 'GMT+10', offset: 600 },
+  { value: 'Etc/GMT-11', label: 'GMT+11', offset: 660 },
+  { value: 'Etc/GMT-12', label: 'GMT+12', offset: 720 },
+  { value: 'Etc/GMT-13', label: 'GMT+13', offset: 780 },
+  { value: 'Etc/GMT-14', label: 'GMT+14', offset: 840 },
+]);
+
+/** @param {number} offset minutes east of UTC @returns {string} e.g. "GMT+7" */
+function formatGmtOffset(offset) {
+  const sign = offset < 0 ? '-' : '+';
+  const abs = Math.abs(offset);
+  const hours = Math.floor(abs / 60);
+  const minutes = abs % 60;
+  return `GMT${sign}${hours}${minutes ? `:${String(minutes).padStart(2, '0')}` : ''}`;
+}
+
+/** @param {unknown} value @param {Date} [date] @returns {number} minutes east of UTC */
+function timezoneOffsetMinutes(value, date = new Date()) {
+  const zone = isValidTimezone(value) ? String(value).trim() : CONFIG.TIMEZONE;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      timeZoneName: 'longOffset',
+    }).formatToParts(date);
+    const name = parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
+    const match = /^GMT([+-])(\d{2}):(\d{2})$/.exec(name);
+    if (!match) return 0;
+    return (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3]));
+  } catch {
+    return 0;
+  }
+}
+
+/** @param {unknown} value @param {Date} [date] @returns {string} e.g. "GMT+7" */
+function timezoneOffsetLabel(value, date = new Date()) {
+  return formatGmtOffset(timezoneOffsetMinutes(value, date));
+}
+
+/** Maps a GMT label or IANA name to the option's stored zone, if recognised. */
+function timezoneFromLabel(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const match = /^(?:GMT|UTC)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i.exec(text);
+  if (match) {
+    const offset = (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3] ?? 0));
+    return TIMEZONE_OPTIONS.find((option) => option.offset === offset)?.value ?? null;
+  }
+  const label = text.toUpperCase().replace(/\s+/g, '');
+  return TIMEZONE_OPTIONS.find((option) => option.label.toUpperCase() === label)?.value ?? null;
+}
+
+/** @param {unknown} value @returns {string} the option value matching a zone's offset */
+function timezoneOptionValue(value) {
+  const zone = isValidTimezone(value) ? String(value).trim() : CONFIG.TIMEZONE;
+  if (TIMEZONE_OPTIONS.some((option) => option.value === zone)) return zone;
+  const offset = timezoneOffsetMinutes(zone);
+  return TIMEZONE_OPTIONS.find((option) => option.offset === offset)?.value ?? zone;
+}
+
 /** @param {unknown} value @returns {string} a valid IANA zone, Asia/Jakarta when unsure */
 function normalizeTimezone(value) {
-  return isValidTimezone(value) ? String(value).trim() : CONFIG.TIMEZONE;
+  const text = String(value ?? '').trim();
+  if (isValidTimezone(text)) return text;
+  return timezoneFromLabel(text) ?? CONFIG.TIMEZONE;
 }
 
 /** The zone the current page formats dates in. Admin sets it from trip_settings. */
@@ -737,9 +836,9 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'total', label: 'Total tagihan' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
-  { token: 'akun_bank', label: 'Daftar rekening terpilih: Bank Nomor a.n. Nama (1–2 bank)' },
-  { token: 'akun_bank_1', label: 'Rekening terpilih 1: Bank Nomor a.n. Nama' },
-  { token: 'akun_bank_2', label: 'Rekening terpilih 2: Bank Nomor a.n. Nama' },
+  { token: 'akun_bank', label: 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank' },
+  { token: 'akun_bank_1', label: 'Rekening terpilih 1' },
+  { token: 'akun_bank_2', label: 'Rekening terpilih 2' },
   { token: 'kurir', label: 'Kurir' },
   { token: 'resi', label: 'Nomor resi' },
   { token: 'link', label: 'Link tracking kurir' },
