@@ -9,7 +9,34 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-05
+
 ### Added
+
+- **Bank account holder names.** `bank_accounts.account_holder_name` is printed
+  after `a.n.` in the transfer details on checkout, in the order-confirmation
+  message and in the `{{akun_bank}}` template placeholders. Existing accounts
+  keep working with a null holder ("Nama nasabah belum diisi" in the admin
+  table) until an admin edits them; the panel requires a name on every new save.
+  Apply `supabase/migrations/0.19.0-bank-holder-courier-limits.sql`.
+
+- **Five bank accounts, ten couriers, protected in the database.** Triggers
+  refuse a sixth bank row and an eleventh courier with `22023` and a
+  `BANK_LIMIT_REACHED` / `COURIER_LIMIT_REACHED` hint, so a direct PostgREST
+  write hits the same wall as the panel. The Bank list refuses to delete a row
+  that is currently shown to buyers (`BANK_ACTIVE`); hide it first, then delete.
+
+- **Default checkout courier.** `trip_settings.default_courier` is edited on the
+  Kurir tab. Checkout preselects it, keeps the buyer's own choice through a
+  re-render, and falls back to `COURIER_DEFAULT` (GoSend) when the setting is
+  empty or missing. The column references `couriers(name)` with
+  `on update cascade on delete restrict`, so renaming a courier moves the
+  default and deleting the default row is refused.
+
+- **Copy transfer details at checkout.** Each selected bank account now has a
+  `Salin` button that copies the same `Bank nomor a.n. nama` line the buyer
+  needs, using the clipboard API with the old textarea fallback. The copied
+  text never enters the order payload.
 
 - **Configurable admin timezone.** `trip_settings.admin_timezone` (IANA name,
   default `Asia/Jakarta`) drives every date and `datetime-local` input in the
@@ -161,6 +188,10 @@ Versions track the build phases: the minor number moves when a phase lands, and
   shift the filter or 400 the request, and `* % _` are ILIKE wildcards.
 
 ### Changed
+
+- The Pesanan tab now loads 25 orders per page instead of 50. Both the page
+  size and the pending badge count stay server-side, so the first screen is
+  quicker on a phone without changing which order exists.
 
 - The storefront banner keeps the exact WIB closing date/time in `#trip-close`
   and now adds a WIB-calendar countdown in `#trip-countdown`. "Berakhir hari

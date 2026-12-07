@@ -45,6 +45,8 @@ const ApiService = (() => {
   // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier',
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme',
@@ -165,10 +167,16 @@ const ApiService = (() => {
    * @returns {Promise<object[]>}
    */
   const fetchBankAccounts = async () => {
-    const { data, error } = await getClient()
+    const read = (columns) => getClient()
       .from('bank_accounts')
-      .select('id, bank_name, account_number, selected_rank')
+      .select(columns)
       .order('selected_rank', { ascending: true });
+
+    let { data, error } = await read('id, bank_name, account_holder_name, account_number, selected_rank');
+    if (error && ['42703', 'PGRST204'].includes(String(error.code ?? ''))) {
+      // 0.18.0 without 0.19.0: the accounts still show, without a holder name.
+      ({ data, error } = await read('id, bank_name, account_number, selected_rank'));
+    }
     if (error) {
       console.warn('[ApiService] bank_accounts unavailable, continuing without bank info', error);
       return [];
@@ -761,18 +769,27 @@ const UI = (() => {
    */
   const fillCouriers = () => {
     if (!els.coCourier) return;
-    const list = Store.getState().couriers;
-    const previous = els.coCourier.value;
+    const state = Store.getState();
+    const list = state.couriers;
+    const saved = String(state.trip?.default_courier ?? '').trim();
+    const preferred = list.some((courier) => courier.value === saved)
+      ? saved
+      : (list.some((courier) => courier.value === COURIER_DEFAULT)
+        ? COURIER_DEFAULT
+        : String(list[0]?.value ?? ''));
+    const previous = els.coCourier.dataset.userChosen === '1' ? els.coCourier.value : '';
     els.coCourier.replaceChildren(
       ...list.map((courier) => {
         const option = document.createElement('option');
         option.value = courier.value;
         option.textContent = courier.label;
-        option.selected = courier.value === COURIER_DEFAULT;
+        option.selected = courier.value === preferred;
         return option;
       })
     );
-    if (list.some((courier) => courier.value === previous)) els.coCourier.value = previous;
+    if (previous && list.some((courier) => courier.value === previous)) {
+      els.coCourier.value = previous;
+    }
   };
 
   const buildCartLine = (line) => {
@@ -855,15 +872,32 @@ const UI = (() => {
     const list = (Array.isArray(accounts) ? accounts : [])
       .filter((bank) => Number(bank?.selected_rank) > 0)
       .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
-      .map(formatBankAccount)
-      .filter(Boolean);
+      .map((bank) => ({ bank, label: formatBankAccount(bank) }))
+      .filter((entry) => Boolean(entry.label));
 
     els.checkoutBanks.classList.toggle('hidden', list.length === 0);
     els.checkoutBankList.replaceChildren(
-      ...list.map((label) => {
+      ...list.map(({ label }) => {
         const item = document.createElement('li');
-        item.className = 'font-mono text-sm font-semibold text-slate-800';
-        item.textContent = label;
+        item.className = 'flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-inset ring-slate-200';
+
+        const text = document.createElement('span');
+        text.className = 'min-w-0 break-words font-mono text-sm font-semibold text-slate-800';
+        text.textContent = label;
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-ghost shrink-0 px-2 py-1 text-[11px]';
+        button.dataset.copyBank = label;
+        button.setAttribute('aria-label', `Salin rekening ${label}`);
+        const icon = document.createElement('i');
+        icon.className = 'fa-regular fa-copy mr-1';
+        icon.setAttribute('aria-hidden', 'true');
+        const buttonLabel = document.createElement('span');
+        buttonLabel.textContent = 'Salin';
+        button.append(icon, buttonLabel);
+
+        item.append(text, button);
         return item;
       })
     );
@@ -988,14 +1022,11 @@ const UI = (() => {
     if (icon) icon.className = 'fa-regular fa-copy';
   };
 
-  const copyOrderCode = async () => {
-    const code = (els.successCode?.textContent ?? '').trim();
-    if (!code || code === '—') return;
-
+  const writeClipboard = async (text) => {
     let copied = false;
     try {
       if (window.isSecureContext && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code);
+        await navigator.clipboard.writeText(text);
         copied = true;
       }
     } catch {
@@ -1006,7 +1037,7 @@ const UI = (() => {
       // Plain-http origins and older Safari lack the async clipboard; a
       // throwaway textarea plus execCommand is the last resort.
       const field = document.createElement('textarea');
-      field.value = code;
+      field.value = text;
       field.setAttribute('readonly', '');
       field.style.position = 'fixed';
       field.style.top = '-1000px';
@@ -1019,7 +1050,14 @@ const UI = (() => {
       }
       field.remove();
     }
+    return copied;
+  };
 
+  const copyOrderCode = async () => {
+    const code = (els.successCode?.textContent ?? '').trim();
+    if (!code || code === '—') return;
+
+    const copied = await writeClipboard(code);
     if (!copied) {
       showToast(`Tidak bisa menyalin otomatis. Salin manual: ${code}`, 'info');
       return;
@@ -1032,6 +1070,33 @@ const UI = (() => {
     window.clearTimeout(copyResetTimer);
     copyResetTimer = window.setTimeout(resetCopyButton, 2000);
     showToast('Kode pesanan disalin.', 'success');
+  };
+
+  const resetBankCopyButton = (button) => {
+    if (!button?.isConnected) return;
+    const label = button.querySelector('span');
+    const icon = button.querySelector('i');
+    if (label) label.textContent = 'Salin';
+    if (icon) icon.className = 'fa-regular fa-copy';
+  };
+
+  const copyBankDetail = async (button, text) => {
+    const value = String(text ?? '').trim();
+    if (!button || !value) return;
+
+    const copied = await writeClipboard(value);
+    if (!copied) {
+      showToast(`Tidak bisa menyalin otomatis. Salin manual: ${value}`, 'info');
+      return;
+    }
+
+    const label = button.querySelector('span');
+    const icon = button.querySelector('i');
+    if (label) label.textContent = 'Tersalin';
+    if (icon) icon.className = 'fa-solid fa-check';
+    window.clearTimeout(Number(button.dataset.resetTimer) || 0);
+    button.dataset.resetTimer = String(window.setTimeout(() => resetBankCopyButton(button), 2000));
+    showToast('Rekening disalin.', 'success');
   };
 
   const renderSuccess = (order, trip, bankAccounts = []) => {
@@ -1169,6 +1234,7 @@ const UI = (() => {
     renderTerms,
     renderSuccess,
     copyOrderCode,
+    copyBankDetail,
     showToast,
     openCart,
     closeCart,
@@ -1245,6 +1311,11 @@ const App = (() => {
       ApiService.fetchBankAccounts(),
     ]);
 
+    // The trip is set before the courier menu is filled: the admin's default
+    // courier lives on that row, so filling first would preselect the built-in.
+    const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
+    const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
+
     // The two lists are presentation only: a failed request keeps the built-in
     // menu rather than blocking the catalogue.
     Store.setState({
@@ -1253,12 +1324,10 @@ const App = (() => {
         : CATEGORIES,
       couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
       bankAccounts: banksResult.status === 'fulfilled' ? banksResult.value : [],
+      trip,
     });
     UI.renderCategories();
     UI.fillCouriers();
-
-    const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
-    const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
 
     // The footer and the terms are site copy, not catalogue data: paint them
     // even when the catalogue request failed.
@@ -1580,6 +1649,16 @@ const App = (() => {
         Store.setPaymentScheme(input.value);
         UI.renderCheckoutSummary(Store.getCartSummary());
       });
+    });
+
+    els.coCourier?.addEventListener('change', () => {
+      els.coCourier.dataset.userChosen = '1';
+    });
+
+    els.checkoutBankList?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-copy-bank]');
+      if (!button) return;
+      UI.copyBankDetail(button, button.dataset.copyBank);
     });
 
     els.cartStepCheckout?.addEventListener('submit', handleCheckoutSubmit);

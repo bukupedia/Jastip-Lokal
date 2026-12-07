@@ -31,6 +31,10 @@ const ORDER_STATUS_ORDER = Object.freeze([...ORDER_STATUS_FLOW, 'CANCELLED']);
 /** A finished order is read-only: its stock and payment trail must not be reopened by a stray click. */
 const ORDER_STATUS_TERMINAL = Object.freeze(['COMPLETED', 'CANCELLED']);
 
+/** Mirrors the database triggers in 0.19.0; the server is the real gate. */
+const BANK_ACCOUNT_LIMIT = 5;
+const COURIER_LIMIT = 10;
+
 /* ==========================================================================
  * 1. API (Supabase service)
  * ==========================================================================*/
@@ -94,17 +98,20 @@ const AdminApi = (() => {
   const TRIP_COLUMNS_NO_SCHEME = `${TRIP_COLUMNS_BASE}, footer_tagline`;
   const TRIP_COLUMNS_NO_TERMS = `${TRIP_COLUMNS_NO_SCHEME}, default_payment_scheme`;
   const TRIP_COLUMNS_NO_TIMEZONE = `${TRIP_COLUMNS_NO_TERMS}, terms_text`;
-  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_TIMEZONE}, admin_timezone`;
+  const TRIP_COLUMNS_NO_DEFAULT_COURIER = `${TRIP_COLUMNS_NO_TIMEZONE}, admin_timezone`;
+  const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_DEFAULT_COURIER}, default_courier`;
 
   /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
   let schemeSupported = false;
   let termsSupported = false;
   let timezoneSupported = false;
+  let defaultCourierSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
   const supportsTerms = () => termsSupported;
   const supportsTimezone = () => timezoneSupported;
+  const supportsDefaultCourier = () => defaultCourierSupported;
 
   /**
    * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
@@ -142,6 +149,46 @@ const AdminApi = (() => {
    * Reads the settings singleton. One unknown column name rejects the whole
    * select, so this walks back to the oldest list instead of blanking the tab.
    */
+  const TRIP_COLUMN_SETS = [
+    {
+      columns: TRIP_COLUMNS,
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true },
+    },
+    {
+      columns: TRIP_COLUMNS_NO_DEFAULT_COURIER,
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: false },
+      warning: 'trip_settings lacks default_courier — run supabase/migrations/0.19.0-bank-holder-courier-limits.sql',
+    },
+    {
+      columns: TRIP_COLUMNS_NO_TIMEZONE,
+      flags: { tagline: true, scheme: true, terms: true, timezone: false, defaultCourier: false },
+      warning: 'trip_settings lacks admin_timezone — run supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql',
+    },
+    {
+      columns: TRIP_COLUMNS_NO_TERMS,
+      flags: { tagline: true, scheme: true, terms: false, timezone: false, defaultCourier: false },
+      warning: 'trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql',
+    },
+    {
+      columns: TRIP_COLUMNS_NO_SCHEME,
+      flags: { tagline: true, scheme: false, terms: false, timezone: false, defaultCourier: false },
+      warning: 'trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql',
+    },
+    {
+      columns: TRIP_COLUMNS_BASE,
+      flags: { tagline: false, scheme: false, terms: false, timezone: false, defaultCourier: false },
+      warning: 'trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql',
+    },
+  ];
+
+  const applyTripCapabilities = (flags) => {
+    taglineSupported = flags.tagline;
+    schemeSupported = flags.scheme;
+    termsSupported = flags.terms;
+    timezoneSupported = flags.timezone;
+    defaultCourierSupported = flags.defaultCourier;
+  };
+
   const fetchTrip = async () => {
     const read = (columns) => getClient()
       .from('trip_settings')
@@ -149,45 +196,21 @@ const AdminApi = (() => {
       .eq('id', CONFIG.TRIP_SETTINGS_ID)
       .maybeSingle();
 
-    let { data, error } = await read(TRIP_COLUMNS);
-    // A network blip must not disable a field: only a schema error means the
-    // column is really absent.
-    if (!error) {
-      taglineSupported = true;
-      schemeSupported = true;
-      termsSupported = true;
-      timezoneSupported = true;
-    } else if (isMissingSchema(error)) {
-      timezoneSupported = false;
-      console.warn('[Admin] trip_settings lacks admin_timezone — run supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
-      ({ data, error } = await read(TRIP_COLUMNS_NO_TIMEZONE));
-      if (!error) {
-        taglineSupported = true;
-        schemeSupported = true;
-        termsSupported = true;
-      } else if (isMissingSchema(error)) {
-        termsSupported = false;
-        console.warn('[Admin] trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql');
-        ({ data, error } = await read(TRIP_COLUMNS_NO_TERMS));
-        if (!error) {
-          taglineSupported = true;
-          schemeSupported = true;
-        } else if (isMissingSchema(error)) {
-          schemeSupported = false;
-          console.warn('[Admin] trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql');
-          ({ data, error } = await read(TRIP_COLUMNS_NO_SCHEME));
-          if (!error) {
-            taglineSupported = true;
-          } else if (isMissingSchema(error)) {
-            taglineSupported = false;
-            console.warn('[Admin] trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql');
-            ({ data, error } = await read(TRIP_COLUMNS_BASE));
-          }
-        }
+    let error = null;
+    for (const set of TRIP_COLUMN_SETS) {
+      const result = await read(set.columns);
+      if (!result.error) {
+        applyTripCapabilities(set.flags);
+        return result.data ?? null;
       }
+      error = result.error;
+      // A network blip must not disable a field: only a schema error means the
+      // column is really absent.
+      if (!isMissingSchema(error)) break;
+      if (set.warning) console.warn(`[Admin] ${set.warning}`);
     }
     if (error) throw error;
-    return data ?? null;
+    return null;
   };
 
   /** Columns of the trip entity itself (0.11.0), not the trip_settings mirror. */
@@ -282,6 +305,16 @@ const AdminApi = (() => {
     return fetchTrip();
   };
 
+  /** Null means "use COURIER_DEFAULT" rather than "no courier". */
+  const saveDefaultCourier = async (name) => {
+    const { error } = await getClient()
+      .from('trip_settings')
+      .update({ default_courier: name || null })
+      .eq('id', CONFIG.TRIP_SETTINGS_ID);
+    if (error) throw error;
+    return fetchTrip();
+  };
+
   /**
    * Archives the active trip and opens a new one. Orders keep the trip they
    * were placed under. Product quotas are deliberately untouched.
@@ -362,7 +395,7 @@ const AdminApi = (() => {
   let tripAttribution = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
-  const ORDER_PAGE_SIZE = 50;
+  const ORDER_PAGE_SIZE = 25;
 
   /**
    * The sort menu. Every entry ends with an `id` tiebreak: without one, rows that
@@ -498,7 +531,11 @@ const AdminApi = (() => {
   };
 
   /* ------------------------------------------------------------ bank accounts */
-  const BANK_COLUMNS = 'id, bank_name, account_number, selected_rank, created_at';
+  const BANK_COLUMNS =
+    'id, bank_name, account_holder_name, account_number, selected_rank, created_at';
+  const BANK_COLUMNS_LEGACY = 'id, bank_name, account_number, selected_rank, created_at';
+  let bankHolderSupported = false;
+  const supportsBankHolder = () => bankHolderSupported;
 
   const sortBanks = (rows) => [...rows].sort((left, right) => {
     const leftRank = Number(left?.selected_rank);
@@ -511,10 +548,19 @@ const AdminApi = (() => {
   });
 
   const fetchBankAccounts = async () => {
-    const { data, error } = await getClient()
+    const read = (columns) => getClient()
       .from('bank_accounts')
-      .select(BANK_COLUMNS)
+      .select(columns)
       .order('created_at', { ascending: true });
+
+    let { data, error } = await read(BANK_COLUMNS);
+    if (error && isMissingSchema(error)) {
+      // 0.18.0 without 0.19.0: keep the list editable, with the holder field off.
+      bankHolderSupported = false;
+      ({ data, error } = await read(BANK_COLUMNS_LEGACY));
+    } else if (!error) {
+      bankHolderSupported = true;
+    }
     if (error) throw error;
     return sortBanks(Array.isArray(data) ? data : []);
   };
@@ -592,11 +638,11 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, saveSettings, fetchTrips, startTrip, isMissingSchema,
-    supportsTagline, supportsScheme, supportsTerms, supportsTimezone,
+    fetchTrip, saveTrip, saveSettings, saveDefaultCourier, fetchTrips, startTrip, isMissingSchema,
+    supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     fetchMessageTemplates, saveMessageTemplates,
-    fetchBankAccounts, createBankAccount, updateBankAccount, deleteBankAccount,
+    fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, createProduct, updateProduct, deleteProduct,
@@ -711,8 +757,10 @@ const AdminUI = (() => {
       'category-list', 'category-error', 'categories-count', 'categories-empty',
       'panel-kurir', 'courier-note', 'courier-form', 'courier-new', 'courier-add',
       'courier-list', 'courier-error', 'couriers-count', 'couriers-empty',
+      'courier-default', 'courier-default-note', 'courier-default-error', 'courier-limit-note',
       'panel-bank', 'bank-note', 'bank-form', 'bank-form-title', 'bank-cancel', 'bank-id',
-      'bank-name', 'bank-number', 'bank-error', 'bank-error-text', 'bank-submit',
+      'bank-name', 'bank-holder', 'bank-holder-note', 'bank-number', 'bank-limit-note',
+      'bank-error', 'bank-error-text', 'bank-submit',
       'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
       'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-note',
       'setting-tagline', 'setting-tagline-note',
@@ -829,6 +877,7 @@ const AdminUI = (() => {
     if (els.tripDefaultScheme) {
       els.tripDefaultScheme.value = normalizePaymentScheme(trip.default_payment_scheme);
     }
+    renderCourierDefaultOptions();
     els.tripOpen.checked = Boolean(trip.is_open);
     renderTripState(trip);
     syncCloseHint();
@@ -1333,6 +1382,46 @@ const AdminUI = (() => {
       : ORDER_FILTER_ALL;
   };
 
+  const showCourierDefaultError = (message) => {
+    const text = String(message ?? '').trim();
+    els.courierDefaultError?.classList.toggle('hidden', !text);
+    if (els.courierDefaultError) els.courierDefaultError.textContent = text;
+  };
+
+  /** The admin's saved courier, or the empty "bawaan" option. */
+  const renderCourierDefaultOptions = () => {
+    if (!els.courierDefault) return;
+    const list = courierList();
+    const saved = String(AdminStore.get().trip?.default_courier ?? '').trim();
+    const fallback = document.createElement('option');
+    fallback.value = '';
+    fallback.textContent = 'Otomatis (bawaan)';
+
+    const options = list.map((courier) => {
+      const option = document.createElement('option');
+      option.value = courier.value;
+      option.textContent = courier.label;
+      return option;
+    });
+    els.courierDefault.replaceChildren(fallback, ...options);
+    els.courierDefault.value = list.some((courier) => courier.value === saved) ? saved : '';
+    els.courierDefault.disabled = !AdminApi.supportsDefaultCourier() || list.length === 0;
+    els.courierDefault.classList.toggle('opacity-60', els.courierDefault.disabled);
+  };
+
+  const setCourierDefaultAvailable = (available) => {
+    if (els.courierDefaultNote) {
+      els.courierDefaultNote.textContent = available
+        ? ''
+        : 'Kolom ini belum ada di database. Jalankan supabase/migrations/0.19.0-bank-holder-courier-limits.sql.';
+      els.courierDefaultNote.classList.toggle('hidden', available);
+    }
+    if (els.courierDefault) {
+      els.courierDefault.disabled = !available || courierList().length === 0;
+      els.courierDefault.classList.toggle('opacity-60', els.courierDefault.disabled);
+    }
+  };
+
   /** Built once from AdminApi.ORDER_SORTS, so the menu and the query cannot drift. */
   const renderOrderSortOptions = () => {
     if (!els.ordersSort || els.ordersSort.dataset.ready === '1') return;
@@ -1423,7 +1512,7 @@ const AdminUI = (() => {
     const tripsById = new Map((meta.trips ?? []).map((trip) => [String(trip.id), trip]));
 
     const total = Math.max(0, Math.trunc(Number(meta.total) || 0));
-    const size = Math.max(1, Math.trunc(Number(AdminApi.ORDER_PAGE_SIZE) || 50));
+    const size = Math.max(1, Math.trunc(Number(AdminApi.ORDER_PAGE_SIZE) || 25));
     const pages = Math.max(1, Math.ceil(total / size));
     const page = Math.min(Math.max(1, Math.trunc(Number(meta.page) || 1)), pages);
     const filtering = (meta.status ?? ORDER_FILTER_ALL) !== ORDER_FILTER_ALL
@@ -1679,6 +1768,27 @@ const AdminUI = (() => {
     if (els.bankErrorText) els.bankErrorText.textContent = text;
   };
 
+  let bankRows = [];
+
+  const syncBankFormState = () => {
+    const available = AdminApi.supportsBanks();
+    const holderAvailable = AdminApi.supportsBankHolder();
+    const editing = Boolean(String(els.bankId?.value ?? '').trim());
+    const atLimit = bankRows.length >= BANK_ACCOUNT_LIMIT;
+    const blocked = !available || (atLimit && !editing);
+    [els.bankName, els.bankNumber, els.bankSubmit].forEach((node) => {
+      if (node) node.disabled = blocked;
+    });
+    if (els.bankHolder) els.bankHolder.disabled = blocked || !holderAvailable;
+    if (els.bankLimitNote) {
+      const show = available && atLimit && !editing;
+      els.bankLimitNote.textContent = show
+        ? `Maksimal ${BANK_ACCOUNT_LIMIT} rekening bank. Hapus salah satu dulu untuk menambah rekening baru.`
+        : '';
+      els.bankLimitNote.classList.toggle('hidden', !show);
+    }
+  };
+
   const setBankBusy = (busy) => {
     if (els.bankSubmit) {
       els.bankSubmit.disabled = busy;
@@ -1690,6 +1800,7 @@ const AdminUI = (() => {
         ? 'Menyimpan…'
         : (String(els.bankId?.value ?? '').trim() ? 'Simpan perubahan' : 'Tambah bank');
     }
+    if (!busy) syncBankFormState();
   };
 
   const renderBankForm = (bank) => {
@@ -1697,10 +1808,22 @@ const AdminUI = (() => {
     if (els.bankFormTitle) els.bankFormTitle.textContent = editing ? 'Ubah Bank' : 'Tambah Bank';
     if (els.bankId) els.bankId.value = editing ? String(bank.id) : '';
     if (els.bankName) els.bankName.value = editing ? String(bank.bank_name ?? '') : '';
+    if (els.bankHolder) els.bankHolder.value = editing ? String(bank.account_holder_name ?? '') : '';
     if (els.bankNumber) els.bankNumber.value = editing ? String(bank.account_number ?? '') : '';
     if (els.bankSubmitLabel) els.bankSubmitLabel.textContent = editing ? 'Simpan perubahan' : 'Tambah bank';
     els.bankCancel?.classList.toggle('hidden', !editing);
     showBankError('');
+    syncBankFormState();
+  };
+
+  const setBankHolderAvailable = (available) => {
+    if (els.bankHolderNote) {
+      els.bankHolderNote.textContent = available
+        ? ''
+        : 'Kolom nama nasabah belum ada. Jalankan supabase/migrations/0.19.0-bank-holder-courier-limits.sql; rekening tetap bisa diubah tanpa nama nasabah.';
+      els.bankHolderNote.classList.toggle('hidden', available);
+    }
+    syncBankFormState();
   };
 
   const setBankAvailable = (available) => {
@@ -1710,21 +1833,30 @@ const AdminUI = (() => {
         : 'Tabel rekening bank belum ada. Jalankan supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql, lalu muat ulang.';
       els.bankNote.classList.toggle('hidden', available);
     }
-    [els.bankName, els.bankNumber, els.bankSubmit].forEach((node) => {
-      if (node) node.disabled = !available;
+    if (available) {
+      renderBankList(bankRows);
+      return;
+    }
+    if (els.bankHolderNote) {
+      els.bankHolderNote.textContent = '';
+      els.bankHolderNote.classList.add('hidden');
+    }
+    [els.bankName, els.bankHolder, els.bankNumber, els.bankSubmit].forEach((node) => {
+      if (node) node.disabled = true;
     });
     els.banksBody?.querySelectorAll('input, button').forEach((node) => {
-      node.disabled = !available;
+      node.disabled = true;
     });
   };
 
   const renderBankList = (rows) => {
     if (!els.banksBody) return;
     const list = Array.isArray(rows) ? rows : [];
+    bankRows = list;
     const selected = list.filter((row) => Number(row?.selected_rank) > 0);
     if (els.banksCount) {
       els.banksCount.textContent = list.length
-        ? `${list.length} rekening · ${selected.length}/2 ditampilkan`
+        ? `${list.length}/${BANK_ACCOUNT_LIMIT} rekening · ${selected.length}/2 ditampilkan`
         : '';
     }
     els.banksEmpty?.classList.toggle('hidden', list.length > 0);
@@ -1743,7 +1875,12 @@ const AdminUI = (() => {
       const numberText = document.createElement('p');
       numberText.className = 'font-mono text-[11px] text-slate-500';
       numberText.textContent = String(bank.account_number ?? '');
-      name.append(nameText, numberText);
+      const holderText = document.createElement('p');
+      holderText.className = 'text-[11px] text-slate-500';
+      holderText.textContent = String(bank.account_holder_name ?? '').trim()
+        ? `a.n. ${String(bank.account_holder_name).trim()}`
+        : 'Nama nasabah belum diisi';
+      name.append(nameText, numberText, holderText);
 
       const selectedCell = document.createElement('td');
       selectedCell.className = 'px-3 py-3';
@@ -1753,7 +1890,8 @@ const AdminUI = (() => {
       checkbox.type = 'checkbox';
       checkbox.className = 'h-4 w-4 accent-brand-600';
       checkbox.dataset.bankSelect = '';
-      checkbox.checked = Number(bank.selected_rank) > 0;
+      const active = Number(bank.selected_rank) > 0;
+      checkbox.checked = active;
       checkbox.disabled = !AdminApi.supportsBanks();
       checkbox.setAttribute('aria-label', `Tampilkan ${String(bank.bank_name ?? 'bank')} ke pembeli`);
       const selectedText = document.createElement('span');
@@ -1774,7 +1912,12 @@ const AdminUI = (() => {
       remove.className = 'btn-danger px-3 py-1.5 text-xs';
       remove.dataset.bankAction = 'delete';
       remove.textContent = 'Hapus';
-      remove.disabled = !AdminApi.supportsBanks();
+      remove.disabled = !AdminApi.supportsBanks() || active;
+      remove.title = active ? 'Matikan ("Disembunyikan") dulu sebelum menghapus rekening ini.' : '';
+      remove.setAttribute(
+        'aria-label',
+        active ? 'Rekening aktif, matikan dulu sebelum menghapus' : 'Hapus rekening bank'
+      );
       actions.append(edit, remove);
 
       row.append(name, selectedCell, actions);
@@ -1782,6 +1925,7 @@ const AdminUI = (() => {
     });
 
     els.banksBody.replaceChildren(fragment);
+    syncBankFormState();
   };
 
   const setTemplatesAvailable = (available) => {
@@ -1807,18 +1951,63 @@ const AdminUI = (() => {
     empty: kind === 'categories' ? els.categoriesEmpty : els.couriersEmpty,
   });
 
-  const renderLookupList = (kind, rows) => {
+  const defaultCourierName = () => String(AdminStore.get().trip?.default_courier ?? '').trim();
+  const lookupAtLimit = (kind) => kind === 'couriers'
+    && (AdminStore.get().lookups?.couriers?.length ?? 0) >= COURIER_LIMIT;
+
+  const syncLookupControls = (kind, busy = false) => {
+    const { list, input, add } = lookupNodes(kind);
+    const taxonomy = AdminApi.supportsTaxonomy();
+    const atLimit = lookupAtLimit(kind);
+    if (input) input.disabled = busy || !taxonomy || atLimit;
+    if (add) add.disabled = busy || !taxonomy || atLimit;
+
+    const def = kind === 'couriers' ? defaultCourierName() : '';
+    list?.querySelectorAll('[data-lookup-name]').forEach((node) => {
+      node.disabled = busy || !taxonomy;
+    });
+    list?.querySelectorAll('[data-lookup-action]').forEach((node) => {
+      const row = node.closest('[data-lookup-id]');
+      const name = String(row?.querySelector('[data-lookup-name]')?.value ?? '').trim();
+      const isDefaultDelete = kind === 'couriers'
+        && node.dataset.lookupAction === 'delete'
+        && Boolean(def)
+        && name === def;
+      node.disabled = busy || !taxonomy || isDefaultDelete;
+      if (isDefaultDelete) {
+        node.title = 'Kurir default checkout. Pilih kurir lain sebagai default sebelum menghapus.';
+      } else {
+        node.removeAttribute('title');
+      }
+    });
+
+    if (kind === 'couriers' && els.courierLimitNote) {
+      const show = taxonomy && atLimit;
+      els.courierLimitNote.textContent = show
+        ? `Maksimal ${COURIER_LIMIT} kurir. Hapus salah satu dulu untuk menambah kurir baru.`
+        : '';
+      els.courierLimitNote.classList.toggle('hidden', !show);
+    }
+  };
+
+  /**
+   * @param {'categories'|'couriers'} kind
+   * @param {object[]} rows
+   * @param {{ defaultCourier?: string }} [options]
+   */
+  const renderLookupList = (kind, rows, options = {}) => {
     const { list, count, empty } = lookupNodes(kind);
     if (!list) return;
     const items = Array.isArray(rows) ? rows : [];
+    const def = kind === 'couriers' ? String(options.defaultCourier ?? '').trim() : '';
     // Same reason as the templates: a rename being typed must survive a repaint.
-    const stamp = `${kind}:${JSON.stringify(items)}`;
+    const stamp = `${kind}:${def}:${JSON.stringify(items)}`;
     if (list.dataset.stamp === stamp) return;
     list.dataset.stamp = stamp;
 
     if (count) {
       count.textContent = items.length
-        ? `${items.length} ${kind === 'categories' ? 'kategori' : 'kurir'}`
+        ? `${items.length}${kind === 'couriers' ? `/${COURIER_LIMIT}` : ''} ${kind === 'categories' ? 'kategori' : 'kurir'}`
         : '';
     }
     empty?.classList.toggle('hidden', items.length > 0);
@@ -1826,12 +2015,14 @@ const AdminUI = (() => {
     if (items.length === 0) {
       if (empty) {
         list.replaceChildren();
+        syncLookupControls(kind);
         return;
       }
       const placeholder = document.createElement('li');
       placeholder.className = 'py-2 text-xs text-slate-500';
       placeholder.textContent = 'Belum ada data.';
       list.replaceChildren(placeholder);
+      syncLookupControls(kind);
       return;
     }
 
@@ -1850,6 +2041,16 @@ const AdminUI = (() => {
       input.setAttribute('aria-label', `Nama ${kind === 'categories' ? 'kategori' : 'kurir'}`);
       input.dataset.lookupName = '';
 
+      const isDefault = kind === 'couriers' && Boolean(def)
+        && String(row?.name ?? '').trim() === def;
+      if (isDefault) {
+        const badge = document.createElement('span');
+        badge.className = 'shrink-0 rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-brand-700';
+        badge.textContent = 'Default';
+        badge.title = 'Kurir default checkout';
+        li.append(badge);
+      }
+
       const save = document.createElement('button');
       save.type = 'button';
       save.className = 'btn-ghost px-2 py-1 text-[11px]';
@@ -1867,6 +2068,7 @@ const AdminUI = (() => {
     });
 
     list.replaceChildren(fragment);
+    syncLookupControls(kind);
   };
 
   const showLookupError = (kind, message) => {
@@ -1877,12 +2079,7 @@ const AdminUI = (() => {
   };
 
   const setLookupBusy = (kind, busy) => {
-    const { list, input, add } = lookupNodes(kind);
-    if (input) input.disabled = busy;
-    if (add) add.disabled = busy;
-    list?.querySelectorAll('input, button').forEach((node) => {
-      node.disabled = busy;
-    });
+    syncLookupControls(kind, busy);
   };
 
   const setTaxonomyAvailable = (available) => {
@@ -1893,14 +2090,19 @@ const AdminUI = (() => {
         : 'Tabel kategori dan kurir belum ada. Jalankan supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql, lalu muat ulang.';
       note.classList.toggle('hidden', available);
     });
+    if (available) {
+      ['categories', 'couriers'].forEach((kind) => syncLookupControls(kind));
+      return;
+    }
     ['categories', 'couriers'].forEach((kind) => {
       const { input, add, list } = lookupNodes(kind);
-      if (input) input.disabled = !available;
-      if (add) add.disabled = !available;
+      if (input) input.disabled = true;
+      if (add) add.disabled = true;
       list?.querySelectorAll('input, button').forEach((node) => {
-        node.disabled = !available;
+        node.disabled = true;
       });
     });
+    if (els.courierLimitNote) els.courierLimitNote.classList.add('hidden');
   };
 
   /* ------------------------------------------------------- tracking dialog */
@@ -1975,6 +2177,7 @@ const AdminUI = (() => {
     setBankBusy,
     renderBankForm,
     setBankAvailable,
+    setBankHolderAvailable,
     renderBankList,
     renderLookupList,
     showLookupError,
@@ -1986,6 +2189,9 @@ const AdminUI = (() => {
     setTrackingBusy,
     showTrackingError,
     renderCourierFilterOptions,
+    renderCourierDefaultOptions,
+    setCourierDefaultAvailable,
+    showCourierDefaultError,
     renderOrderSortOptions,
     renderOrderFilterOptions,
     renderTripFilterOptions,
@@ -2009,7 +2215,10 @@ const AdminUI = (() => {
  * ==========================================================================*/
 const AdminApp = (() => {
   const { els } = AdminUI;
-  const busy = { login: false, trip: false, startTrip: false, settings: false, product: false, orders: false, bank: false };
+  const busy = {
+    login: false, trip: false, startTrip: false, settings: false,
+    product: false, orders: false, bank: false, defaultCourier: false,
+  };
   let authSubscription = null;
 
   /* ------------------------------------------------------------ rendering */
@@ -2018,6 +2227,10 @@ const AdminApp = (() => {
     AdminUI.setSessionEmail(state.session.user?.email);
     AdminUI.renderProducts(state.products);
     AdminUI.renderBankList(state.bankAccounts);
+    AdminUI.renderCourierDefaultOptions();
+    AdminUI.renderLookupList('couriers', state.lookups.couriers, {
+      defaultCourier: state.trip?.default_courier,
+    });
     AdminUI.renderOrders(state.orders, state.products, {
       total: state.ordersTotal,
       page: state.ordersQuery.page,
@@ -2064,6 +2277,9 @@ const AdminApp = (() => {
       return 'Fungsi database belum diperbarui. Jalankan ulang supabase/schema.sql di Supabase.';
     }
     if (error?.hint === 'BANK_NOT_FOUND') return 'Rekening bank sudah tidak ada. Muat ulang halaman.';
+    if (error?.hint === 'BANK_LIMIT_REACHED') return 'Maksimal 5 rekening bank. Hapus salah satu dulu.';
+    if (error?.hint === 'BANK_ACTIVE') return 'Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.';
+    if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
@@ -2120,6 +2336,8 @@ const AdminApp = (() => {
     AdminUI.setTermsAvailable(AdminApi.supportsTerms());
     AdminUI.setTimezoneAvailable(AdminApi.supportsTimezone());
     AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
+    AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
+    AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
 
@@ -2128,6 +2346,7 @@ const AdminApp = (() => {
     AdminUI.setTemplatesAvailable(features.templates);
     AdminUI.setTaxonomyAvailable(features.taxonomy);
     AdminUI.setBankAvailable(features.banks);
+    if (features.banks) AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
     AdminUI.renderBankList(bankAccounts);
 
     if (features.templates) {
@@ -2540,6 +2759,39 @@ const AdminApp = (() => {
     }
   };
 
+  /* --------------------------------------------------- default courier */
+  const handleDefaultCourierChange = async () => {
+    if (!AdminApi.supportsDefaultCourier() || busy.defaultCourier) return;
+    const select = els.courierDefault;
+    const value = String(select?.value ?? '').trim();
+    const previous = String(AdminStore.get().trip?.default_courier ?? '').trim();
+    if (value === previous) return;
+
+    busy.defaultCourier = true;
+    AdminUI.showCourierDefaultError('');
+    if (select) select.disabled = true;
+
+    try {
+      const saved = await AdminApi.saveDefaultCourier(value || null);
+      AdminStore.set({ trip: saved });
+      AdminUI.fillTripForm(saved);
+      AdminUI.renderCourierDefaultOptions();
+      AdminUI.showToast(
+        value ? `Kurir default checkout: ${value}.` : 'Kurir default checkout mengikuti bawaan.',
+        'success'
+      );
+    } catch (error) {
+      console.error('[Admin] saveDefaultCourier failed', error);
+      AdminUI.showCourierDefaultError(error?.code === '23503'
+        ? 'Kurir itu belum ada di tabel kurir. Tambahkan dulu di tab Kurir, lalu pilih lagi.'
+        : mapDbError(error));
+      AdminUI.renderCourierDefaultOptions();
+    } finally {
+      busy.defaultCourier = false;
+      AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
+    }
+  };
+
   /* ------------------------------------------------------- new trip (0.11.0) */
   const armStartTrip = () => {
     const button = els.tripStartSubmit;
@@ -2948,6 +3200,7 @@ const AdminApp = (() => {
     try {
       const rows = await AdminApi.fetchBankAccounts();
       AdminStore.set({ bankAccounts: rows });
+      AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
       AdminUI.renderBankList(rows);
     } catch (error) {
       console.error('[Admin] fetchBankAccounts failed', error);
@@ -2957,14 +3210,26 @@ const AdminApp = (() => {
 
   const readBankForm = () => {
     const name = String(els.bankName?.value ?? '').trim();
+    const holder = String(els.bankHolder?.value ?? '').trim();
     const number = String(els.bankNumber?.value ?? '').trim();
+    const holderRequired = AdminApi.supportsBankHolder();
     if (name.length < 1 || name.length > 60) {
       return { ok: false, message: 'Nama bank harus 1-60 karakter.', focus: els.bankName };
+    }
+    if (holderRequired && (holder.length < 1 || holder.length > 80)) {
+      return { ok: false, message: 'Nama nasabah harus 1-80 karakter.', focus: els.bankHolder };
     }
     if (number.length < 4 || number.length > 40) {
       return { ok: false, message: 'Nomor rekening harus 4-40 karakter.', focus: els.bankNumber };
     }
-    return { ok: true, patch: { bank_name: name, account_number: number } };
+    return {
+      ok: true,
+      patch: {
+        bank_name: name,
+        account_number: number,
+        ...(holderRequired ? { account_holder_name: holder } : {}),
+      },
+    };
   };
 
   const handleBankSubmit = async (event) => {
@@ -2979,6 +3244,10 @@ const AdminApp = (() => {
     }
 
     const id = String(els.bankId?.value ?? '').trim();
+    if (!id && AdminStore.get().bankAccounts.length >= BANK_ACCOUNT_LIMIT) {
+      AdminUI.showBankError(`Maksimal ${BANK_ACCOUNT_LIMIT} rekening bank. Hapus salah satu dulu.`);
+      return;
+    }
     busy.bank = true;
     AdminUI.setBankBusy(true);
     AdminUI.showBankError('');
@@ -3035,6 +3304,11 @@ const AdminApp = (() => {
   };
 
   const deleteBank = async (bankId, button) => {
+    const bank = AdminStore.get().bankAccounts.find((item) => item.id === bankId);
+    if (Number(bank?.selected_rank) > 0) {
+      AdminUI.showBankError('Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.');
+      return;
+    }
     if (button?.disabled) return;
     if (button) {
       button.disabled = true;
@@ -3112,7 +3386,10 @@ const AdminApp = (() => {
 
     AdminStore.set({ lookups: next });
     AdminUI.renderLookupList('categories', next.categories);
-    AdminUI.renderLookupList('couriers', next.couriers);
+    AdminUI.renderLookupList('couriers', next.couriers, {
+      defaultCourier: AdminStore.get().trip?.default_courier,
+    });
+    AdminUI.renderCourierDefaultOptions();
     AdminUI.renderCategoryOptions();
     AdminUI.renderCourierFilterOptions();
   };
@@ -3124,6 +3401,10 @@ const AdminApp = (() => {
     const name = String(input?.value ?? '').trim();
     if (name.length < 1 || name.length > 40) {
       AdminUI.showLookupError(kind, `Nama ${lookupLabel(kind).toLowerCase()} harus 1-40 karakter.`);
+      return;
+    }
+    if (kind === 'couriers' && AdminStore.get().lookups.couriers.length >= COURIER_LIMIT) {
+      AdminUI.showLookupError(kind, `Maksimal ${COURIER_LIMIT} kurir. Hapus salah satu dulu.`);
       return;
     }
 
@@ -3152,12 +3433,22 @@ const AdminApp = (() => {
       AdminUI.showLookupError(kind, `Nama ${lookupLabel(kind).toLowerCase()} harus 1-40 karakter.`);
       return;
     }
+    const previous = AdminStore.get().lookups[kind]
+      .find((entry) => String(entry.id) === String(id))?.name ?? '';
+    const wasDefault = kind === 'couriers'
+      && Boolean(AdminStore.get().trip?.default_courier)
+      && String(previous).trim() === String(AdminStore.get().trip?.default_courier).trim();
 
     AdminUI.showLookupError(kind, '');
     AdminUI.setLookupBusy(kind, true);
     try {
-      // The foreign key is ON UPDATE CASCADE, so products and old orders follow.
+      // The foreign key is ON UPDATE CASCADE, so products, old orders and the
+      // default-courier setting follow.
       await AdminApi.renameLookupRow(kind, id, name);
+      if (wasDefault) {
+        const trip = AdminStore.get().trip;
+        AdminStore.set({ trip: { ...trip, default_courier: name } });
+      }
       await refreshLookups();
       AdminUI.showToast(`${lookupLabel(kind)} diubah menjadi "${name}".`, 'success');
     } catch (error) {
@@ -3173,6 +3464,19 @@ const AdminApp = (() => {
   const deleteLookup = async (kind, row, button) => {
     const id = row?.dataset.lookupId ?? '';
     if (!id) return;
+    const entry = AdminStore.get().lookups[kind]
+      .find((item) => String(item.id) === String(id));
+    const entryName = String(entry?.name ?? '').trim();
+    const isDefaultCourier = kind === 'couriers'
+      && Boolean(AdminStore.get().trip?.default_courier)
+      && entryName === String(AdminStore.get().trip?.default_courier).trim();
+    if (isDefaultCourier) {
+      AdminUI.showLookupError(
+        kind,
+        'Kurir ini adalah default checkout. Pilih kurir lain sebagai default sebelum menghapusnya.'
+      );
+      return;
+    }
     if (button?.dataset.armed !== '1') {
       if (!button) return;
       button.dataset.armed = '1';
@@ -3195,7 +3499,9 @@ const AdminApp = (() => {
     } catch (error) {
       console.error('[Admin] deleteLookupRow failed', error);
       AdminUI.showLookupError(kind, error?.code === '23503'
-        ? `${lookupLabel(kind)} ini masih dipakai. Ganti dulu data yang memakainya.`
+        ? (kind === 'couriers'
+          ? 'Kurir ini masih dipakai di pesanan atau menjadi default checkout. Pilih default lain dan ganti data yang memakainya.'
+          : `${lookupLabel(kind)} ini masih dipakai. Ganti dulu data yang memakainya.`)
         : mapDbError(error));
     } finally {
       AdminUI.setLookupBusy(kind, false);
@@ -3287,6 +3593,7 @@ const AdminApp = (() => {
 
     els.tripForm?.addEventListener('submit', handleTripSubmit);
     els.settingsForm?.addEventListener('submit', handleSettingsSubmit);
+    els.courierDefault?.addEventListener('change', handleDefaultCourierChange);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.productForm?.addEventListener('submit', handleProductSubmit);
     els.productCancel?.addEventListener('click', cancelEditProduct);

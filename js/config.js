@@ -698,12 +698,16 @@ function statusHint(status, scheme) {
 
 /* ---------------------------------------------------------------- messages */
 
-/** @param {object|null|undefined} account @returns {string} "BCA 1234567890" */
+/** @param {object|null|undefined} account @returns {string} "BRI 01234567890 a.n. Budi Sudarsono" */
 function formatBankAccount(account) {
   const bank = String(account?.bank_name ?? '').trim();
   const number = String(account?.account_number ?? '').trim();
-  if (!bank && !number) return '';
-  return [bank, number].filter(Boolean).join(' ');
+  const holder = String(account?.account_holder_name ?? '').trim();
+  if (!bank && !number && !holder) return '';
+  return [
+    [bank, number].filter(Boolean).join(' '),
+    holder ? `a.n. ${holder}` : '',
+  ].filter(Boolean).join(' ');
 }
 
 /**
@@ -733,9 +737,9 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'total', label: 'Total tagihan' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
-  { token: 'akun_bank', label: 'Daftar rekening bank terpilih (1–2 bank)' },
-  { token: 'akun_bank_1', label: 'Rekening bank terpilih 1' },
-  { token: 'akun_bank_2', label: 'Rekening bank terpilih 2' },
+  { token: 'akun_bank', label: 'Daftar rekening terpilih: Bank Nomor a.n. Nama (1–2 bank)' },
+  { token: 'akun_bank_1', label: 'Rekening terpilih 1: Bank Nomor a.n. Nama' },
+  { token: 'akun_bank_2', label: 'Rekening terpilih 2: Bank Nomor a.n. Nama' },
   { token: 'kurir', label: 'Kurir' },
   { token: 'resi', label: 'Nomor resi' },
   { token: 'link', label: 'Link tracking kurir' },

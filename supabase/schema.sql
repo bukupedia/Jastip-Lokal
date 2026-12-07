@@ -284,20 +284,50 @@ create table if not exists public.couriers (
   constraint couriers_name_len_chk check (length(btrim(name)) between 1 and 40)
 );
 
+-- 0.19.0: the admin chooses the courier checkout starts with. The foreign key
+-- is what stops the default being deleted; a rename cascades into this column.
+alter table public.trip_settings
+  add column if not exists default_courier text;
+alter table public.trip_settings
+  drop constraint if exists trip_settings_default_courier_fk;
+alter table public.trip_settings
+  add constraint trip_settings_default_courier_fk
+  foreign key (default_courier) references public.couriers (name)
+  on update cascade on delete restrict;
+alter table public.trip_settings
+  drop constraint if exists trip_settings_default_courier_len_chk;
+alter table public.trip_settings
+  add constraint trip_settings_default_courier_len_chk
+  check (default_courier is null or length(btrim(default_courier)) between 2 and 60);
+comment on column public.trip_settings.default_courier is
+  'Optional courier preselected at checkout. Null means the built-in COURIER_DEFAULT.';
+
 -- 0.18.0: transfer accounts. `selected_rank` is null for a bank the admin keeps
 -- but does not show; 1 and 2 are the two buyers may transfer to. The partial
 -- unique index is the database half of "at most two selected", so a direct
 -- write cannot create a third.
 create table if not exists public.bank_accounts (
-  id             uuid        primary key default gen_random_uuid(),
-  bank_name      text        not null,
-  account_number text        not null,
-  selected_rank  smallint,
-  created_at     timestamptz not null default now(),
+  id                  uuid        primary key default gen_random_uuid(),
+  bank_name           text        not null,
+  account_holder_name text,
+  account_number      text        not null,
+  selected_rank       smallint,
+  created_at          timestamptz not null default now(),
   constraint bank_accounts_name_len_chk check (length(btrim(bank_name)) between 1 and 60),
+  constraint bank_accounts_holder_len_chk check (
+    account_holder_name is null or length(btrim(account_holder_name)) between 1 and 80
+  ),
   constraint bank_accounts_number_len_chk check (length(btrim(account_number)) between 4 and 40),
   constraint bank_accounts_rank_chk check (selected_rank is null or selected_rank in (1, 2))
 );
+alter table public.bank_accounts
+  add column if not exists account_holder_name text;
+alter table public.bank_accounts
+  drop constraint if exists bank_accounts_holder_len_chk;
+alter table public.bank_accounts
+  add constraint bank_accounts_holder_len_chk check (
+    account_holder_name is null or length(btrim(account_holder_name)) between 1 and 80
+  );
 
 create unique index if not exists bank_accounts_selected_rank_idx
   on public.bank_accounts (selected_rank)
@@ -311,6 +341,71 @@ comment on table public.bank_accounts is
   'Admin-managed transfer accounts. selected_rank 1/2 marks the at-most-two accounts shown to buyers.';
 comment on column public.bank_accounts.selected_rank is
   '1 or 2 for a selected account; null when the account is kept but hidden. A partial unique index enforces the maximum of two.';
+
+-- 0.19.0: the count guards are triggers, not policies, so they also cover a
+-- direct PostgREST write by an admin. The advisory lock serialises two
+-- concurrent inserts, which a plain count-then-insert would let through.
+create or replace function public.enforce_bank_account_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  perform pg_advisory_xact_lock(hashtext('jastip.bank_accounts.max_five'));
+  if (select count(*) from public.bank_accounts) >= 5 then
+    raise exception 'Maksimal 5 rekening bank. Hapus salah satu dulu.'
+      using errcode = '22023', hint = 'BANK_LIMIT_REACHED';
+  end if;
+  return new;
+end;
+$fn$;
+
+drop trigger if exists bank_accounts_max_five_trg on public.bank_accounts;
+create trigger bank_accounts_max_five_trg
+  before insert on public.bank_accounts
+  for each row execute function public.enforce_bank_account_limit();
+
+create or replace function public.guard_bank_account_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  if old.selected_rank is not null then
+    raise exception 'Rekening yang sedang ditampilkan tidak bisa dihapus. Matikan dulu.'
+      using errcode = '22023', hint = 'BANK_ACTIVE';
+  end if;
+  return old;
+end;
+$fn$;
+
+drop trigger if exists bank_accounts_no_delete_active_trg on public.bank_accounts;
+create trigger bank_accounts_no_delete_active_trg
+  before delete on public.bank_accounts
+  for each row execute function public.guard_bank_account_delete();
+
+create or replace function public.enforce_courier_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  perform pg_advisory_xact_lock(hashtext('jastip.couriers.max_ten'));
+  if (select count(*) from public.couriers) >= 10 then
+    raise exception 'Maksimal 10 kurir. Hapus salah satu dulu.'
+      using errcode = '22023', hint = 'COURIER_LIMIT_REACHED';
+  end if;
+  return new;
+end;
+$fn$;
+
+drop trigger if exists couriers_max_ten_trg on public.couriers;
+create trigger couriers_max_ten_trg
+  before insert on public.couriers
+  for each row execute function public.enforce_courier_limit();
 
 -- The four categories and six couriers the frontend shipped before 0.15.0.
 insert into public.categories (name) values

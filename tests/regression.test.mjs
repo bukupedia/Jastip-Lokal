@@ -70,6 +70,7 @@ const schemaSrc = read('supabase/schema.sql');
 const migration016 = read('supabase/migrations/0.16.0-forward-only-status.sql');
 const migration017 = read('supabase/migrations/0.17.0-terms-consent.sql');
 const migration018 = read('supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
+const migration019 = read('supabase/migrations/0.19.0-bank-holder-courier-limits.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -717,7 +718,9 @@ check('the order list pages instead of silently truncating', () => {
   assert.ok(!/\.limit\(\s*200\s*\)/.test(adminSrc), 'the 200-row cap hid every order after the 200th');
   assert.ok(/\.range\(from, to\)/.test(adminSrc), 'paging must come from range(), not a bigger limit');
   assert.ok(/count: 'exact'/.test(adminSrc), 'without a count the panel cannot say how many there are');
+  assert.match(adminSrc, /const ORDER_PAGE_SIZE = 25;/, '25 rows is the page size');
   assert.ok(/ORDER_PAGE_SIZE/.test(adminSrc), 'the page size must be one constant, not a number in three places');
+  assert.match(adminSrc, /Number\(AdminApi\.ORDER_PAGE_SIZE\) \|\| 25/, 'the fallback matches the constant');
 });
 
 check('the pending badge counts the whole table, not the page on screen', () => {
@@ -1087,9 +1090,10 @@ check('the panel saves store-wide settings apart from the trip RPC', () => {
 
 check('the panel hides the field on a database without the column', () => {
   const fetchBlock = blockAt(adminSrc, 'const fetchTrip = async');
-  assert.match(fetchBlock, /if \(!error\) \{[\s\S]*?taglineSupported = true;/);
-  assert.match(fetchBlock, /else if \(isMissingSchema\(error\)\) \{/, 'only a schema error disables it');
-  assert.match(fetchBlock, /isMissingSchema\(error\)[\s\S]*TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
+  assert.match(fetchBlock, /if \(!result\.error\) \{[\s\S]*?applyTripCapabilities\(set\.flags\)/);
+  assert.match(fetchBlock, /if \(!isMissingSchema\(error\)\) break;/, 'only a schema error disables it');
+  assert.match(adminSrc, /TRIP_COLUMN_SETS[\s\S]*?TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
+  assert.match(fetchBlock, /set\.warning/, 'a missing column names the migration to run');
   assert.match(adminSrc, /setTaglineAvailable\(AdminApi\.supportsTagline\(\)\)/);
   assert.match(adminHtml, /id="setting-tagline"[^>]*maxlength="200"/);
   assert.match(adminHtml, /id="setting-tagline-note"/);
@@ -1149,22 +1153,22 @@ check('the panel disables the select when 0.14.0 is missing', () => {
   assert.match(adminSrc, /AdminUI\.setSchemeAvailable\(AdminApi\.supportsScheme\(\)\)/);
 });
 
-check('the panel reads the newest column list and walks back four times', () => {
-  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_TIMEZONE\}, admin_timezone`/,
-    'the newest list adds the timezone to the terms list');
+check('the panel reads the newest column list and walks back five times', () => {
+  assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_DEFAULT_COURIER\}, default_courier`/,
+    'the newest list adds the default courier');
+  assert.match(adminSrc, /const TRIP_COLUMNS_NO_DEFAULT_COURIER = `\$\{TRIP_COLUMNS_NO_TIMEZONE\}, admin_timezone`/,
+    'the next list keeps the timezone');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_TIMEZONE = `\$\{TRIP_COLUMNS_NO_TERMS\}, terms_text`/,
     'the next list keeps the terms');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_TERMS = `\$\{TRIP_COLUMNS_NO_SCHEME\}, default_payment_scheme`/,
     'the next list keeps the scheme');
   assert.match(adminSrc, /const TRIP_COLUMNS_NO_SCHEME = `\$\{TRIP_COLUMNS_BASE\}, footer_tagline`/,
     'the oldest list still carries the tagline');
-  assert.match(adminSrc, /read\(TRIP_COLUMNS_BASE\)/, 'oldest list still readable');
-  assert.match(adminSrc, /timezoneSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_TIMEZONE\)/,
-    'a missing timezone column demotes one step');
-  assert.match(adminSrc, /termsSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_TERMS\)/,
-    'a missing terms column demotes another step');
-  assert.match(adminSrc, /schemeSupported = false;[\s\S]{0,200}read\(TRIP_COLUMNS_NO_SCHEME\)/,
-    'a missing scheme column demotes one step further');
+  assert.match(adminSrc, /read\(set\.columns\)/, 'the loop reads each list in turn');
+  assert.match(adminSrc, /defaultCourier: false/, 'a missing default courier demotes one step');
+  assert.match(adminSrc, /timezone: false/, 'a missing timezone column demotes another step');
+  assert.match(adminSrc, /terms: false/, 'a missing terms column demotes another step');
+  assert.match(adminSrc, /scheme: false/, 'a missing scheme column demotes one step further');
 });
 
 check('the payment default is written on its own, apart from the trip RPC', () => {
@@ -1203,6 +1207,7 @@ check('the migration backfills with DP and is safe to re-run', () => {
 
 check('the storefront asks for the default alongside the other settings', () => {
   const sets = blockAt(appSrc, 'const TRIP_COLUMN_SETS');
+  assert.match(sets, /footer_tagline, default_payment_scheme, terms_text, default_courier/);
   assert.match(sets, /footer_tagline, default_payment_scheme, terms_text/);
   assert.match(sets, /footer_tagline, default_payment_scheme/);
   assert.match(sets, /'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp',/,
@@ -1243,11 +1248,13 @@ check('the courier menu is alphabetical', () => {
   assert.equal(values.join('|'), [...values].sort().join('|'), 'keep COURIERS sorted');
 });
 
-check('checkout preselects GoSend by name, not by position', () => {
+check('checkout preselects the admin default, falling back to GoSend by name', () => {
   assert.equal(COURIER_DEFAULT, 'GoSend');
-  assert.ok(COURIERS.some((courier) => courier.value === COURIER_DEFAULT), 'default must be selectable');
-  // fillCouriers() marks the option; the markup itself ships an empty select.
-  assert.match(appSrc, /option\.selected = courier\.value === COURIER_DEFAULT/);
+  assert.ok(COURIERS.some((courier) => courier.value === COURIER_DEFAULT), 'fallback must be selectable');
+  assert.match(appSrc, /const saved = String\(state\.trip\?\.default_courier \?\? ''\)\.trim\(\)/,
+    'the trip setting is the first choice');
+  assert.match(appSrc, /option\.selected = courier\.value === preferred/,
+    'fillCouriers() marks the option; the markup itself ships an empty select');
   const select = doc.getElementById('co-courier');
   assert.equal(select.options.length, 0, 'the list is built in JS, so index.html must stay empty');
 });
@@ -1524,9 +1531,8 @@ check('the admin can add, rename and delete without touching the catalogue by ha
   assert.match(adminSrc, /23505/, 'a duplicate name explains itself');
   assert.ok(adminDoc.getElementById('category-list') && adminDoc.getElementById('courier-list'));
   // Rendered through textContent/value only.
-  const list = blockAt(adminSrc, 'const renderLookupList = (kind, rows) => {');
-  assert.match(list, /input\.value = String\(row\?\.name \?\? ''\)/);
-  assert.ok(!/innerHTML/.test(list));
+  assert.match(adminSrc, /input\.value = String\(row\?\.name \?\? ''\)/);
+  assert.ok(!/\.innerHTML\s*=/.test(adminSrc));
 });
 
 check('an un-migrated database is told what to run, not left guessing', () => {
@@ -1806,6 +1812,149 @@ check('payment templates can name the transfer account', () => {
   for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
     const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
     assert.match(template.body, /\{\{akun_bank\}\}/, `${id} should tell the buyer where to transfer`);
+  }
+});
+
+/* ==========================================================================
+ * Bank holder, account/courier limits, and default courier (0.19.0)
+ * ==========================================================================*/
+section('bank holder and admin-owned limits');
+
+check('a holder name is printed after "a.n." and legacy rows still format', () => {
+  assert.equal(
+    formatBankAccount({ bank_name: 'BRI', account_number: '01234567890', account_holder_name: 'Budi Sudarsono' }),
+    'BRI 01234567890 a.n. Budi Sudarsono'
+  );
+  assert.equal(formatBankAccount({ bank_name: 'BCA', account_number: '123' }), 'BCA 123');
+  assert.equal(formatBankAccount({ account_holder_name: 'Budi' }), 'a.n. Budi');
+  assert.equal(formatBankAccount({}), '');
+});
+
+check('the holder column is added safely to an existing bank table', () => {
+  for (const sql of [schemaSrc, migration019]) {
+    assert.match(sql, /account_holder_name\s+text/, 'the column exists');
+    assert.match(sql, /bank_accounts_holder_len_chk/, 'the length guard exists');
+    assert.match(sql, /between 1 and 80/, 'a holder name is 1-80 characters');
+  }
+  assert.match(schemaSrc, /alter table public\.bank_accounts[\s\S]{0,80}add column if not exists account_holder_name text/);
+  assert.match(migration019, /alter table public\.bank_accounts[\s\S]{0,80}add column if not exists account_holder_name text/);
+});
+
+check('five bank accounts is enforced by a trigger, not just the form', () => {
+  for (const sql of [schemaSrc, migration019]) {
+    assert.match(sql, /create or replace function public\.enforce_bank_account_limit\(\)/);
+    assert.match(sql, /count\(\*\) from public\.bank_accounts\) >= 5/);
+    assert.match(sql, /BANK_LIMIT_REACHED/);
+    assert.match(sql, /before insert on public\.bank_accounts/);
+    assert.match(sql, /pg_advisory_xact_lock/, 'two concurrent inserts cannot both land');
+  }
+  assert.match(adminSrc, /const BANK_ACCOUNT_LIMIT = 5;/);
+  assert.match(adminSrc, /bankAccounts\.length >= BANK_ACCOUNT_LIMIT/);
+  assert.match(adminSrc, /Maksimal \$\{BANK_ACCOUNT_LIMIT\} rekening bank/);
+  assert.match(adminHtml, /id="bank-limit-note"/);
+});
+
+check('a displayed bank must be hidden before it can be deleted', () => {
+  for (const sql of [schemaSrc, migration019]) {
+    assert.match(sql, /create or replace function public\.guard_bank_account_delete\(\)/);
+    assert.match(sql, /old\.selected_rank is not null/);
+    assert.match(sql, /BANK_ACTIVE/);
+    assert.match(sql, /before delete on public\.bank_accounts/);
+  }
+  assert.match(adminSrc, /remove\.disabled = !AdminApi\.supportsBanks\(\) \|\| active/);
+  assert.match(adminSrc, /Matikan \("Disembunyikan"\) dulu sebelum menghapus/);
+  assert.match(adminSrc, /const deleteBank = async[\s\S]{0,300}selected_rank\) > 0/, 'a stale click is refused too');
+});
+
+check('the Bank form collects the holder and sends it with the row', () => {
+  const bankDoc = new JSDOM(adminHtml).window.document;
+  assert.ok(bankDoc.getElementById('bank-holder'));
+  assert.ok(bankDoc.querySelector('#bank-form label[for="bank-holder"]'));
+  const formBlock = blockAt(adminSrc, 'const readBankForm = () =>');
+  assert.match(formBlock, /account_holder_name: holder/);
+  assert.match(formBlock, /Nama nasabah harus 1-80 karakter/);
+  assert.match(adminSrc, /id, bank_name, account_holder_name, account_number, selected_rank, created_at/);
+});
+
+check('a 0.18.0 database keeps the bank list and loses only the holder field', () => {
+  const adminForm = blockAt(adminSrc, 'const fetchBankAccounts = async');
+  assert.match(adminForm, /BANK_COLUMNS_LEGACY/);
+  assert.match(adminForm, /bankHolderSupported = false/);
+  assert.match(adminForm, /bankHolderSupported = true/);
+  assert.match(adminSrc, /const holderRequired = AdminApi\.supportsBankHolder\(\)/);
+  assert.match(adminSrc, /\.\.\.\(holderRequired \? \{ account_holder_name: holder \} : \{\}\)/,
+    'a legacy save must not send the missing column');
+  assert.ok(new JSDOM(adminHtml).window.document.getElementById('bank-holder-note'));
+
+  const storefrontRead = blockAt(appSrc, 'const fetchBankAccounts = async');
+  assert.match(storefrontRead, /account_holder_name, account_number/);
+  assert.match(storefrontRead, /read\('id, bank_name, account_number, selected_rank'\)/,
+    'the storefront falls back to the pre-0.19 columns');
+});
+
+check('ten couriers is a trigger and the UI stops adding at the limit', () => {
+  for (const sql of [schemaSrc, migration019]) {
+    assert.match(sql, /create or replace function public\.enforce_courier_limit\(\)/);
+    assert.match(sql, /count\(\*\) from public\.couriers\) >= 10/);
+    assert.match(sql, /COURIER_LIMIT_REACHED/);
+    assert.match(sql, /before insert on public\.couriers/);
+  }
+  assert.match(adminSrc, /const COURIER_LIMIT = 10;/);
+  assert.match(adminSrc, /lookups\.couriers\.length >= COURIER_LIMIT/);
+  assert.match(adminSrc, /input\.disabled = busy \|\| !taxonomy \|\| atLimit/);
+  assert.ok(new JSDOM(adminHtml).window.document.getElementById('courier-limit-note'));
+});
+
+check('the default courier is a settings column with cascading foreign keys', () => {
+  for (const sql of [schemaSrc, migration019]) {
+    assert.match(sql, /add column if not exists default_courier text/);
+    assert.match(sql, /trip_settings_default_courier_fk/);
+    assert.match(sql, /foreign key \(default_courier\) references public\.couriers \(name\)/);
+    assert.match(sql, /on update cascade on delete restrict/);
+    assert.match(sql, /trip_settings_default_courier_len_chk/);
+  }
+});
+
+check('the admin selects the default courier and the default row cannot be deleted', () => {
+  const adminTabDoc = new JSDOM(adminHtml).window.document;
+  assert.ok(adminTabDoc.getElementById('courier-default'));
+  assert.ok(adminTabDoc.getElementById('courier-default-note'));
+  assert.match(adminSrc, /const saveDefaultCourier = async \(name\) =>/);
+  assert.match(adminSrc, /update\(\{ default_courier: name \|\| null \}\)/);
+  assert.match(adminSrc, /AdminApi\.supportsDefaultCourier\(\)/);
+  assert.match(adminSrc, /const renderCourierDefaultOptions = \(\) =>/);
+  assert.match(adminSrc, /badge\.textContent = 'Default'/);
+  assert.match(adminSrc, /Kurir default checkout\. Pilih kurir lain sebagai default sebelum menghapus/);
+  assert.match(adminSrc, /const isDefaultCourier = kind === 'couriers'/);
+  assert.match(adminSrc, /0\.19\.0-bank-holder-courier-limits\.sql/);
+});
+
+check('the storefront applies the admin default but keeps a buyer choice', () => {
+  assert.match(appSrc, /default_courier/);
+  assert.match(appSrc, /els\.coCourier\.dataset\.userChosen === '1'/);
+  assert.match(appSrc, /els\.coCourier\.dataset\.userChosen = '1'/);
+  assert.match(appSrc, /Store\.setState\(\{[\s\S]{0,600}trip,[\s\S]{0,200}\}\);\n    UI\.renderCategories\(\);\n    UI\.fillCouriers\(\)/,
+    'the trip must be in the store before the courier menu is filled');
+});
+
+check('checkout copies a selected bank account without changing the message payload', () => {
+  const bankDoc = new JSDOM(html).window.document;
+  assert.ok(bankDoc.getElementById('checkout-bank-list'));
+  assert.match(appSrc, /button\.dataset\.copyBank = label/);
+  assert.match(appSrc, /const copyBankDetail = async \(button, text\) =>/);
+  assert.match(appSrc, /UI\.copyBankDetail\(button, button\.dataset\.copyBank\)/);
+  assert.match(appSrc, /const writeClipboard = async \(text\) =>/);
+  assert.match(appSrc, /const copied = await writeClipboard\(code\)/, 'order-code copy uses the same helper');
+});
+
+check('payment placeholders name the holder formatting', () => {
+  const bankTokens = MESSAGE_TOKENS.filter((entry) => entry.token.startsWith('akun_bank'));
+  for (const entry of bankTokens) {
+    assert.match(entry.label, /a\.n\./, entry.token);
+  }
+  for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
+    const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
+    assert.match(template.body, /\{\{akun_bank\}\}/, `${id} must still name the account`);
   }
 });
 

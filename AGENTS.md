@@ -497,6 +497,36 @@ DB-level suites stay scratch, run by hand against a throwaway project: 23/23
 regression, 30/30 expiry, 40/40 `admin_role` (a non-admin sees no orders, cannot
 write, cannot self-promote, and `grant_admin`/`revoke_admin` round-trip).
 
+### Bank accounts and limits (0.19.0)
+
+`bank_accounts.account_holder_name` is nullable so 0.18.0 rows keep working, but
+the panel requires a trimmed 1-80 character name on every save. The storefront
+selects the holder first and retries the pre-0.19 column list on `42703`/
+`PGRST204`; the panel tracks `bankHolderSupported` the same way, disables the
+field with a note, and omits `account_holder_name` from the write. The holder is
+printed after `a.n.` in transfer information and the money templates.
+
+At most five bank accounts and ten couriers. `enforce_bank_account_limit()` and
+`enforce_courier_limit()` are `SECURITY DEFINER` triggers (advisory lock per
+table), so direct PostgREST writes hit the same `22023` plus
+`BANK_LIMIT_REACHED`/`COURIER_LIMIT_REACHED` hint as the panel. Deleting a bank
+with `selected_rank is not null` is refused with `BANK_ACTIVE`; hide it first.
+The panel additionally refuses at the limit, but the trigger is the authority.
+
+`trip_settings.default_courier` is the checkout preselect. It references
+`couriers(name)` `on update cascade on delete restrict`, so a rename follows and
+deleting the default is refused. `fillCouriers()` uses it until the buyer picks
+another; clearing it falls back to `COURIER_DEFAULT`. Saving a courier name that
+does not exist answers `23503` and the panel says to add it on the Kurir tab.
+
+The Pesanan tab loads 25 rows per page (`ORDER_PAGE_SIZE`). Keep the pending
+badge as a separate `head: true` count; never derive it from the loaded page.
+
+On 2026-12-05 the live staging project still answered `42703` for
+`trip_settings.default_courier` and `bank_accounts.account_holder_name`. The
+panel therefore showed the 0.19 notes and the storefront used the legacy bank
+read; apply the migration before calling the 0.19 columns verified in production.
+
 ### Deployment order
 
 Run these in order, and all of them are safe to re-run:
@@ -509,7 +539,8 @@ Run these in order, and all of them are safe to re-run:
    `0.15.0-disiapkan-tracking-templates-taxonomy.sql`,
    `0.15.1-tracking-url-scheme.sql`,
    `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`,
-   `0.18.0-admin-timezone-bank-accounts.sql`) — an existing project needs these
+   `0.18.0-admin-timezone-bank-accounts.sql`,
+   `0.19.0-bank-holder-courier-limits.sql`) — an existing project needs these
    even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
