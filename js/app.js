@@ -203,6 +203,7 @@ const Store = (() => {
     status: 'idle', // idle | loading | ready | error
     errorMessage: '',
     trip: null,
+    tripError: false,
     products: [],
     // Seeded from js/config.js so the first paint has a filter bar, replaced by
     // the database lists once load() returns.
@@ -225,13 +226,20 @@ const Store = (() => {
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((line) => line && typeof line.id === 'string' && line.id.length > 0)
-        .map((line) => ({
-          id: line.id,
-          qty: clampInt(line.qty, 1, CONFIG.MAX_QTY_PER_ITEM),
-          notes: cleanNotes(line.notes),
-        }));
+      const lines = new Map();
+      parsed.forEach((line) => {
+        if (!line || typeof line.id !== 'string' || line.id.length === 0) return;
+        const qty = clampInt(line.qty, 1, CONFIG.MAX_QTY_PER_ITEM);
+        const notes = cleanNotes(line.notes);
+        const existing = lines.get(line.id);
+        if (existing) {
+          existing.qty = Math.min(CONFIG.MAX_QTY_PER_ITEM, existing.qty + qty);
+          if (!existing.notes && notes) existing.notes = notes;
+        } else {
+          lines.set(line.id, { id: line.id, qty, notes });
+        }
+      });
+      return [...lines.values()];
     } catch (error) {
       return [];
     }
@@ -562,7 +570,7 @@ const UI = (() => {
     els.tripCountdown.textContent = trip?.close_date ? formatTripCountdown(trip.close_date) : '';
   };
 
-  const renderBanner = ({ status, trip, tripOpen }) => {
+  const renderBanner = ({ status, trip, tripOpen, tripError }) => {
     const isLoading = status === 'idle' || status === 'loading';
     els.bannerSkeleton?.classList.toggle('hidden', !isLoading);
     els.bannerContent?.classList.toggle('hidden', isLoading);
@@ -570,23 +578,33 @@ const UI = (() => {
 
     const open = tripOpen;
     const city = String(trip?.destination_city ?? '').trim();
+    const unavailable = Boolean(tripError);
 
-    els.tripCity.textContent = city || 'Lokasi belum diatur';
-    els.tripStatus.dataset.state = trip ? (open ? 'open' : 'closed') : 'unknown';
-    els.tripStatusText.textContent = trip ? (open ? 'PO Dibuka' : 'PO Ditutup') : 'Info belum tersedia';
+    els.tripCity.textContent = unavailable ? 'Info belum tersedia' : (city || 'Lokasi belum diatur');
+    els.tripStatus.dataset.state = unavailable || !trip ? 'unknown' : (open ? 'open' : 'closed');
+    els.tripStatusText.textContent = unavailable
+      ? 'Info belum tersedia'
+      : (trip ? (open ? 'PO Dibuka' : 'PO Ditutup') : 'Info belum tersedia');
 
-    els.tripClose.textContent = trip?.close_date ? formatDateTimeId(trip.close_date) : 'Belum ditentukan';
-    renderTripCountdown(trip);
-    els.tripArrival.textContent = String(trip?.arrival_estimate ?? '').trim() || 'Belum ditentukan';
+    els.tripClose.textContent = unavailable
+      ? 'Belum diketahui'
+      : (trip?.close_date ? formatDateTimeId(trip.close_date) : 'Belum ditentukan');
+    renderTripCountdown(unavailable ? null : trip);
+    els.tripArrival.textContent = unavailable
+      ? 'Belum diketahui'
+      : (String(trip?.arrival_estimate ?? '').trim() || 'Belum ditentukan');
 
     els.tripDp.textContent = `DP ${PAYMENT.DP_PERCENTAGE}% / Full Payment`;
 
-    const showNote = !trip || !open;
+    const showNote = unavailable || !trip || !open;
     els.tripNote.classList.toggle('hidden', !showNote);
     els.tripNote.classList.toggle('flex', showNote);
     if (showNote) {
-      const closedBy = tripClosedBy(trip);
-      if (closedBy === 'unknown') {
+      const closedBy = unavailable ? null : tripClosedBy(trip);
+      if (unavailable) {
+        els.tripNoteText.textContent =
+          'Informasi trip gagal dimuat. Katalog tetap bisa dilihat, tetapi pemesanan belum dibuka.';
+      } else if (closedBy === 'unknown') {
         els.tripNoteText.textContent =
           'Admin belum mengatur trip. Katalog tetap bisa dilihat, tetapi pemesanan belum dibuka.';
       } else if (closedBy === 'schedule') {
@@ -599,7 +617,9 @@ const UI = (() => {
       }
     }
 
-    if (city) document.title = `Jastip ${city} — Jastip Lokal Indonesia`;
+    document.title = city
+      ? `Jastip ${city} — Jastip Lokal Indonesia`
+      : 'Jastip Lokal Indonesia — Titip Beli dari Lokasi Tujuan';
   };
 
   /* -------------------------------------------------------------- category */
@@ -706,6 +726,10 @@ const UI = (() => {
     const isEmpty = !isLoading && !isError && products.length === 0;
 
     grid.setAttribute('aria-busy', String(isLoading));
+    // The markup ships the `hidden` attribute, so toggling the class alone
+    // never reveals these panels. Set the property as well.
+    els.errorState.hidden = !isError;
+    els.emptyState.hidden = !isEmpty;
     els.errorState.classList.toggle('hidden', !isError);
     els.emptyState.classList.toggle('hidden', !isEmpty);
 
@@ -872,6 +896,7 @@ const UI = (() => {
     const list = (Array.isArray(accounts) ? accounts : [])
       .filter((bank) => Number(bank?.selected_rank) > 0)
       .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
+      .slice(0, 2)
       .map((bank) => ({ bank, label: formatBankAccount(bank) }))
       .filter((entry) => Boolean(entry.label));
 
@@ -928,6 +953,7 @@ const UI = (() => {
 
   const showCheckoutError = (message) => {
     const text = String(message ?? '').trim();
+    if (els.checkoutError) els.checkoutError.hidden = !text;
     els.checkoutError?.classList.toggle('hidden', !text);
     if (els.checkoutErrorText) els.checkoutErrorText.textContent = text;
   };
@@ -936,6 +962,7 @@ const UI = (() => {
 
   const resetCheckoutForm = () => {
     els.cartStepCheckout?.reset();
+    if (els.coCourier) delete els.coCourier.dataset.userChosen;
     clearCheckoutError();
     setCheckoutPending(false);
   };
@@ -984,6 +1011,7 @@ const UI = (() => {
     const bankLabels = (Array.isArray(bankAccounts) ? bankAccounts : [])
       .filter((bank) => Number(bank?.selected_rank) > 0)
       .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
+      .slice(0, 2)
       .map(formatBankAccount)
       .filter(Boolean);
     const bankLines = bankLabels.length ? [`Transfer ke: ${bankLabels.join(' / ')}`] : [];
@@ -1110,7 +1138,7 @@ const UI = (() => {
     if (els.successRemaining) els.successRemaining.textContent = formatRupiah(order.remaining);
 
     const digits = normalizePhoneId(trip?.admin_whatsapp);
-    const canConfirm = digits.length >= 10;
+    const canConfirm = isValidWaNumber(trip?.admin_whatsapp);
 
     const windowMinutes = Math.trunc(Number(trip?.pending_dp_expiry_minutes) || 0);
     if (els.successDeadline) {
@@ -1128,7 +1156,7 @@ const UI = (() => {
         els.successWa.classList.remove('pointer-events-none', 'opacity-50');
         els.successWa.removeAttribute('aria-disabled');
       } else {
-        els.successWa.href = '#';
+        els.successWa.removeAttribute('href');
         els.successWa.classList.add('pointer-events-none', 'opacity-50');
         els.successWa.setAttribute('aria-disabled', 'true');
       }
@@ -1147,7 +1175,7 @@ const UI = (() => {
     const iconClass = TOAST_STYLES[variant] ?? TOAST_STYLES.info;
     const toast = document.createElement('div');
     toast.className =
-      'pointer-events-auto flex w-full max-w-sm translate-y-2 items-start gap-2.5 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-slate-700 opacity-0 shadow-lg ring-1 ring-slate-200 transition-all duration-300';
+      'flex w-full max-w-sm translate-y-2 items-start gap-2.5 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-slate-700 opacity-0 shadow-lg ring-1 ring-slate-200 transition-all duration-300';
 
     const icon = document.createElement('i');
     icon.className = `fa-solid ${iconClass} mt-0.5`;
@@ -1174,6 +1202,16 @@ const UI = (() => {
   /* ---------------------------------------------------------------- drawer */
   const isCartOpen = () => Boolean(els.cartDrawer) && !els.cartDrawer.hasAttribute('inert');
 
+  /** Keep the page behind the modal out of the tab order and the a11y tree. */
+  const setPageInert = (inert) => {
+    const keep = new Set([els.cartDrawer, els.cartBackdrop, els.termsDialog, els.toastRegion]);
+    [...document.body.children].forEach((node) => {
+      if (keep.has(node) || node.tagName === 'SCRIPT') return;
+      if (inert) node.setAttribute('inert', '');
+      else node.removeAttribute('inert');
+    });
+  };
+
   const openCart = () => {
     if (!els.cartDrawer || isCartOpen()) return;
     lastFocusedElement = document.activeElement;
@@ -1181,7 +1219,8 @@ const UI = (() => {
     els.cartDrawer.classList.remove('translate-x-full');
     els.cartDrawer.removeAttribute('inert');
     els.cartButton?.setAttribute('aria-expanded', 'true');
-    document.body.classList.add('overflow-hidden');
+    document.body.classList.add('overflow-hidden', 'cart-open');
+    setPageInert(true);
     window.setTimeout(() => els.cartDrawer.querySelector('[data-cart-close]')?.focus(), 50);
   };
 
@@ -1191,15 +1230,19 @@ const UI = (() => {
     els.cartDrawer.setAttribute('inert', '');
     els.cartBackdrop.classList.add('hidden');
     els.cartButton?.setAttribute('aria-expanded', 'false');
-    document.body.classList.remove('overflow-hidden');
+    document.body.classList.remove('overflow-hidden', 'cart-open');
+    setPageInert(false);
     if (lastFocusedElement instanceof HTMLElement) lastFocusedElement.focus();
   };
 
   const trapFocus = (event) => {
     if (event.key !== 'Tab' || !isCartOpen()) return;
-    const focusables = els.cartDrawer.querySelectorAll(
-      'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
+    // Hidden steps stay in the DOM, so the selector alone would include their
+    // controls and the trap would think a hidden button is the last stop.
+    const focusables = [...els.cartDrawer.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), ' +
+        'select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )].filter((node) => node.getClientRects().length > 0);
     if (focusables.length === 0) return;
 
     const first = focusables[0];
@@ -1251,7 +1294,7 @@ const App = (() => {
     const visible = Store.getVisibleProducts();
     const tripOpen = Store.isTripOpen();
     UI.syncCategories(state.category);
-    UI.renderBanner({ status: state.status, trip: state.trip, tripOpen });
+    UI.renderBanner({ status: state.status, trip: state.trip, tripOpen, tripError: state.tripError });
     UI.renderProducts({
       status: state.status,
       products: visible,
@@ -1314,6 +1357,7 @@ const App = (() => {
     // The trip is set before the courier menu is filled: the admin's default
     // courier lives on that row, so filling first would preselect the built-in.
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
+    const tripError = tripResult.status === 'rejected';
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
 
     // The two lists are presentation only: a failed request keeps the built-in
@@ -1325,6 +1369,7 @@ const App = (() => {
       couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
       bankAccounts: banksResult.status === 'fulfilled' ? banksResult.value : [],
       trip,
+      tripError,
     });
     UI.renderCategories();
     UI.fillCouriers();
@@ -1337,12 +1382,12 @@ const App = (() => {
     if (productsResult.status === 'rejected') {
       const message =
         productsResult.reason?.message ?? 'Katalog gagal dimuat. Periksa koneksi lalu coba lagi.';
-      Store.setState({ status: 'error', errorMessage: message, trip });
+      Store.setState({ status: 'error', errorMessage: message, trip, tripError });
       return;
     }
 
     Store.applyDefaultScheme(trip?.default_payment_scheme);
-    Store.setState({ status: 'ready', trip, products, errorMessage: '' });
+    Store.setState({ status: 'ready', trip, products, errorMessage: '', tripError });
     Store.pruneCart();
     armTripWatch();
 
@@ -1441,6 +1486,25 @@ const App = (() => {
     }
   };
 
+  /**
+   * The trip switch can be flipped or the schedule can pass while this tab is
+   * open. A server-side TRIP_CLOSED is the first news we get, so re-read the
+   * row before leaving a banner that still advertises an open PO.
+   */
+  const refreshTrip = async () => {
+    try {
+      const trip = await ApiService.fetchTripSettings();
+      Store.setState({ trip, tripError: false });
+      UI.fillCouriers();
+      renderFooterTagline(trip?.footer_tagline);
+      UI.renderTerms(trip?.terms_text);
+      Store.applyDefaultScheme(trip?.default_payment_scheme);
+      armTripWatch();
+    } catch (error) {
+      console.warn('[App] refreshTrip failed', error);
+    }
+  };
+
   const goToCheckout = () => {
     const summary = Store.getCartSummary();
     if (summary.lines.length === 0) return;
@@ -1532,8 +1596,11 @@ const App = (() => {
       await refreshProducts();
     } catch (error) {
       UI.showCheckoutError(mapOrderError(error));
-      if (['OUT_OF_STOCK', 'PRODUCT_NOT_FOUND', 'TRIP_CLOSED'].includes(String(error?.hint ?? ''))) {
+      const hint = String(error?.hint ?? '');
+      if (['OUT_OF_STOCK', 'PRODUCT_NOT_FOUND'].includes(hint)) {
         await refreshProducts();
+      } else if (['TRIP_CLOSED', 'TRIP_NOT_CONFIGURED'].includes(hint)) {
+        await Promise.all([refreshProducts(), refreshTrip()]);
       }
     } finally {
       isSubmitting = false;
@@ -1541,7 +1608,10 @@ const App = (() => {
     }
   };
 
+  let cancelPendingSearch = () => {};
+
   const resetFilters = () => {
+    cancelPendingSearch();
     Store.setCategory('all');
     Store.setSearch('');
     UI.syncSearch('');
@@ -1559,6 +1629,7 @@ const App = (() => {
 
     // search
     const applySearch = debounce((value) => Store.setSearch(value), CONFIG.SEARCH_DEBOUNCE_MS);
+    cancelPendingSearch = applySearch.cancel;
     els.searchInput?.addEventListener('input', (event) => {
       const value = event.target.value;
       els.searchClear?.classList.toggle('hidden', value.length === 0);
@@ -1567,12 +1638,14 @@ const App = (() => {
     els.searchInput?.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && els.searchInput.value) {
         event.preventDefault();
+        cancelPendingSearch();
         els.searchInput.value = '';
         els.searchClear?.classList.add('hidden');
         Store.setSearch('');
       }
     });
     els.searchClear?.addEventListener('click', () => {
+      cancelPendingSearch();
       els.searchInput.value = '';
       els.searchClear.classList.add('hidden');
       Store.setSearch('');
@@ -1605,7 +1678,9 @@ const App = (() => {
 
     // Terms: read first, then consent. "Saya sudah membaca" ticks the box so the
     // buyer does not have to hunt for it after closing the dialog.
-    els.termsOpen?.addEventListener('click', () => els.termsDialog?.showModal?.());
+    els.termsOpen?.addEventListener('click', () => {
+      if (els.termsDialog && !els.termsDialog.open) els.termsDialog.showModal?.();
+    });
     els.termsClose?.addEventListener('click', () => els.termsDialog?.close?.());
     els.termsAccept?.addEventListener('click', () => {
       if (els.coTerms) els.coTerms.checked = true;

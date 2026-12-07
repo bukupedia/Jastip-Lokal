@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce };`,
   configCtx
 );
 const {
@@ -62,7 +62,7 @@ const {
   isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
   timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
   timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
-  formatBankAccount, formatBankAccounts,
+  formatBankAccount, formatBankAccounts, debounce,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
@@ -346,6 +346,96 @@ check('the success actions are pinned, not buried', () => {
   assert.ok(footer.querySelector('#success-wa'), 'the WhatsApp link lives in the footer');
   assert.ok(footer.querySelector('#success-close'), 'the close button lives in the footer');
   assert.ok(/wa\.me/.test(appSrc), 'the WhatsApp deep link is built at runtime');
+});
+
+check('the empty and error panels can actually be revealed', () => {
+  // The markup ships the `hidden` attribute; toggling the class alone leaves
+  // the panel invisible. A search with no matches must show the reset card.
+  assert.match(appSrc, /els\.emptyState\.hidden = !isEmpty/);
+  assert.match(appSrc, /els\.errorState\.hidden = !isError/);
+});
+
+check('checkout validation errors are not hidden by the initial attribute', () => {
+  assert.match(appSrc, /els\.checkoutError\.hidden = !text/);
+});
+
+check('duplicate cart lines are merged before checkout', () => {
+  const readCartSrc = blockAt(appSrc, 'function readCart() {');
+  assert.ok(readCartSrc, 'readCart must exist');
+  const ctx = vm.createContext({
+    window: {
+      localStorage: {
+        getItem: () => JSON.stringify([
+          { id: 'a', qty: 2, notes: 'pedas' },
+          { id: 'a', qty: 3, notes: '' },
+          { id: 'b', qty: 0, notes: '   ' },
+        ]),
+      },
+    },
+    CONFIG: { CART_STORAGE_KEY: 'jastip.cart.v1', MAX_QTY_PER_ITEM: 99 },
+    clampInt: (value, min, max) => Math.min(Math.max(Math.trunc(Number(value)) || min, min), max),
+    cleanNotes: (value) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 200),
+  });
+  vm.runInContext(`${readCartSrc}; globalThis.__cart = readCart();`, ctx);
+  const cart = ctx.__cart;
+  assert.equal(cart.length, 2, 'one line per product');
+  assert.deepEqual({ ...cart[0] }, { id: 'a', qty: 5, notes: 'pedas' });
+  assert.deepEqual({ ...cart[1] }, { id: 'b', qty: 1, notes: '' });
+});
+
+check('the transfer list is capped at two accounts', () => {
+  assert.match(appSrc, /\.slice\(0, 2\)\s*\.map\(\(bank\) => \(\{ bank, label: formatBankAccount\(bank\) \}\)\)/);
+});
+
+check('the admin WhatsApp link needs a valid mobile number', () => {
+  assert.match(appSrc, /const canConfirm = isValidWaNumber\(trip\?\.admin_whatsapp\)/);
+  assert.match(read('js/cek.js'), /const canContact = isValidWaNumber\(order\?\.admin_whatsapp\)/);
+});
+
+check('clearing the search cannot be undone by the last keystroke', () => {
+  const timers = new Map();
+  let nextTimer = 0;
+  const ctx = vm.createContext({
+    window: {
+      setTimeout: (fn) => { nextTimer += 1; timers.set(nextTimer, fn); return nextTimer; },
+      clearTimeout: (id) => timers.delete(id),
+    },
+  });
+  vm.runInContext(`${configSrc}; globalThis.__debounce = debounce;`, ctx);
+  let value = '';
+  const queue = ctx.__debounce((nextValue) => { value = nextValue; }, 250);
+  queue('peuyeum');
+  queue.cancel();
+  [...timers.values()].forEach((fn) => fn());
+  assert.equal(value, '', 'a queued search must not overwrite the cleared state');
+  assert.match(appSrc, /cancelPendingSearch = applySearch\.cancel/);
+  assert.match(appSrc, /cancelPendingSearch\(\);[\s\S]{0,80}Store\.setSearch\(''\)/);
+});
+
+check('the drawer focus trap ignores hidden steps', () => {
+  assert.match(appSrc, /getClientRects\(\)\.length > 0/, 'hidden controls must not count as the last stop');
+  assert.match(appSrc, /textarea:not\(\[disabled\]\)/, 'the trap must include the address field');
+  assert.match(appSrc, /setPageInert\(true\)/, 'the page behind the modal must be inert');
+  assert.match(appSrc, /setPageInert\(false\)/, 'and restored on close');
+});
+
+check('toasts cannot intercept the cart action buttons', () => {
+  assert.doesNotMatch(appSrc, /pointer-events-auto/, 'a toast has no controls and must be click-through');
+  assert.match(html, /body\.cart-open #toast-region/, 'toasts move away from the drawer footer');
+});
+
+check('a server-side closed trip refreshes the banner before the next paint', () => {
+  assert.match(appSrc, /const refreshTrip = async \(\) =>/);
+  assert.match(appSrc, /TRIP_CLOSED[\s\S]{0,120}TRIP_NOT_CONFIGURED/);
+  assert.match(appSrc, /refreshProducts\(\), refreshTrip\(\)/);
+  assert.match(appSrc, /Informasi trip gagal dimuat/);
+  assert.match(appSrc, /tripError: state\.tripError/);
+});
+
+check('the lookup does not call an unpaid amount "Dibayar"', () => {
+  const src = read('js/cek.js');
+  assert.match(src, /status === 'PENDING_DP'[\s\S]{0,160}Tagihan DP/);
+  assert.match(src, /status === 'CANCELLED'[\s\S]{0,160}Nilai DP/);
 });
 
 /* ==========================================================================
@@ -757,6 +847,8 @@ check('the search box cannot break the PostgREST filter', () => {
   assert.equal(sanitizeFilterTerm('a'.repeat(200)).length, 60, 'a pasted wall of text is capped');
   assert.ok(adminSrc.includes("request.or(conditions.join(','))"), 'one or() of plain conditions');
   assert.ok(/sanitizeFilterTerm\(query\.search\)/.test(adminSrc), 'the term must pass through it');
+  assert.match(adminSrc, /queueOrderSearch\.cancel\(\)/,
+    'Enter/Reset must drop a queued keystroke before applying the new filter');
 });
 
 check('a phone typed as 08… still finds a 62… row', () => {
@@ -1007,7 +1099,7 @@ check('two trips to the same city are distinguishable', () => {
   const second = tripLabel({ city: 'Bandung', close_date: '2026-12-01T10:00:00Z' });
   assert.notEqual(first, second, 'same city, different trips, same label');
   assert.match(first, /^Bandung/);
-  assert.equal(tripLabel(null), 'Trip tanpa kota');
+  assert.equal(tripLabel(null), 'Trip tanpa lokasi');
 });
 
 check('the order list still renders without 0.11.0 or 0.15.0', () => {
@@ -1671,6 +1763,16 @@ check('Katalog is split into Kategori and Kurir, with a Setting tab', () => {
     assert.equal(formEl.closest('section'), listEl.closest('section'), 'form and list share a tab');
     assert.ok(formEl.compareDocumentPosition(listEl) & 4, 'the form comes before the list');
   }
+});
+
+check('trip location wording covers a city, an event and a store', () => {
+  const doc = new JSDOM(adminHtml).window.document;
+  for (const [labelFor, inputId] of [['trip-city', 'trip-city'], ['trip-start-city', 'trip-start-city']]) {
+    assert.equal(doc.querySelector(`label[for="${labelFor}"]`)?.textContent.trim(), 'Lokasi');
+    assert.equal(doc.getElementById(inputId)?.getAttribute('placeholder'), 'Nama Kota/Event/Nama Toko');
+  }
+  const paid = MESSAGE_TEMPLATES.find((template) => template.id === 'paid');
+  assert.match(paid.body, /Barang akan dibelikan saat admin tiba di lokasi tujuan\. Terima kasih!/);
 });
 
 check('WhatsApp admin and the footer tagline moved to Setting', () => {

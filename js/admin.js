@@ -3946,9 +3946,11 @@ const AdminApp = (() => {
     els.ordersSearch?.addEventListener('keydown', (event) => {
       if (event.key !== 'Enter') return;
       event.preventDefault();
+      queueOrderSearch.cancel();
       applyOrderFilters();
     });
     els.ordersSearchClear?.addEventListener('click', () => {
+      queueOrderSearch.cancel();
       if (els.ordersSearch) els.ordersSearch.value = '';
       if (els.ordersStatus) els.ordersStatus.value = 'ALL';
       if (els.ordersTrip) els.ordersTrip.value = 'ALL';

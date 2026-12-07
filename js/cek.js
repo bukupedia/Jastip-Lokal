@@ -223,7 +223,15 @@ const LookupUI = (() => {
     if (els.resultTotal) els.resultTotal.textContent = formatRupiah(order?.total_amount);
     if (els.resultPaid) els.resultPaid.textContent = formatRupiah(order?.dp_amount);
     if (els.resultPaidLabel) {
-      els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)';
+      // dp_amount is the amount due at checkout, not proof it was paid. Only
+      // call it "Dibayar" once the order has moved past the first payment.
+      if (status === 'PENDING_DP') {
+        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Tagihan penuh' : 'Tagihan DP';
+      } else if (status === 'CANCELLED') {
+        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Nilai pembayaran' : 'Nilai DP';
+      } else {
+        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)';
+      }
     }
     // A cancelled order owes nothing, and a settled one has nothing left to
     // pay: showing "Sisa Rp 19.000" next to a Dibatalkan badge reads as a bill.
@@ -241,13 +249,16 @@ const LookupUI = (() => {
     }
 
     const digits = normalizePhoneId(order?.admin_whatsapp);
+    const canContact = isValidWaNumber(order?.admin_whatsapp);
     if (els.resultWa) {
       // A class, not the attribute: `.btn-wa` sets display, which would beat
       // the attribute's UA rule.
-      els.resultWa.classList.toggle('hidden', !digits);
-      if (digits) {
+      els.resultWa.classList.toggle('hidden', !canContact);
+      if (canContact) {
         const message = `Halo admin, saya mau menanyakan pesanan ${code}.`;
         els.resultWa.href = `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+      } else {
+        els.resultWa.removeAttribute('href');
       }
     }
 

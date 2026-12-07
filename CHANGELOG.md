@@ -25,6 +25,25 @@ Versions track the build phases: the minor number moves when a phase lands, and
 - **Session changes cannot paint stale admin data.** In-flight reads stop
   applying once the session changes, and signing out clears bank rows, catalogue
   lists and template editors along with customer orders.
+- **Empty, error and checkout-validation panels can actually be seen.** The
+  markup ships the `hidden` attribute, so toggling only the class left a search
+  miss and a rejected checkout looking like a blank page; the renderer now sets
+  the property as well.
+- **Storefront state cannot contradict the server.** A rejected `TRIP_CLOSED` /
+  `TRIP_NOT_CONFIGURED` checkout re-reads the trip row before the banner can
+  keep advertising an open PO, a failed trip read says "Informasi trip gagal
+  dimuat" instead of "Admin belum mengatur trip", and clearing the search
+  cancels the pending debounce so the last keystroke cannot restore it.
+- **The cart drawer keeps its controls reachable.** Hidden checkout/cart steps
+  no longer count as focus-trap stops, the page behind the modal is `inert`,
+  duplicate lines restored from `localStorage` are merged, and toasts move to
+  the top while the drawer is open so they cannot cover "Buat Pesanan".
+- **Admin order search applies Enter and Reset immediately.** Both drop the
+  queued keystroke before re-querying, so a slow debounce cannot fire a second
+  request after the filter was already applied.
+- **The lookup page labels unpaid money honestly.** `dp_amount` is shown as
+  "Tagihan DP"/"Tagihan penuh" while `PENDING_DP`, and as "Nilai DP"/"Nilai
+  pembayaran" when cancelled, instead of claiming it was already paid.
 
 ## [0.19.1] — 2026-12-05
 

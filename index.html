@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#1d5352" />
-  <meta name="description" content="Jastip Lokal Indonesia — titip beli oleh-oleh, kuliner, fashion, dan kerajinan langsung dari lokasi tujuan. Cukup DP 50%." />
+  <meta name="description" content="Jastip Lokal Indonesia — titip beli oleh-oleh, kuliner, fashion, dan kerajinan langsung dari lokasi tujuan. Pilih DP 50% atau bayar lunas." />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: https:; connect-src 'self' https://*.supabase.co wss://*.supabase.co; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'" />
   <title>Jastip Lokal Indonesia — Titip Beli dari Lokasi Tujuan</title>
 
@@ -88,6 +88,10 @@
        the on-screen keyboard. dvh follows the visible viewport instead; the
        vh line is the fallback for browsers without dvh. */
     .cart-drawer { height: 100vh; height: 100dvh; }
+
+    /* Toasts sit over the drawer's action footer on a phone. Move them to the
+       top while the drawer is open so they never cover "Buat Pesanan". */
+    body.cart-open #toast-region { top: 4.5rem; bottom: auto; }
 
     /* The search field ships its own clear button. */
     input[type="search"]::-webkit-search-cancel-button,

@@ -573,11 +573,6 @@ function msUntilTripClose(trip, now = Date.now()) {
 }
 
 /**
- * Allows only http(s) image sources. Blocks javascript:, data:, and garbage.
- * @param {unknown} value
- * @returns {string} empty string when the URL is unusable
- */
-/**
  * One trip as one line of text. Two trips to the same city must stay
  * distinguishable, so the close date (or the start date when no deadline is
  * set) is part of the label.
@@ -585,7 +580,7 @@ function msUntilTripClose(trip, now = Date.now()) {
  * @returns {string} e.g. "Bandung · tutup 12 Des 2026"
  */
 function tripLabel(trip) {
-  const city = String(trip?.city ?? '').trim() || 'Trip tanpa kota';
+  const city = String(trip?.city ?? '').trim() || 'Trip tanpa lokasi';
   if (trip?.close_date) {
     const stamp = formatDateTimeId(trip.close_date, { withTime: false });
     return stamp === '—' ? city : `${city} · tutup ${stamp}`;
@@ -614,6 +609,11 @@ function quotaAvailableForCapacity(available, previousCapacity, nextCapacity) {
   return Math.max(0, left + (after - before));
 }
 
+/**
+ * Allows only http(s) image sources. Blocks javascript:, data:, and garbage.
+ * @param {unknown} value
+ * @returns {string} empty string when the URL is unusable
+ */
 function safeImageUrl(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
@@ -1166,8 +1166,14 @@ function pageBounds(page, pageSize) {
  */
 function debounce(fn, waitMs) {
   let timer = 0;
-  return (...args) => {
+  const wrapped = (...args) => {
     window.clearTimeout(timer);
     timer = window.setTimeout(() => fn(...args), waitMs);
   };
+  /** Drop a queued call, so a Clear/Escape cannot be undone by the last keystroke. */
+  wrapped.cancel = () => {
+    window.clearTimeout(timer);
+    timer = 0;
+  };
+  return wrapped;
 }
