@@ -351,6 +351,9 @@ const LookupApp = (() => {
         LookupUI.showError(NOT_FOUND);
         return;
       }
+      // The RPC carries the trip's display zone. Set it before the first date is
+      // formatted; an old function without the key falls back to WIB.
+      setDisplayTimezone(order?.admin_timezone);
       LookupUI.renderResult(order);
       rememberInUrl(String(order.order_code ?? code));
     } catch (error) {

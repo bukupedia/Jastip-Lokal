@@ -9,6 +9,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+### Changed
+
+- **The trip timezone now drives the storefront and the lookup page.**
+  `trip_settings.admin_timezone` is labelled `Zona waktu trip` and is read by
+  `app.js` and `cek.html` as well as the admin panel. The banner, countdown and
+  order timestamps show the trip's `WIB` / `WITA` / `WIT` zone, while
+  `close_date` stays a `timestamptz` and every availability check stays an
+  absolute instant. The relative-day helper now uses `zonedDayIndex()` in that
+  display zone, fixing the WITA early-morning case where it said "besok" on the
+  same local day.
+- **Order-code dates follow the active trip zone.** `submit_jastip_order()`
+  validates `admin_timezone` against `pg_timezone_names` and falls back to
+  `Asia/Jakarta`, so a WITA order after midnight no longer gets a WIB-dated
+  code. `lookup_order()` returns the display zone; an old function without it
+  leaves `cek.html` on WIB. Apply
+  `supabase/migrations/0.20.0-trip-timezone-display.sql`.
+
 ### Fixed
 
 - **Produk tab saves no longer fail silently.** `readProductForm()` validates

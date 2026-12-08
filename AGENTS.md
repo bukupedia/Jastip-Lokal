@@ -36,11 +36,13 @@ Tailwind and Font Awesome via CDN.
   Providers). Belt and braces: `is_admin()` is what authorises, not the role.
 - Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
   ever pointed at a side branch, deleting that branch takes the site down.
-- 0.18.0 is **not applied** to that project yet: an anon read of
-  `trip_settings.admin_timezone` answers `42703` and `bank_accounts` answers
-  `PGRST205`, so the live panel shows its migration notes and keeps WIB. Run
-  `supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql` before expecting
-  either feature to save.
+- 0.18.0 and 0.19.0 are applied on staging: the Setting tab loads
+  `admin_timezone`, and the Bank/Kurir tabs load their rows. `0.20.0` is the
+  next delta — it changes `lookup_order()` and the order-code date prefix — so
+  run `supabase/migrations/0.20.0-trip-timezone-display.sql` before expecting
+  the lookup page or order-code date to use a non-WIB trip zone. The storefront
+  itself already reads the existing `admin_timezone` column; until 0.20.0 it
+  falls back to WIB on the lookup page.
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -240,23 +242,28 @@ existing admin policy. Trip state (`destination_city`, `close_date`,
 trip RPC: a settings failure must not roll back a trip save, and
 `admin_save_trip()` already treats an absent key as "leave it alone".
 
-### The admin timezone is display state (0.18.0)
+### The trip timezone is display state (0.18.0/0.20.0)
 
-`trip_settings.admin_timezone` is an IANA name (`Asia/Jakarta` by default). The
-panel calls `setDisplayTimezone(trip.admin_timezone)` before its first paint, and
+`trip_settings.admin_timezone` is an IANA name (`Asia/Jakarta` by default). It is
+the active trip's display zone, not just an operator preference: the admin panel,
+storefront banner/countdown and `cek.html` all format dates in it. The stored
+`close_date` remains a `timestamptz` and every open/closed check stays absolute,
+so changing the setting changes the label, never the deadline.
+
 `formatDateTimeId()` / `toZonedDateTimeInput()` read the shared zone from
 `config.js`. `isValidTimezone()` guards the value: a typo in the column would
 otherwise make `Intl.DateTimeFormat` throw a `RangeError` and blank every date in
 the panel. `normalizeTimezone()` is the only fallback — invalid, blank or absent
-becomes `Asia/Jakarta`, never the browser's local zone.
+becomes `Asia/Jakarta`, never the browser's local zone. It also accepts the
+human abbreviations `WIB`/`WITA`/`WIT` and `GMT±…` strings.
 
-The Setting tab presents `TIMEZONE_OPTIONS` as GMT labels (`GMT+7` is
-`Asia/Jakarta`, `GMT+8` is `Asia/Makassar`, `GMT+9` is `Asia/Jayapura`). The
+The Setting tab presents `TIMEZONE_OPTIONS` with the local labels
+`WIB (GMT+7)`, `WITA (GMT+8)` and `WIT (GMT+9)` for `Asia/Jakarta`,
+`Asia/Makassar` and `Asia/Jayapura`; other entries keep their GMT label. The
 label is display only; the option value written to the column stays IANA, so
-existing rows and date formatting do not change. `normalizeTimezone()` also
-accepts `GMT±…` strings for safety. A stored zone outside the menu gets one
-legacy option (`GMT+1 (Europe/London)`) instead of being silently rewritten on
-the next save.
+existing rows and date formatting do not change. A stored zone outside the menu
+gets one legacy option (`GMT+1 (Europe/London)`) instead of being silently
+rewritten on the next save.
 
 The Trip form's `datetime-local` value is read and written in that zone too:
 `toZonedDateTimeInput()` for display and `fromZonedDateTimeInput()` for parsing,
@@ -265,9 +272,20 @@ not go back to `new Date(value).toISOString()`: that silently interprets the
 typed clock in the browser's zone, so an admin in WITA would save a close date
 one hour off from the one the banner shows.
 
-The storefront and `cek.html` stay on `CONFIG.TIMEZONE` (WIB) unless they call
-`setDisplayTimezone()`. The admin zone is an operator preference, not a change
-to the order or trip timestamp.
+`js/app.js` requests `admin_timezone` in the newest `TRIP_COLUMN_SETS` entry.
+If an older fallback list answered instead, `attachAdminTimezone()` asks for that
+one column alone; a missing column or network failure is non-fatal and leaves the
+page on WIB. `App.load()` and `refreshTrip()` call `setDisplayTimezone()` before
+`Store.setState()`, because that notification is what paints the banner.
+`cek.js` does the same with the `admin_timezone` field returned by
+`lookup_order()`. The order-code date prefix uses the same validated zone, with
+`Asia/Jakarta` as the fallback when the column is absent or the value is not in
+`pg_timezone_names`.
+
+This is still the singleton setting, not a per-trip snapshot: change it when you
+start a trip in another zone, and expect old order timestamps to be displayed in
+the current setting. A per-trip `trips.timezone` plus `orders.trip_timezone`
+snapshot is the follow-up if that historical distinction matters.
 
 ### Bank accounts are a public read model (0.18.0)
 
@@ -548,7 +566,8 @@ Run these in order, and all of them are safe to re-run:
    `0.15.1-tracking-url-scheme.sql`,
    `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`,
    `0.18.0-admin-timezone-bank-accounts.sql`,
-   `0.19.0-bank-holder-courier-limits.sql`) — an existing project needs these
+   `0.19.0-bank-holder-courier-limits.sql`,
+   `0.20.0-trip-timezone-display.sql`) — an existing project needs these
    even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
@@ -589,6 +608,13 @@ storefront's `fetchBankAccounts()` treats `PGRST205` as an empty list and hides
 until the SQL runs — the panel keeps WIB and the WhatsApp templates fall back to
 `rekening admin`. Apply the migration first if you want either feature on day
 one.
+
+0.20.0 is a function-only delta. A frontend-first deploy is safe: the storefront
+reads the existing `admin_timezone` column and shows the trip zone immediately;
+only `cek.html` and the order-code date need the new function bodies. Until the
+delta runs, `lookup_order()` returns no `admin_timezone` (the page falls back to
+WIB) and order codes keep the old WIB date prefix. Apply it before claiming the
+lookup page and order codes use the trip zone.
 
 0.13.0 degrades in three places instead of failing: the storefront tries the
 newest column list and falls back twice (the tagline, then the DP window), the
@@ -645,6 +671,10 @@ and idempotent re-runs of `schema.sql`.
 banks and selecting two through `admin_set_bank_selection()`, a third selection
 rejected with `22023`, and both `anon` and a non-admin `authenticated` seeing
 only the two ranked rows.
+
+0.20.0 was checked on PGlite too: `schema.sql` and the delta re-ran cleanly,
+`admin_timezone = 'Asia/Makassar'` produced a WITA-dated order code, and
+`lookup_order()` returned that zone alongside the existing payload.
 
 No local Postgres here, and no root to install one. `@electric-sql/pglite`
 (Postgres in WASM, `npm i` in a scratch dir, no root needed) runs the real files
@@ -738,15 +768,16 @@ no cron to drift, no stale flag to re-open by hand, and moving the date forward
 reopens the shop in one save. If a future feature needs the stored flag itself to
 flip, that belongs in a server-side sweep with a migration, not in the browser.
 
-The banner keeps both pieces of information. `#trip-close` is the exact WIB
-date/time from `formatDateTimeId()`; `#trip-countdown` is the relative label from
-`formatTripCountdown()`. The relative label compares **WIB calendar days**, not
-elapsed 24-hour windows: at 23.00 WIB on 6 Dec, a deadline of 10.00 WIB on 7 Dec
-is "Berakhir besok", even though it is only 11 hours away. Once the deadline is
-today or tomorrow the label also carries the finer `formatCountdown()` value
-("Berakhir besok · 11 jam lagi", "Berakhir hari ini · 3 jam 15 menit lagi").
-Comparing UTC days would be wrong too — at 00.30 WIB the UTC date is still the
-previous day.
+The banner keeps both pieces of information. `#trip-close` is the exact
+trip-zone date/time from `formatDateTimeId()`; `#trip-countdown` is the relative
+label from `formatTripCountdown()`. The relative label compares **trip calendar
+days**, not elapsed 24-hour windows: at 23.00 WITA on 6 Dec, a deadline of 10.00
+WITA on 7 Dec is "Berakhir besok", even though it is only 11 hours away. Once
+the deadline is today or tomorrow the label also carries the finer
+`formatCountdown()` value ("Berakhir besok · 11 jam lagi", "Berakhir hari ini ·
+3 jam 15 menit lagi"). `zonedDayIndex()` reads `getDisplayTimezone()`, so a
+WITA trip does not get a WIB day boundary. Comparing UTC days would be wrong too
+— at 00.30 WITA the UTC date is still the previous day.
 
 The window is watched, not just read at load. `App` arms a `setTimeout` for the
 exact deadline plus a 15 s interval and a `visibilitychange` re-check (background
@@ -785,7 +816,10 @@ every other RPC here.
 `admin_whatsapp` rides along in the same payload even though it is trip config,
 not order data. It is already public on the storefront, and carrying it here
 keeps the page to a single round trip instead of a lookup plus a settings read
-that can fail on its own.
+that can fail on its own. `admin_timezone` rides along for the same reason:
+`cek.js` calls `setDisplayTimezone(order.admin_timezone)` before rendering the
+timestamps. A pre-0.20.0 function returns no key, so the page falls back to WIB
+rather than throwing.
 
 There is no per-IP rate limit: PostgREST does not offer one, and Supabase's
 edge protection is not a substitute. The barrier is the factor pair — the code
@@ -877,7 +911,7 @@ orders tab shows a badge with the count of `PENDING_DP` orders.
 
 The **Katalog** tab is gone. Categories and couriers have one tab each, shaped
 like Produk (form card on top, list card below), and store-wide settings
-(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`, `Zona waktu admin`) live
+(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`, `Zona waktu trip`) live
 on **Setting**. **Bank** follows the same form-plus-list shape and is where the
 transfer accounts are managed. Trip-specific fields stay on **Trip**. The old
 Katalog markup and its `els` handles were removed; do not reintroduce a shared

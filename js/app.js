@@ -45,7 +45,7 @@ const ApiService = (() => {
   // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
-      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier',
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
@@ -56,6 +56,26 @@ const ApiService = (() => {
       'admin_whatsapp, pending_dp_expiry_minutes',
     'id, destination_city, is_open, close_date, arrival_estimate, admin_whatsapp',
   ];
+
+  /**
+   * A fallback list can predate `admin_timezone`. Ask for that one column alone
+   * so the banner still shows the trip's zone instead of falling back to WIB.
+   * Missing column/network is non-fatal: the display zone then stays WIB.
+   */
+  const attachAdminTimezone = async (trip) => {
+    if (!trip || Object.prototype.hasOwnProperty.call(trip, 'admin_timezone')) return trip;
+    try {
+      const { data, error } = await getClient()
+        .from('trip_settings')
+        .select('admin_timezone')
+        .eq('id', CONFIG.TRIP_SETTINGS_ID)
+        .maybeSingle();
+      if (error) return trip;
+      return { ...trip, admin_timezone: data?.admin_timezone ?? null };
+    } catch {
+      return trip;
+    }
+  };
 
   /**
    * @returns {Promise<object|null>} the singleton trip row, or null if unset
@@ -70,7 +90,7 @@ const ApiService = (() => {
         .eq('id', CONFIG.TRIP_SETTINGS_ID)
         .maybeSingle();
 
-      if (!result.error) return result.data ?? null;
+      if (!result.error) return attachAdminTimezone(result.data ?? null);
 
       error = result.error;
       if (!['42703', 'PGRST204'].includes(String(error.code ?? ''))) break;
@@ -1360,6 +1380,10 @@ const App = (() => {
     const tripError = tripResult.status === 'rejected';
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
 
+    // Set this before Store.setState() notifies the renderer: every date in the
+    // banner uses the shared formatter, and the close date is a trip-local clock.
+    setDisplayTimezone(trip?.admin_timezone);
+
     // The two lists are presentation only: a failed request keeps the built-in
     // menu rather than blocking the catalogue.
     Store.setState({
@@ -1494,6 +1518,7 @@ const App = (() => {
   const refreshTrip = async () => {
     try {
       const trip = await ApiService.fetchTripSettings();
+      setDisplayTimezone(trip?.admin_timezone);
       Store.setState({ trip, tripError: false });
       UI.fillCouriers();
       renderFooterTagline(trip?.footer_tagline);

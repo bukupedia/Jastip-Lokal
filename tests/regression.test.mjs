@@ -72,6 +72,7 @@ const migration016 = read('supabase/migrations/0.16.0-forward-only-status.sql');
 const migration017 = read('supabase/migrations/0.17.0-terms-consent.sql');
 const migration018 = read('supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
 const migration019 = read('supabase/migrations/0.19.0-bank-holder-courier-limits.sql');
+const migration020 = read('supabase/migrations/0.20.0-trip-timezone-display.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -657,13 +658,13 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.15.0 redefined lookup_order (tracking fields), so that delta — not the
-  // 0.10.0 one it supersedes — is what schema.sql has to agree with.
+  // 0.20.0 redefined lookup_order (display timezone), so that delta — not the
+  // 0.15.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql'),
+    migration020,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.15.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.20.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -1076,7 +1077,7 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: migration017,
+    submit_jastip_order: migration020,
     admin_save_trip: tripsMigration,
     admin_start_trip: read('supabase/migrations/0.12.0-trip-quotas.sql'),
   };
@@ -1899,10 +1900,10 @@ check('the order records consent without making it a server-side gate', () => {
   assert.doesNotMatch(fn, /terms[^\n]*raise exception/i, 'consent must not reject an order');
 });
 
-check('the 0.17.0 migration carries the same RPC as schema.sql', () => {
+check('the 0.20.0 migration carries the same RPC as schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
-  assert.ok(sqlBlock(migration017, marker), 'the migration must redefine the RPC');
-  assert.equal(sqlBlock(migration017, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+  assert.ok(sqlBlock(migration020, marker), 'the migration must redefine the RPC');
+  assert.equal(sqlBlock(migration020, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================
@@ -1923,11 +1924,20 @@ check('an unknown timezone falls back to Asia/Jakarta instead of throwing', () =
   assert.equal(normalizeTimezone('GMT-5'), 'Etc/GMT+5');
 });
 
+check('WIB, WITA and WIT resolve to their IANA zones', () => {
+  assert.equal(normalizeTimezone('WIB'), 'Asia/Jakarta');
+  assert.equal(normalizeTimezone('wita'), 'Asia/Makassar');
+  assert.equal(normalizeTimezone('WIT'), 'Asia/Jayapura');
+  assert.equal(normalizeTimezone('WIB (GMT+7)'), 'Asia/Jakarta');
+  assert.equal(normalizeTimezone('WITA (GMT+8)'), 'Asia/Makassar');
+  assert.equal(normalizeTimezone('WIT (GMT+9)'), 'Asia/Jayapura');
+});
+
 check('the GMT menu maps every label to a real zone with the same offset', () => {
   const byLabel = Object.fromEntries(TIMEZONE_OPTIONS.map((option) => [option.label, option.value]));
-  assert.equal(byLabel['GMT+7'], 'Asia/Jakarta');
-  assert.equal(byLabel['GMT+8'], 'Asia/Makassar');
-  assert.equal(byLabel['GMT+9'], 'Asia/Jayapura');
+  assert.equal(byLabel['WIB (GMT+7)'], 'Asia/Jakarta');
+  assert.equal(byLabel['WITA (GMT+8)'], 'Asia/Makassar');
+  assert.equal(byLabel['WIT (GMT+9)'], 'Asia/Jayapura');
   assert.equal(byLabel['GMT+5:30'], 'Asia/Kolkata');
   assert.equal(byLabel['GMT-5'], 'Etc/GMT+5');
   assert.equal(timezoneOffsetMinutes('Asia/Jakarta'), 420);
@@ -1937,6 +1947,21 @@ check('the GMT menu maps every label to a real zone with the same offset', () =>
   for (const option of TIMEZONE_OPTIONS) {
     assert.equal(timezoneOffsetMinutes(option.value), option.offset, option.label);
   }
+});
+
+check('the relative day follows the trip zone, not WIB', () => {
+  // 00.30 WITA and 01.30 WITA are the same local day; WIB has not crossed
+  // midnight yet, so the old jakartaDayIndex() called this "besok".
+  setDisplayTimezone('Asia/Makassar');
+  const now = Date.parse('2026-12-08T00:30:00+08:00');
+  const close = '2026-12-08T01:30:00+08:00';
+  assert.equal(formatRelativeDays(close, now), 'Berakhir hari ini');
+  assert.equal(formatTripCountdown(close, now), 'Berakhir hari ini · 1 jam lagi');
+  assert.match(formatDateTimeId(close), /01[.:]30 WITA/);
+
+  setDisplayTimezone('Asia/Jayapura');
+  assert.match(formatDateTimeId('2026-12-08T01:30:00+09:00'), /01[.:]30 WIT/);
+  setDisplayTimezone('Asia/Jakarta');
 });
 
 check('the display formatter follows the configured zone', () => {
@@ -1962,13 +1987,22 @@ check('a datetime-local value round-trips through the configured zone', () => {
   assert.equal(fromZonedDateTimeInput('', 'Asia/Jakarta'), null);
 });
 
+check('the Setting tab calls the zone a trip zone and explains its reach', () => {
+  const label = adminDoc.querySelector('label[for="setting-timezone"]');
+  assert.equal(label?.textContent.trim(), 'Zona waktu trip');
+  const help = label?.parentElement?.textContent ?? '';
+  assert.match(help, /banner toko/);
+  assert.match(help, /cek pesanan/);
+  assert.match(help, /Deadline tetap pada waktu yang sama/);
+});
+
 check('the panel stores and reads the timezone in the settings row', () => {
   const field = adminDoc.getElementById('setting-timezone');
   assert.ok(field, 'Setting tab needs a timezone field');
   assert.equal(field.tagName, 'SELECT');
   assert.equal(field.getAttribute('name'), 'admin_timezone');
   assert.equal(field.options[0].value, 'Asia/Jakarta');
-  assert.equal(field.options[0].textContent, 'GMT+7');
+  assert.equal(field.options[0].textContent, 'WIB (GMT+7)');
   assert.equal(adminDoc.getElementById('timezone-options'), null, 'the old datalist is gone');
   assert.match(adminSrc, /const renderTimezoneOptions = \(selectedZone = CONFIG\.TIMEZONE\)/);
   assert.match(adminSrc, /TIMEZONE_OPTIONS/);
@@ -1993,6 +2027,38 @@ check('the timezone column and its migration are idempotent', () => {
   assert.match(schemaSrc, /trip_settings_timezone_len_chk/);
   assert.match(migration018, /add column if not exists admin_timezone text not null default 'Asia\/Jakarta'/);
   assert.match(migration018, /trip_settings_timezone_len_chk/);
+  assert.match(migration020, /add column if not exists admin_timezone text not null default 'Asia\/Jakarta'/);
+  assert.match(migration020, /trip_settings_timezone_len_chk/);
+});
+
+check('the storefront asks for and applies the trip timezone', () => {
+  assert.match(appSrc, /default_courier, admin_timezone/,
+    'the newest trip select must request the zone');
+  assert.match(appSrc, /const attachAdminTimezone = async \(trip\)/,
+    'older column sets need the one-column fallback');
+  assert.match(appSrc, /setDisplayTimezone\(trip\?\.admin_timezone\)/,
+    'the banner and countdown must use the trip zone');
+  const zoneAt = appSrc.indexOf('setDisplayTimezone(trip?.admin_timezone)');
+  const renderAt = appSrc.indexOf('Store.setState({', zoneAt);
+  assert.ok(zoneAt >= 0 && renderAt > zoneAt,
+    'the zone must be set before the render notification');
+});
+
+check('the lookup page applies the zone returned by the RPC', () => {
+  assert.match(lookupFn, /'admin_timezone'/);
+  assert.match(lookupFn, /to_jsonb\(ts\) ->> 'admin_timezone'/,
+    'a pre-0.18 project must still run the lookup function');
+  assert.match(cekSrc, /setDisplayTimezone\(order\?\.admin_timezone\)/);
+  assert.match(cekSrc, /setDisplayTimezone\(order\?\.admin_timezone\);\s*LookupUI\.renderResult\(order\)/,
+    'the zone must be set before the timestamps are formatted');
+});
+
+check('the order-code date follows the active trip zone with a WIB fallback', () => {
+  const submit = sqlBlock(schemaSrc, 'create or replace function public.submit_jastip_order');
+  assert.match(submit, /v_order_tz/);
+  assert.match(submit, /pg_timezone_names/);
+  assert.match(submit, /to_char\(\(now\(\) at time zone v_order_tz\), 'YYMMDD'\)/);
+  assert.match(submit, /'Asia\/Jakarta'/);
 });
 
 /* ==========================================================================

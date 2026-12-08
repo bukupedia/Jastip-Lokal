@@ -3,7 +3,7 @@
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
  * COURIER_DEFAULT,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
- * formatRelativeDays, formatCountdown, formatTripCountdown,
+ * formatRelativeDays, formatCountdown, formatTripCountdown, zonedDayIndex,
  * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
  * timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
  * timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
@@ -223,10 +223,10 @@ const TIMEZONE_OPTIONS = Object.freeze([
   { value: 'Asia/Kathmandu', label: 'GMT+5:45', offset: 345 },
   { value: 'Etc/GMT-6', label: 'GMT+6', offset: 360 },
   { value: 'Asia/Yangon', label: 'GMT+6:30', offset: 390 },
-  { value: 'Asia/Jakarta', label: 'GMT+7', offset: 420 },
-  { value: 'Asia/Makassar', label: 'GMT+8', offset: 480 },
+  { value: 'Asia/Jakarta', label: 'WIB (GMT+7)', offset: 420 },
+  { value: 'Asia/Makassar', label: 'WITA (GMT+8)', offset: 480 },
   { value: 'Australia/Eucla', label: 'GMT+8:45', offset: 525 },
-  { value: 'Asia/Jayapura', label: 'GMT+9', offset: 540 },
+  { value: 'Asia/Jayapura', label: 'WIT (GMT+9)', offset: 540 },
   { value: 'Australia/Darwin', label: 'GMT+9:30', offset: 570 },
   { value: 'Etc/GMT-10', label: 'GMT+10', offset: 600 },
   { value: 'Etc/GMT-11', label: 'GMT+11', offset: 660 },
@@ -234,6 +234,12 @@ const TIMEZONE_OPTIONS = Object.freeze([
   { value: 'Etc/GMT-13', label: 'GMT+13', offset: 780 },
   { value: 'Etc/GMT-14', label: 'GMT+14', offset: 840 },
 ]);
+
+const TIMEZONE_ABBREVIATIONS = Object.freeze({
+  WIB: 'Asia/Jakarta',
+  WITA: 'Asia/Makassar',
+  WIT: 'Asia/Jayapura',
+});
 
 /** @param {number} offset minutes east of UTC @returns {string} e.g. "GMT+7" */
 function formatGmtOffset(offset) {
@@ -270,6 +276,8 @@ function timezoneOffsetLabel(value, date = new Date()) {
 function timezoneFromLabel(value) {
   const text = String(value ?? '').trim();
   if (!text) return null;
+  const abbreviation = /^(WIB|WITA|WIT)\b/i.exec(text);
+  if (abbreviation) return TIMEZONE_ABBREVIATIONS[abbreviation[1].toUpperCase()];
   const match = /^(?:GMT|UTC)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i.exec(text);
   if (match) {
     const offset = (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3] ?? 0));
@@ -440,23 +448,30 @@ function fromZonedDateTimeInput(value, timeZone = displayTimezone) {
   return new Date(actual).toISOString();
 }
 
-const jakartaDayFormatter = new Intl.DateTimeFormat('en-US', {
-  timeZone: CONFIG.TIMEZONE,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
+const dayIndexFormatters = new Map();
 
 /**
- * The calendar day number in WIB. Comparing these instead of elapsed
- * milliseconds is what makes "hari ini" and "besok" mean the day the buyer
- * sees in Jakarta, not a rolling 24-hour window.
+ * The calendar day number in the display timezone. Comparing these instead of
+ * elapsed milliseconds is what makes "hari ini" and "besok" mean the day the
+ * buyer sees in the trip's zone, not a rolling 24-hour window.
  * @param {number} timestamp epoch milliseconds
+ * @param {string} [timeZone] IANA zone; defaults to the page's display zone
  * @returns {number|null}
  */
-function jakartaDayIndex(timestamp) {
+function zonedDayIndex(timestamp, timeZone = displayTimezone) {
   if (!Number.isFinite(timestamp)) return null;
-  const parts = jakartaDayFormatter.formatToParts(new Date(timestamp));
+  const zone = normalizeTimezone(timeZone);
+  let formatter = dayIndexFormatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    dayIndexFormatters.set(zone, formatter);
+  }
+  const parts = formatter.formatToParts(new Date(timestamp));
   const part = (type) => Number(parts.find((item) => item.type === type)?.value);
   const year = part('year');
   const month = part('month');
@@ -466,8 +481,8 @@ function jakartaDayIndex(timestamp) {
 }
 
 /**
- * Human-friendly distance to a deadline in WIB calendar days:
- * "Berakhir hari ini", "Berakhir besok", or "Tersisa 3 hari".
+ * Human-friendly distance to a deadline in the display timezone's calendar
+ * days: "Berakhir hari ini", "Berakhir besok", or "Tersisa 3 hari".
  * @param {string|number|Date|null|undefined} value
  * @param {number} [now] epoch milliseconds, injectable for tests
  * @returns {string}
@@ -479,8 +494,8 @@ function formatRelativeDays(value, now = Date.now()) {
   if (!Number.isFinite(target) || !Number.isFinite(current)) return '';
   if (target <= current) return 'Sudah berakhir';
 
-  const targetDay = jakartaDayIndex(target);
-  const currentDay = jakartaDayIndex(current);
+  const targetDay = zonedDayIndex(target);
+  const currentDay = zonedDayIndex(current);
   if (targetDay === null || currentDay === null) return '';
 
   const days = targetDay - currentDay;

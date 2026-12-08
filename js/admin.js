@@ -1819,7 +1819,7 @@ const AdminUI = (() => {
 
   /* -------------------------------------------------------------- timezone */
   /**
-   * Rebuilds the GMT menu and keeps a stored zone outside the menu selectable,
+   * Rebuilds the timezone menu and keeps a stored zone outside it selectable,
    * so an older IANA value is never silently rewritten by a save.
    */
   const renderTimezoneOptions = (selectedZone = CONFIG.TIMEZONE) => {
@@ -2890,7 +2890,7 @@ const AdminApp = (() => {
       return { ok: false, message: 'Nomor WhatsApp admin tidak valid (contoh: 08123456789).', focus: els.settingWa };
     }
     if (AdminApi.supportsTimezone() && timezoneRaw && !isValidTimezone(timezoneRaw)) {
-      return { ok: false, message: 'Zona waktu tidak dikenal. Gunakan nama IANA, misalnya Asia/Jakarta.', focus: els.settingTimezone };
+      return { ok: false, message: 'Zona waktu tidak dikenal. Pilih zona dari daftar.', focus: els.settingTimezone };
     }
     if (AdminApi.supportsTagline() && tagline.length > 200) {
       return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.settingTagline };

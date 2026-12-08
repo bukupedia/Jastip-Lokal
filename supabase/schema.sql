@@ -212,7 +212,7 @@ alter table public.trip_settings
   check (length(btrim(admin_timezone)) between 1 and 64);
 
 comment on column public.trip_settings.admin_timezone is
-  'IANA timezone used by the admin panel for dates and datetime-local inputs. Defaults to Asia/Jakarta.';
+  'IANA timezone for the active trip: admin dates, storefront banner/countdown, and cek.html. Defaults to Asia/Jakarta; the stored close_date stays an absolute instant.';
 
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).
@@ -1061,6 +1061,7 @@ declare
   v_settings   public.trip_settings;
   v_trip_id    uuid;
   v_trip_city  text;
+  v_order_tz   text;
   v_scheme     text;
   v_pct        int;
   v_terms_ok   boolean := false;
@@ -1199,6 +1200,16 @@ begin
       using errcode = 'P0004', hint = 'TRIP_CLOSED';
   end if;
 
+  -- The date prefix is the trip's local date. to_jsonb() keeps this function
+  -- working on a project that has not added admin_timezone yet; an unknown or
+  -- blank zone falls back to WIB instead of failing checkout.
+  select coalesce(
+           (select name from pg_timezone_names
+             where name = nullif(to_jsonb(v_settings) ->> 'admin_timezone', '')),
+           'Asia/Jakarta'
+         )
+    into v_order_tz;
+
   -- ---- which trip is this? -------------------------------------------------
   -- Every order must belong to a trip: an unattributed order is exactly the
   -- problem this column exists to solve, so refuse rather than store null.
@@ -1265,7 +1276,7 @@ begin
   loop
     v_attempt := v_attempt + 1;
     v_order_code := 'JL'
-      || to_char((now() at time zone 'Asia/Jakarta'), 'YYMMDD')
+      || to_char((now() at time zone v_order_tz), 'YYMMDD')
       || '-'
       || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
 
@@ -2046,13 +2057,19 @@ begin
     ), '[]'::jsonb),
     -- The admin's number is already public on the storefront; carrying it here
     -- keeps the page to one round trip.
-    'admin_whatsapp', (select ts.admin_whatsapp from public.trip_settings ts where ts.id = 1)
+    'admin_whatsapp', (select ts.admin_whatsapp from public.trip_settings ts where ts.id = 1),
+    -- Display zone for the timestamps above. to_jsonb() tolerates a project
+    -- that has not added the column yet; the page then falls back to WIB.
+    'admin_timezone', (
+      select to_jsonb(ts) ->> 'admin_timezone'
+        from public.trip_settings ts where ts.id = 1
+    )
   );
 end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names and the admin contact only — never customer PII — or null when nothing matches. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;

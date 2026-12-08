@@ -26,9 +26,13 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.15.1-tracking-url-scheme.sql` (restricts tracking links to `http(s)`),
    `0.16.0-forward-only-status.sql` (keeps status moves forward-only),
    `0.17.0-terms-consent.sql` (adds `trip_settings.terms_text` and the
-   `orders.terms_accepted_at` / `terms_version` audit columns), and
+   `orders.terms_accepted_at` / `terms_version` audit columns),
    `0.18.0-admin-timezone-bank-accounts.sql` (adds
-   `trip_settings.admin_timezone` and the `bank_accounts` table).
+   `trip_settings.admin_timezone` and the `bank_accounts` table),
+   `0.19.0-bank-holder-courier-limits.sql` (adds the holder name, default
+   courier and the five-bank / ten-courier guards), and
+   `0.20.0-trip-timezone-display.sql` (returns the trip zone from
+   `lookup_order()` and uses it for the order-code date).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.

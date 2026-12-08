@@ -675,12 +675,14 @@
               </div>
 
               <div class="sm:col-span-2">
-                <label class="label" for="setting-timezone">Zona waktu admin</label>
+                <label class="label" for="setting-timezone">Zona waktu trip</label>
                 <select id="setting-timezone" name="admin_timezone" class="field">
-                  <option value="Asia/Jakarta">GMT+7</option>
+                  <option value="Asia/Jakarta">WIB (GMT+7)</option>
                 </select>
                 <p class="mt-1 text-[11px] text-slate-500">
-                  Dipakai untuk tanggal dan jam di panel ini. Default <code>GMT+7</code> (<code>Asia/Jakarta</code>, WIB).
+                  Dipakai untuk tanggal dan jam di panel, banner toko, dan halaman cek pesanan.
+                  Deadline tetap pada waktu yang sama; yang berubah hanya cara menampilkannya.
+                  Default <code>WIB (GMT+7)</code> (<code>Asia/Jakarta</code>).
                 </p>
                 <p id="setting-timezone-note" class="mt-1 hidden text-xs font-medium text-amber-700">
                   Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql</code>.
