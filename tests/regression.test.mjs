@@ -1532,6 +1532,22 @@ check('the panel disables the select when 0.14.0 is missing', () => {
   assert.match(adminSrc, /AdminUI\.setSchemeAvailable\(AdminApi\.supportsScheme\(\)\)/);
 });
 
+check('a supported settings row carries no static migration note text', () => {
+  for (const [note, template] of [
+    ['trip-scheme-note', 'tpl-trip-scheme-note'],
+    ['setting-timezone-note', 'tpl-setting-timezone-note'],
+    ['setting-tagline-note', 'tpl-setting-tagline-note'],
+    ['setting-terms-note', 'tpl-setting-terms-note'],
+  ]) {
+    assert.match(adminHtml, new RegExp(`<p id="${note}"[^>]*><\\/p>`), `${note} still has static text`);
+    assert.match(adminHtml, new RegExp(`<template id="${template}">`), `${template} is missing`);
+  }
+  assert.match(adminSrc, /setMigrationNote\(els\.settingTaglineNote, els\.tplSettingTaglineNote, !available\)/);
+  assert.match(adminSrc, /setMigrationNote\(els\.settingTermsNote, els\.tplSettingTermsNote, !available\)/);
+  assert.match(adminSrc, /setMigrationNote\(els\.tripSchemeNote, els\.tplTripSchemeNote, !available\)/);
+  assert.match(adminSrc, /setMigrationNote\(els\.settingTimezoneNote, els\.tplSettingTimezoneNote, !available\)/);
+});
+
 check('the panel reads the newest column list and walks back five times', () => {
   assert.match(adminSrc, /const TRIP_COLUMNS = `\$\{TRIP_COLUMNS_NO_DEFAULT_COURIER\}, default_courier`/,
     'the newest list adds the default courier');

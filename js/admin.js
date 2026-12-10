@@ -1093,6 +1093,7 @@ const AdminUI = (() => {
       'trips-search', 'trips-show-archived', 'trips-note', 'trips-body', 'trips-empty',
       'trips-page-info', 'trips-prev', 'trips-next',
       'tpl-trip-start-products-note', 'tpl-trips-note', 'tpl-products-catalog-note', 'tpl-orders-trip-note',
+      'tpl-trip-scheme-note', 'tpl-setting-timezone-note', 'tpl-setting-tagline-note', 'tpl-setting-terms-note',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
       'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
@@ -2019,7 +2020,7 @@ const AdminUI = (() => {
       els.settingTagline.disabled = !available;
       els.settingTagline.classList.toggle('opacity-60', !available);
     }
-    els.settingTaglineNote?.classList.toggle('hidden', available);
+    setMigrationNote(els.settingTaglineNote, els.tplSettingTaglineNote, !available);
   };
 
   /** Without 0.17.0 there is nowhere to store the terms: same treatment. */
@@ -2028,7 +2029,7 @@ const AdminUI = (() => {
       els.settingTerms.disabled = !available;
       els.settingTerms.classList.toggle('opacity-60', !available);
     }
-    els.settingTermsNote?.classList.toggle('hidden', available);
+    setMigrationNote(els.settingTermsNote, els.tplSettingTermsNote, !available);
   };
 
   /** Without 0.14.0 the default-scheme column is not there: same treatment. */
@@ -2037,7 +2038,7 @@ const AdminUI = (() => {
       els.tripDefaultScheme.disabled = !available;
       els.tripDefaultScheme.classList.toggle('opacity-60', !available);
     }
-    els.tripSchemeNote?.classList.toggle('hidden', available);
+    setMigrationNote(els.tripSchemeNote, els.tplTripSchemeNote, !available);
   };
 
   /**
@@ -2356,12 +2357,7 @@ const AdminUI = (() => {
 
   const setTimezoneAvailable = (available) => {
     if (els.settingTimezone) els.settingTimezone.disabled = !available;
-    if (els.settingTimezoneNote) {
-      els.settingTimezoneNote.textContent = available
-        ? ''
-        : 'Kolom ini belum ada di database. Jalankan supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql.';
-      els.settingTimezoneNote.classList.toggle('hidden', available);
-    }
+    setMigrationNote(els.settingTimezoneNote, els.tplSettingTimezoneNote, !available);
   };
 
   /* ----------------------------------------------------------- bank accounts */
