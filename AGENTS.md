@@ -220,8 +220,9 @@ for the copy picker, not a visibility key — visibility is `archived_at`.
 `[{product_id, quota}]` (max 100, no duplicate ids) and inserts new rows in the
 active trip with `quota_available = quota_per_trip = quota`. The source rows and
 their order history are untouched. The panel's **Arsip** view lists archived
-rows and opens the copy dialog with the source trip preselected; `p_source_trip_id`
-may be `null` for rows that predate the trip tag.
+rows, restores one with **Pulihkan** (`archived_at = null`), and opens the copy
+dialog with the source trip preselected; `p_source_trip_id` may be `null` for
+rows that predate the trip tag.
 
 RLS: `products_public_read` is `using (archived_at is null)` for `anon` and
 `authenticated`; `products_admin_read` is `using (is_admin())` for
