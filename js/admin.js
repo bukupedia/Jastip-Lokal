@@ -319,38 +319,75 @@ const AdminApi = (() => {
 
   /**
    * Archives the active trip and opens a new one. Orders keep the trip they
-   * were placed under. Product quotas are deliberately untouched.
-   * @param {{ city: string, close_date?: string|null, arrival_estimate?: string|null }} trip
+   * were placed under. FRESH archives the previous catalogue; KEEP restocks it.
+   * The mode is only sent when the database has the 0.21.0 function: a 4th
+   * argument against the old 3-arg signature answers PGRST202 and would break
+   * starting a trip entirely.
+   * @param {{ city: string, close_date?: string|null, arrival_estimate?: string|null,
+   *           product_mode?: 'FRESH'|'KEEP' }} trip
    */
   const startTrip = async (trip) => {
-    const { data, error } = await getClient().rpc('admin_start_trip', {
+    const params = {
       p_city: trip.city,
       p_close_date: trip.close_date ?? null,
       p_arrival_estimate: trip.arrival_estimate ?? null,
+    };
+    if (productCatalogSupported) {
+      params.p_product_mode = trip.product_mode === 'KEEP' ? 'KEEP' : 'FRESH';
+    }
+    const { data, error } = await getClient().rpc('admin_start_trip', params);
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /**
+   * Copies selected products from a source trip into the active trip.
+   * @param {string|null} sourceTripId
+   * @param {{ product_id: string, quota: number }[]} items
+   */
+  const copyProducts = async (sourceTripId, items) => {
+    const { data, error } = await getClient().rpc('admin_copy_products', {
+      p_source_trip_id: sourceTripId || null,
+      p_items: items,
     });
     if (error) throw error;
     return data ?? null;
   };
 
   /* -------------------------------------------------------------- products */
-  const PRODUCT_COLUMNS =
+  const PRODUCT_COLUMNS_BASE =
     'id, name, category, store_location, price, jastip_fee, quota_available, quota_per_trip, ' +
     'image_url, description, created_at';
+  // 0.21.0: archived_at/trip_id. Asked for separately so an older database still
+  // lists products instead of blanking the Produk tab.
+  const PRODUCT_COLUMNS = `${PRODUCT_COLUMNS_BASE}, archived_at, trip_id`;
+
+  let productCatalogSupported = false;
+  const supportsProductCatalog = () => productCatalogSupported;
+  const productSelect = () => (productCatalogSupported ? PRODUCT_COLUMNS : PRODUCT_COLUMNS_BASE);
 
   const fetchProducts = async () => {
-    const { data, error } = await getClient()
+    const read = (columns) => getClient()
       .from('products')
-      .select(PRODUCT_COLUMNS)
+      .select(columns)
       .order('created_at', { ascending: false });
-    if (error) throw error;
-    return Array.isArray(data) ? data : [];
+
+    let result = await read(PRODUCT_COLUMNS);
+    if (result.error && isMissingSchema(result.error)) {
+      result = await read(PRODUCT_COLUMNS_BASE);
+      productCatalogSupported = false;
+    } else if (!result.error) {
+      productCatalogSupported = true;
+    }
+    if (result.error) throw result.error;
+    return Array.isArray(result.data) ? result.data : [];
   };
 
   const createProduct = async (row) => {
     const { data, error } = await getClient()
       .from('products')
       .insert(row)
-      .select(PRODUCT_COLUMNS)
+      .select(productSelect())
       .single();
     if (error) throw error;
     return data;
@@ -368,7 +405,7 @@ const AdminApi = (() => {
     let request = getClient().from('products').update(row).eq('id', id);
     if (Number.isFinite(expectedPerTrip)) request = request.eq('quota_per_trip', expectedPerTrip);
 
-    const { data, error } = await request.select(PRODUCT_COLUMNS).maybeSingle();
+    const { data, error } = await request.select(productSelect()).maybeSingle();
     if (error) throw error;
     if (!data) {
       const conflict = new Error('Kuota produk ini baru saja berubah. Daftar dimuat ulang — silakan coba lagi.');
@@ -672,6 +709,7 @@ const AdminApi = (() => {
     saveBankSelection,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, createProduct, updateProduct, deleteProduct,
+    supportsProductCatalog, copyProducts,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus,
   };
@@ -687,7 +725,8 @@ const AdminStore = (() => {
     session: null,
     trip: null,        // the active trip as the storefront sees it (trip_settings mirror)
     trips: [],         // every trip, newest first (0.11.0; empty until the migration runs)
-    products: [],
+    products: [],      // active and archived rows (RLS shows both to an admin)
+    productsView: 'active', // 'active' | 'archived' (0.21.0)
     orders: [],        // the rows on screen, not every order
     ordersTotal: 0,    // rows matching the current status/search/trip/courier filter
     ordersPending: 0,  // PENDING_DP across all pages
@@ -728,6 +767,7 @@ const AdminStore = (() => {
       trip: null,
       trips: [],
       products: [],
+      productsView: 'active',
       orders: [],
       ordersTotal: 0,
       ordersPending: 0,
@@ -774,6 +814,9 @@ const AdminUI = (() => {
       'product-quota', 'product-quota-hint', 'product-image', 'product-error', 'product-error-text',
       'product-submit', 'product-submit-spinner', 'product-submit-label',
       'products-count', 'products-body', 'products-empty',
+      'products-view-active', 'products-view-archived',
+      'products-view-active-count', 'products-view-archived-count',
+      'products-copy-open', 'products-catalog-note',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
       'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-kurir', 'orders-sort',
       'orders-search', 'orders-search-clear', 'orders-summary',
@@ -782,6 +825,8 @@ const AdminUI = (() => {
       'trip-default-scheme', 'trip-scheme-note',
       'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
+      'trip-start-products-fresh', 'trip-start-products-keep',
+      'trip-start-archive-count', 'trip-start-products-note',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
       'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
@@ -797,6 +842,8 @@ const AdminUI = (() => {
       'setting-tagline', 'setting-tagline-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
+      'copy-dialog', 'copy-form', 'copy-trip', 'copy-all', 'copy-list', 'copy-empty',
+      'copy-error', 'copy-cancel', 'copy-submit', 'copy-spinner', 'copy-submit-label',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
       'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
       'tracking-spinner', 'tracking-save-label',
@@ -1062,40 +1109,75 @@ const AdminUI = (() => {
     }
   };
 
-  const buildProductRow = (product) => {
+  const isArchived = (product) => Boolean(product?.archived_at);
+
+  const buildProductRow = (product, { archived = false, trips = [] } = {}) => {
     const row = els.tplProductRow.content.firstElementChild.cloneNode(true);
     row.dataset.id = String(product.id);
+    row.dataset.archived = String(archived);
 
     const name = String(product.name ?? '').trim() || 'Tanpa nama';
     row.querySelector('[data-name]').textContent = name;
-    row.querySelector('[data-meta]').textContent = [product.category, product.store_location]
+    const meta = [product.category, product.store_location]
       .map((part) => String(part ?? '').trim())
-      .filter(Boolean)
-      .join(' · ');
+      .filter(Boolean);
+    if (archived) {
+      const trip = Array.isArray(trips) ? trips.find((item) => item.id === product.trip_id) : null;
+      meta.push(`Diarsipkan${trip ? ` · ${tripLabel(trip)}` : ''}`);
+    }
+    row.querySelector('[data-meta]').textContent = meta.join(' · ');
     row.querySelector('[data-price]').textContent = formatRupiah(product.price);
     row.querySelector('[data-fee]').textContent = formatRupiah(product.jastip_fee);
 
     const quota = Math.max(0, Math.trunc(Number(product.quota_available) || 0));
     const allowance = Number(product.quota_per_trip);
     const badge = row.querySelector('[data-quota]');
-    // "left / allowance": the remainder alone cannot tell the admin whether 2
-    // means "2 of 20, nearly gone" or "2 of 2, untouched".
-    badge.textContent = Number.isFinite(allowance)
-      ? `${quota}/${Math.max(0, Math.trunc(allowance))}`
-      : String(quota);
-    badge.dataset.state = quota === 0 ? 'empty' : quota <= 3 ? 'low' : 'ok';
-    if (Number.isFinite(allowance)) {
-      badge.title = `Sisa ${quota} dari ${Math.max(0, Math.trunc(allowance))} kuota per trip`;
+    if (archived) {
+      badge.textContent = 'Arsip';
+      badge.dataset.state = 'empty';
+      badge.title = 'Produk diarsipkan; salin ke trip aktif untuk menjualnya lagi.';
+    } else {
+      // "left / allowance": the remainder alone cannot tell the admin whether 2
+      // means "2 of 20, nearly gone" or "2 of 2, untouched".
+      badge.textContent = Number.isFinite(allowance)
+        ? `${quota}/${Math.max(0, Math.trunc(allowance))}`
+        : String(quota);
+      badge.dataset.state = quota === 0 ? 'empty' : quota <= 3 ? 'low' : 'ok';
+      if (Number.isFinite(allowance)) {
+        badge.title = `Sisa ${quota} dari ${Math.max(0, Math.trunc(allowance))} kuota per trip`;
+      }
     }
 
+    row.querySelector('[data-action="edit"]').classList.toggle('hidden', archived);
+    row.querySelector('[data-action="copy"]').classList.toggle('hidden', !archived);
     row.querySelector('[data-action="edit"]').setAttribute('aria-label', `Ubah ${name}`);
+    row.querySelector('[data-action="copy"]').setAttribute('aria-label', `Salin ${name} ke trip aktif`);
     row.querySelector('[data-action="delete"]').setAttribute('aria-label', `Hapus ${name}`);
     return row;
   };
 
-  const renderProducts = (products) => {
-    const list = Array.isArray(products) ? products : [];
-    els.productsEmpty?.classList.toggle('hidden', list.length > 0);
+  const renderProducts = (products, { view = 'active', trips = [] } = {}) => {
+    const all = Array.isArray(products) ? products : [];
+    const showArchived = view === 'archived';
+    const list = all.filter((product) => isArchived(product) === showArchived);
+
+    const archivedCount = all.filter(isArchived).length;
+    const activeCount = all.length - archivedCount;
+    if (els.productsViewActiveCount) {
+      els.productsViewActiveCount.textContent = activeCount ? `(${activeCount})` : '';
+    }
+    if (els.productsViewArchivedCount) {
+      els.productsViewArchivedCount.textContent = archivedCount ? `(${archivedCount})` : '';
+    }
+    els.productsViewActive?.setAttribute('aria-selected', String(!showArchived));
+    els.productsViewArchived?.setAttribute('aria-selected', String(showArchived));
+
+    if (els.productsEmpty) {
+      els.productsEmpty.textContent = showArchived
+        ? 'Belum ada produk di arsip.'
+        : 'Belum ada produk. Tambahkan produk pertama di form atas.';
+      els.productsEmpty.classList.toggle('hidden', list.length > 0);
+    }
     if (els.productsCount) {
       const totals = list.reduce((acc, item) => {
         acc.left += Math.max(0, Math.trunc(Number(item.quota_available) || 0));
@@ -1112,8 +1194,38 @@ const AdminUI = (() => {
     }
 
     const fragment = document.createDocumentFragment();
-    list.forEach((product) => fragment.append(buildProductRow(product)));
+    list.forEach((product) => fragment.append(buildProductRow(product, { archived: showArchived, trips })));
     els.productsBody.replaceChildren(fragment);
+  };
+
+  const setProductsView = (view) => {
+    const next = view === 'archived' ? 'archived' : 'active';
+    els.productsViewActive?.setAttribute('aria-selected', String(next === 'active'));
+    els.productsViewArchived?.setAttribute('aria-selected', String(next === 'archived'));
+    return next;
+  };
+
+  /** Hides the archive/copy controls on a database that predates 0.21.0. */
+  const setProductCatalogAvailable = (available) => {
+    if (els.tripStartProductsFresh) els.tripStartProductsFresh.disabled = !available;
+    if (els.tripStartProductsKeep) els.tripStartProductsKeep.disabled = false;
+    if (!available && els.tripStartProductsKeep) els.tripStartProductsKeep.checked = true;
+    els.tripStartProductsNote?.classList.toggle('hidden', available);
+    els.productsCopyOpen?.classList.toggle('hidden', !available);
+    els.productsCatalogNote?.classList.toggle('hidden', available);
+    els.productsViewActive?.closest('[role="tablist"]')?.classList.toggle('hidden', !available);
+    if (!available) setProductsView('active');
+  };
+
+  /** The Trip tab warns how many products a FRESH start will archive. */
+  const renderStartTripArchiveCount = (products) => {
+    if (!els.tripStartArchiveCount) return;
+    const list = Array.isArray(products) ? products : [];
+    const active = list.filter((product) => !isArchived(product)).length;
+    const fresh = els.tripStartProductsFresh?.checked !== false;
+    els.tripStartArchiveCount.textContent = fresh && active > 0
+      ? `${active} produk aktif akan diarsipkan dan hilang dari toko.`
+      : '';
   };
 
   /* ---------------------------------------------------------------- orders */
@@ -1661,6 +1773,10 @@ const AdminUI = (() => {
     editingKey = '';
     lastOrdersRender = null;
     els.trackingDialog?.close?.();
+    els.copyDialog?.close?.();
+    els.copyList?.replaceChildren();
+    showCopyError('');
+    setProductsView('active');
     els.tripForm?.reset();
     els.settingsForm?.reset();
     els.productForm?.reset();
@@ -2237,6 +2353,171 @@ const AdminUI = (() => {
     tracking_url: String(els.trackingUrl?.value ?? '').trim(),
   });
 
+  /* ------------------------------------------------------------- copy dialog */
+  const showCopyError = (message) => {
+    if (!els.copyError) return;
+    els.copyError.textContent = String(message ?? '');
+    els.copyError.classList.toggle('hidden', !message);
+  };
+
+  const setCopyBusy = (busy) => {
+    if (els.copySubmit) els.copySubmit.disabled = busy;
+    if (els.copyTrip) els.copyTrip.disabled = busy;
+    if (els.copyAll) els.copyAll.disabled = busy;
+    if (els.copyCancel) els.copyCancel.disabled = busy;
+    els.copySpinner?.classList.toggle('hidden', !busy);
+    if (els.copySubmitLabel && busy) els.copySubmitLabel.textContent = 'Menyalin…';
+  };
+
+  const copySourceProducts = (products, sourceTripId) => {
+    const list = Array.isArray(products) ? products : [];
+    return list.filter((product) => String(product.trip_id ?? '') === String(sourceTripId ?? ''));
+  };
+
+  const syncCopySubmit = () => {
+    if (!els.copySubmit) return;
+    const checked = els.copyList
+      ? els.copyList.querySelectorAll('[data-copy-check]:checked').length
+      : 0;
+    if (els.copySubmitLabel) {
+      els.copySubmitLabel.textContent = checked > 0 ? `Salin ${checked} produk` : 'Salin produk';
+    }
+    els.copySubmit.disabled = checked === 0 || !AdminApi.supportsProductCatalog();
+  };
+
+  const renderCopyProducts = (products, sourceTripId) => {
+    if (!els.copyList) return [];
+    const list = copySourceProducts(products, sourceTripId);
+    const fragment = document.createDocumentFragment();
+
+    list.forEach((product) => {
+      const row = document.createElement('div');
+      row.className = 'flex items-start gap-3 rounded-xl border border-slate-200 p-3';
+      row.dataset.copyProduct = String(product.id);
+
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.id = `copy-product-${product.id}`;
+      check.className = 'mt-0.5 h-4 w-4 shrink-0 accent-brand-600';
+      check.dataset.copyCheck = '1';
+
+      const body = document.createElement('label');
+      body.htmlFor = check.id;
+      body.className = 'min-w-0 flex-1 cursor-pointer';
+      const name = document.createElement('span');
+      name.className = 'block text-sm font-semibold text-slate-800';
+      name.textContent = String(product.name ?? '').trim() || 'Tanpa nama';
+      const meta = document.createElement('span');
+      meta.className = 'block text-[11px] text-slate-500';
+      const sourceQuota = Math.max(0, Math.trunc(Number(product.quota_per_trip) || 0));
+      meta.textContent = `${formatRupiah(product.price)} · kuota trip lalu ${sourceQuota}`;
+      body.append(name, meta);
+
+      const quotaWrap = document.createElement('span');
+      quotaWrap.className = 'w-24 shrink-0';
+      const quotaLabel = document.createElement('span');
+      quotaLabel.className = 'block text-[10px] font-semibold uppercase tracking-wide text-slate-400';
+      quotaLabel.textContent = 'Kuota';
+      const quota = document.createElement('input');
+      quota.type = 'number';
+      quota.min = '0';
+      quota.max = '1000000';
+      quota.step = '1';
+      quota.inputMode = 'numeric';
+      quota.className = 'field mt-0.5 px-2 py-1 text-right text-sm';
+      quota.value = String(sourceQuota);
+      quota.dataset.copyQuota = '1';
+      quotaWrap.append(quotaLabel, quota);
+
+      row.append(check, body, quotaWrap);
+      fragment.append(row);
+    });
+
+    els.copyList.replaceChildren(fragment);
+    els.copyEmpty?.classList.toggle('hidden', list.length > 0);
+    if (els.copyAll) {
+      els.copyAll.checked = false;
+      els.copyAll.disabled = list.length === 0;
+    }
+    syncCopySubmit();
+    return list;
+  };
+
+  const renderCopyTrips = (trips, products) => {
+    if (!els.copyTrip) return;
+    const list = Array.isArray(trips) ? trips : [];
+    const rows = Array.isArray(products) ? products : [];
+    const fragment = document.createDocumentFragment();
+
+    // The active trip is the destination, not a source: duplicating inside one
+    // trip is the product form's job, and the button says "from another trip".
+    list.filter((trip) => !trip?.is_active).forEach((trip) => {
+      const option = document.createElement('option');
+      option.value = String(trip?.id ?? '');
+      option.textContent = tripLabel(trip);
+      fragment.append(option);
+    });
+
+    if (rows.some((product) => !product.trip_id)) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = 'Tanpa trip';
+      fragment.append(option);
+    }
+    els.copyTrip.replaceChildren(fragment);
+  };
+
+  const openCopyDialog = ({ trips = [], products = [], tripId = '', productId = '' } = {}) => {
+    if (!els.copyDialog?.showModal) return false;
+    if (!AdminApi.supportsProductCatalog()) {
+      showCopyError('Migrasi 0.21.0 belum dijalankan, jadi salin produk belum aktif.');
+      return false;
+    }
+    renderCopyTrips(trips, products);
+    const source = String(tripId ?? '');
+    const hasSource = Array.from(els.copyTrip.options).some((option) => option.value === source);
+    els.copyTrip.value = hasSource ? source : (els.copyTrip.options[0]?.value ?? '');
+    renderCopyProducts(products, els.copyTrip.value);
+
+    if (productId) {
+      const row = Array.from(els.copyList?.querySelectorAll('[data-copy-product]') ?? [])
+        .find((node) => node.dataset.copyProduct === productId);
+      const check = row?.querySelector('[data-copy-check]');
+      if (check) check.checked = true;
+    }
+
+    showCopyError('');
+    setCopyBusy(false);
+    syncCopySubmit();
+    els.copyDialog.showModal();
+    return true;
+  };
+
+  const closeCopyDialog = () => {
+    els.copyDialog?.close?.();
+  };
+
+  const setCopyAll = (checked) => {
+    els.copyList?.querySelectorAll('[data-copy-check]').forEach((check) => {
+      check.checked = Boolean(checked);
+    });
+    syncCopySubmit();
+  };
+
+  const copyValues = () => {
+    const sourceTripId = String(els.copyTrip?.value ?? '');
+    const items = [];
+    els.copyList?.querySelectorAll('[data-copy-product]').forEach((row) => {
+      const check = row.querySelector('[data-copy-check]');
+      if (!check?.checked) return;
+      items.push({
+        product_id: String(row.dataset.copyProduct ?? ''),
+        quota: String(row.querySelector('[data-copy-quota]')?.value ?? '').trim(),
+      });
+    });
+    return { sourceTripId, items };
+  };
+
   return {
     els,
     cacheElements,
@@ -2262,6 +2543,9 @@ const AdminUI = (() => {
     showProductError,
     setProductBusy,
     renderProducts,
+    setProductCatalogAvailable,
+    setProductsView,
+    renderStartTripArchiveCount,
     renderOrders,
     buildContactLink,
     renderTemplates,
@@ -2285,6 +2569,15 @@ const AdminUI = (() => {
     trackingValues,
     setTrackingBusy,
     showTrackingError,
+    openCopyDialog,
+    closeCopyDialog,
+    copyValues,
+    setCopyBusy,
+    showCopyError,
+    setCopyAll,
+    syncCopySubmit,
+    renderCopyProducts,
+    renderCopyTrips,
     renderCourierFilterOptions,
     renderCourierDefaultOptions,
     setCourierDefaultAvailable,
@@ -2314,7 +2607,7 @@ const AdminApp = (() => {
   const { els } = AdminUI;
   const busy = {
     login: false, trip: false, startTrip: false, settings: false,
-    product: false, orders: false, bank: false, defaultCourier: false,
+    product: false, copy: false, orders: false, bank: false, defaultCourier: false,
   };
   let authSubscription = null;
   let ordersReloadQueued = false;
@@ -2334,7 +2627,8 @@ const AdminApp = (() => {
   const render = (state) => {
     if (!state.session) return; // signed out: nothing to paint
     AdminUI.setSessionEmail(state.session.user?.email);
-    AdminUI.renderProducts(state.products);
+    AdminUI.renderProducts(state.products, { view: state.productsView, trips: state.trips });
+    AdminUI.renderStartTripArchiveCount(state.products);
     AdminUI.renderBankList(state.bankAccounts);
     AdminUI.renderCourierDefaultOptions();
     AdminUI.renderLookupList('couriers', state.lookups.couriers, {
@@ -2371,7 +2665,7 @@ const AdminApp = (() => {
     const code = String(error?.code ?? '');
     const message = String(error?.message ?? '');
     if (code === '23503') {
-      return 'Produk sudah dipakai di pesanan sehingga tidak bisa dihapus. Set kuotanya ke 0 agar hilang dari toko.';
+      return 'Produk sudah dipakai di pesanan sehingga tidak bisa dihapus. Set kuotanya ke 0 atau biarkan diarsipkan agar tidak tampil di toko.';
     }
     if (code === '23505') return 'Nama itu sudah ada. Pakai nama lain.';
     if (code === '23514') return 'Data ditolak aturan database. Periksa kembali isian (harga/kuota tidak boleh negatif).';
@@ -2457,6 +2751,8 @@ const AdminApp = (() => {
     AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
     AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
+    AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+    AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
     if (attribution) AdminUI.renderTripFilterOptions(trips);
 
     // The probe may have withdrawn Disiapkan from the menus, so repaint them.
@@ -3017,6 +3313,9 @@ const AdminApp = (() => {
     const city = String(els.tripStartCity?.value ?? '').trim();
     const closeRaw = String(els.tripStartClose?.value ?? '').trim();
     const eta = String(els.tripStartArrival?.value ?? '').trim();
+    const mode = document.querySelector('input[name="trip-start-products"]:checked')?.value === 'KEEP'
+      ? 'KEEP'
+      : 'FRESH';
 
     if (city.length < 1 || city.length > 80) {
       AdminUI.showToast('Lokasi trip baru wajib diisi, maksimal 80 karakter.', 'error');
@@ -3051,12 +3350,13 @@ const AdminApp = (() => {
         city,
         close_date: closeIso,
         arrival_estimate: eta || null,
+        product_mode: mode,
       });
       if (AdminStore.get().session !== session) return;
 
       await refreshTrips();
-      // Every product was restocked to its per-trip allowance; the Produk tab
-      // would otherwise keep showing the old remainders.
+      // FRESH archived the old catalogue; KEEP restocked it. Either way the
+      // Produk tab is one trip out of date until this read lands.
       await refreshProductQuotas();
       const mirror = await AdminApi.fetchTrip().catch(() => null);
       if (AdminStore.get().session !== session) return;
@@ -3064,15 +3364,23 @@ const AdminApp = (() => {
       AdminStore.set({
         trip: mirror,
         settingsLoaded: Boolean(mirror),
+        productsView: 'active',
         ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
       });
       if (mirror) AdminUI.fillTripForm(mirror);
       els.tripStartForm?.reset();
+      // form.reset() restores the markup default (FRESH); re-apply the
+      // capability so an older database lands back on KEEP.
+      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
       AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
+      const archived = Math.max(0, Math.trunc(Number(started?.archived) || 0));
       const restocked = Math.max(0, Math.trunc(Number(started?.restocked) || 0));
+      const outcome = started?.product_mode === 'KEEP'
+        ? `${restocked} produk diisi ulang ke kuota per trip`
+        : `${archived} produk diarsipkan`;
       AdminUI.showToast(
-        `Trip ${started?.city ?? city} dibuka. ` +
-        `${restocked} produk diisi ulang ke kuota per trip; pesanan lama tetap di trip sebelumnya.`,
+        `Trip ${started?.city ?? city} dibuka. ${outcome}; pesanan lama tetap di trip sebelumnya.`,
         'success'
       );
       await loadOrders({ quiet: true });
@@ -3082,6 +3390,83 @@ const AdminApp = (() => {
     } finally {
       busy.startTrip = false;
       AdminUI.setStartTripBusy(false);
+    }
+  };
+
+  /* ------------------------------------------------------- product archive */
+  const handleProductsView = (view) => {
+    AdminStore.set({ productsView: AdminUI.setProductsView(view) });
+  };
+
+  const openCopy = ({ tripId = '', productId = '' } = {}) => {
+    if (!AdminApi.supportsProductCatalog()) {
+      AdminUI.showToast('Migrasi 0.21.0 belum dijalankan, jadi salin produk belum aktif.', 'error');
+      return;
+    }
+    const state = AdminStore.get();
+    AdminUI.openCopyDialog({
+      trips: state.trips,
+      products: state.products,
+      tripId,
+      productId,
+    });
+  };
+
+  const handleCopyTripChange = () => {
+    AdminUI.renderCopyProducts(AdminStore.get().products, AdminUI.els.copyTrip?.value ?? '');
+  };
+
+  const handleCopySubmit = async (event) => {
+    event.preventDefault();
+    if (busy.copy) return;
+
+    const session = AdminStore.get().session;
+    if (!session) return;
+
+    const values = AdminUI.copyValues();
+    if (values.items.length === 0) {
+      AdminUI.showCopyError('Pilih minimal satu produk untuk disalin.');
+      return;
+    }
+
+    const items = [];
+    for (const item of values.items) {
+      const raw = String(item.quota ?? '').trim();
+      const quota = Number(raw);
+      if (!raw || !Number.isFinite(quota) || quota < 0 || quota > 1000000) {
+        AdminUI.showCopyError('Kuota setiap produk harus bilangan bulat 0-1000000.');
+        return;
+      }
+      items.push({ product_id: item.product_id, quota: Math.trunc(quota) });
+    }
+
+    busy.copy = true;
+    AdminUI.showCopyError('');
+    AdminUI.setCopyBusy(true);
+
+    try {
+      const result = await AdminApi.copyProducts(values.sourceTripId, items);
+      if (AdminStore.get().session !== session) return;
+      const copied = Math.max(0, Math.trunc(Number(result?.copied) || 0));
+      AdminUI.closeCopyDialog();
+      await refreshProductQuotas();
+      AdminStore.set({ productsView: 'active' });
+      AdminUI.setProductsView('active');
+      AdminUI.showToast(`${copied} produk disalin ke trip aktif.`, 'success');
+    } catch (error) {
+      console.error('[Admin] copy products failed', error);
+      const code = String(error?.code ?? '');
+      AdminUI.showCopyError(
+        code === 'P0002'
+          ? 'Produk sumber sudah tidak ada. Muat ulang halaman lalu coba lagi.'
+          : code === 'P0005'
+            ? 'Belum ada trip aktif. Mulai trip dulu sebelum menyalin produk.'
+            : mapDbError(error)
+      );
+    } finally {
+      busy.copy = false;
+      AdminUI.setCopyBusy(false);
+      AdminUI.syncCopySubmit();
     }
   };
 
@@ -3281,6 +3666,8 @@ const AdminApp = (() => {
       const products = await AdminApi.fetchProducts();
       if (AdminStore.get().session !== session) return;
       AdminStore.set({ products });
+      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+      AdminUI.renderStartTripArchiveCount(products);
     } catch (error) {
       if (AdminStore.get().session !== session) return;
       console.error('[Admin] quota refresh failed', error);
@@ -3858,8 +4245,24 @@ const AdminApp = (() => {
     els.settingsForm?.addEventListener('submit', handleSettingsSubmit);
     els.courierDefault?.addEventListener('change', handleDefaultCourierChange);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
+    els.tripStartProductsFresh?.addEventListener('change', () => {
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
+    });
+    els.tripStartProductsKeep?.addEventListener('change', () => {
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
+    });
     els.productForm?.addEventListener('submit', handleProductSubmit);
     els.productCancel?.addEventListener('click', cancelEditProduct);
+    els.productsViewActive?.addEventListener('click', () => handleProductsView('active'));
+    els.productsViewArchived?.addEventListener('click', () => handleProductsView('archived'));
+    els.productsCopyOpen?.addEventListener('click', () => openCopy());
+    els.copyForm?.addEventListener('submit', handleCopySubmit);
+    els.copyCancel?.addEventListener('click', () => AdminUI.closeCopyDialog());
+    els.copyTrip?.addEventListener('change', handleCopyTripChange);
+    els.copyAll?.addEventListener('change', () => AdminUI.setCopyAll(els.copyAll.checked));
+    els.copyList?.addEventListener('change', (event) => {
+      if (event.target.closest('[data-copy-check]')) AdminUI.syncCopySubmit();
+    });
 
     els.bankForm?.addEventListener('submit', handleBankSubmit);
     els.bankCancel?.addEventListener('click', cancelEditBank);
@@ -3885,7 +4288,10 @@ const AdminApp = (() => {
       const productId = button.closest('[data-id]')?.dataset.id;
       if (!productId) return;
       if (button.dataset.action === 'edit') startEditProduct(productId);
-      else if (button.dataset.action === 'delete') {
+      else if (button.dataset.action === 'copy') {
+        const product = AdminStore.get().products.find((item) => item.id === productId);
+        openCopy({ tripId: product?.trip_id ?? '', productId });
+      } else if (button.dataset.action === 'delete') {
         if (button.dataset.armed === '1') deleteProduct(productId, button);
         else armDeleteButton(button);
       }

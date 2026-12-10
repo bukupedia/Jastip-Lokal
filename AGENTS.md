@@ -185,9 +185,11 @@ trip.
 
 `products.quota_available` is what is *left*, and orders decrement it, so it can
 never say what the product was stocked with. `products.quota_per_trip` is that
-allowance (`not null`, `>= 0`); `admin_start_trip()` copies it back into
-`quota_available` for every product in the same transaction, which is what makes
-"a new trip is stocked from scratch" true. **The order path never reads it** —
+allowance (`not null`, `>= 0`); `admin_start_trip(..., 'KEEP')` copies it back
+into `quota_available` for every active product in the same transaction, which
+is what makes "a repeat trip is stocked from scratch" true. Since 0.21.0 the
+default is `FRESH`, which archives the old catalogue instead — see below. **The
+order path never reads it** —
 `submit_jastip_order()` and the status moves still only touch `quota_available`,
 so attribution and restocking cannot change how stock is counted.
 
@@ -198,6 +200,43 @@ cannot restock a product, and why `updateProduct()` also filters on the old
 `quota_per_trip` — if another session moved the allowance, the difference would
 be wrong, so the write matches 0 rows and the panel reloads instead of guessing
 (`KUOTA_BERUBAH`).
+
+### A new trip starts a new catalogue (0.21.0)
+
+`admin_start_trip(p_city, p_close_date, p_arrival_estimate, p_product_mode)`
+defaults to `FRESH`: the active trip is archived, the new one opens, and every
+product with `archived_at is null` gets `archived_at = now()`. The rows stay for
+order history (`order_items.product_id` is `ON DELETE RESTRICT`, so they could
+not be deleted anyway) and for copying. `KEEP` is the explicit repeat-trip
+option and keeps the old `quota_available = quota_per_trip` restock, limited to
+active rows.
+
+`products.trip_id` tags the trip a product was created for. The migration
+backfills existing rows to the trip active at migration time; a `before insert`
+trigger (`set_product_trip()`) stamps the active trip on new rows. It is a tag
+for the copy picker, not a visibility key — visibility is `archived_at`.
+
+`admin_copy_products(p_source_trip_id, p_items)` takes
+`[{product_id, quota}]` (max 100, no duplicate ids) and inserts new rows in the
+active trip with `quota_available = quota_per_trip = quota`. The source rows and
+their order history are untouched. The panel's **Arsip** view lists archived
+rows and opens the copy dialog with the source trip preselected; `p_source_trip_id`
+may be `null` for rows that predate the trip tag.
+
+RLS: `products_public_read` is `using (archived_at is null)` for `anon` and
+`authenticated`; `products_admin_read` is `using (is_admin())` for
+`authenticated`, so the panel sees the archive. `submit_jastip_order()` filters
+archived rows in both the existence check and the `for update` join, and a
+`v_locked` count refuses an order whose item disappeared between the two.
+
+The old 3-argument `admin_start_trip` is dropped by the migration. A
+3-argument call resolves to the new 4-argument function and defaults to
+`FRESH`; the panel only sends `p_product_mode` after its product select has
+confirmed `archived_at` exists, because a 4th argument against the old function
+would answer `PGRST202`. A frontend-first deploy is safe: `fetchProducts()`
+falls back to the pre-0.21 column list, the Trip tab locks to `KEEP` with a
+note, and the archive/copy controls are hidden; the storefront sees every
+product until the SQL runs.
 
 ### The footer line is site copy (0.13.0)
 
@@ -567,7 +606,8 @@ Run these in order, and all of them are safe to re-run:
    `0.16.0-forward-only-status.sql`, `0.17.0-terms-consent.sql`,
    `0.18.0-admin-timezone-bank-accounts.sql`,
    `0.19.0-bank-holder-courier-limits.sql`,
-   `0.20.0-trip-timezone-display.sql`) — an existing project needs these
+   `0.20.0-trip-timezone-display.sql`,
+   `0.21.0-fresh-trip-products.sql`) — an existing project needs these
    even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

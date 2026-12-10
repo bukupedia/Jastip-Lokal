@@ -430,6 +430,11 @@ create table if not exists public.products (
   -- The allowance the admin sets per trip. quota_available is what is left of
   -- it; admin_start_trip() copies this back into quota_available.
   quota_per_trip   int         not null,
+  -- 0.21.0: archived_at hides a product from the storefront without deleting
+  -- it (order_items references products with ON DELETE RESTRICT). trip_id tags
+  -- the trip a product was created for, so the panel can copy from an old trip.
+  archived_at      timestamptz,
+  trip_id          uuid,
   image_url        text,
   description      text,
   created_at       timestamptz not null default now(),
@@ -440,6 +445,54 @@ create table if not exists public.products (
   constraint products_quota_per_trip_chk check (quota_per_trip >= 0),
   constraint products_desc_chk     check (description is null or length(btrim(description)) <= 500)
 );
+
+-- 0.21.0: the archive flag and the trip tag. `create table if not exists` never
+-- adds columns to an existing deployment, so they are added explicitly.
+alter table public.products add column if not exists archived_at timestamptz;
+alter table public.products add column if not exists trip_id uuid;
+
+do $do$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'products_trip_fk') then
+    alter table public.products
+      add constraint products_trip_fk
+      foreign key (trip_id) references public.trips (id)
+      on update cascade on delete restrict;
+  end if;
+end;
+$do$;
+
+create index if not exists products_trip_idx on public.products (trip_id);
+create index if not exists products_archived_idx
+  on public.products (archived_at) where archived_at is not null;
+
+comment on column public.products.archived_at is
+  'When set, the product is hidden from buyers but kept for order history. A FRESH trip start archives every active product.';
+comment on column public.products.trip_id is
+  'The trip a product was created for. Null on rows that predate 0.21.0 and were never attributed.';
+
+-- New products inherit the active trip unless the caller supplies one, so the
+-- panel and a direct PostgREST insert both end up attributed.
+create or replace function public.set_product_trip()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  if new.trip_id is null then
+    select t.id into new.trip_id
+      from public.trips t
+     where t.is_active;
+  end if;
+  return new;
+end;
+$fn$;
+
+drop trigger if exists products_set_trip on public.products;
+create trigger products_set_trip
+  before insert on public.products
+  for each row execute function public.set_product_trip();
 
 -- Existing deployments: `create table if not exists` never adds columns, so the
 -- product description is added explicitly (0.8.0).
@@ -615,6 +668,14 @@ update public.orders o
   from public.trips t
  where t.is_active
    and o.trip_id is null;
+
+-- 0.21.0: attribute the existing catalogue to the trip that is active now.
+-- Null-only, so a re-run never moves a product that already has a trip.
+update public.products p
+   set trip_id = t.id
+  from public.trips t
+ where t.is_active
+   and p.trip_id is null;
 
 create table if not exists public.order_items (
   id                 uuid   primary key default gen_random_uuid(),
@@ -846,11 +907,19 @@ create policy trips_admin_delete
   using (public.is_admin());
 
 -- products --------------------------------------------------------------------
+-- 0.21.0: buyers only see the current catalogue. Archived rows stay readable
+-- for admins (the second policy) because order history still points at them.
 drop policy if exists products_public_read on public.products;
 create policy products_public_read
   on public.products for select
   to anon, authenticated
-  using (true);
+  using (archived_at is null);
+
+drop policy if exists products_admin_read on public.products;
+create policy products_admin_read
+  on public.products for select
+  to authenticated
+  using (public.is_admin());
 
 drop policy if exists products_admin_insert on public.products;
 create policy products_admin_insert
@@ -1040,7 +1109,7 @@ grant select, insert, update, delete on table public.trips to authenticated;
 --
 --    Error codes (supabase-js exposes error.code / error.hint):
 --      22023  VALIDATION_ERROR     invalid payload
---      P0002  PRODUCT_NOT_FOUND    product id does not exist
+--      P0002  PRODUCT_NOT_FOUND    product id does not exist or is archived
 --      P0003  OUT_OF_STOCK         quota_available < quantity
 --      P0004  TRIP_CLOSED          trip closed or close_date passed
 --      P0005  TRIP_NOT_CONFIGURED  no trip_settings row
@@ -1076,6 +1145,7 @@ declare
   v_qty        int;
   v_seen       uuid[] := '{}';
   v_found      int;
+  v_locked     int := 0;
   v_row        record;
   v_subtotal   bigint := 0;
   v_total_fee  bigint := 0;
@@ -1222,10 +1292,15 @@ begin
       using errcode = 'P0005', hint = 'TRIP_NOT_CONFIGURED';
   end if;
 
-  -- ---- products must exist -------------------------------------------------
-  select count(*) into v_found from public.products p where p.id = any (v_seen);
+  -- ---- products must exist and still be on sale ----------------------------
+  -- 0.21.0: an archived product is treated like a missing one. A stale cart or
+  -- a direct RPC call must not buy a product the admin has retired.
+  select count(*) into v_found
+    from public.products p
+   where p.id = any (v_seen)
+     and p.archived_at is null;
   if v_found <> array_length(v_seen, 1) then
-    raise exception 'Salah satu produk tidak ditemukan atau sudah dihapus.'
+    raise exception 'Salah satu produk tidak ditemukan, sudah dihapus, atau tidak tersedia di trip ini.'
       using errcode = 'P0002', hint = 'PRODUCT_NOT_FOUND';
   end if;
 
@@ -1241,10 +1316,14 @@ begin
     select p.id, p.name, p.price, p.jastip_fee, p.quota_available,
            (e.value ->> 'quantity')::int as quantity
       from jsonb_array_elements(v_items) as e (value)
-      join public.products p on p.id = (e.value ->> 'product_id')::uuid
+      join public.products p
+        on p.id = (e.value ->> 'product_id')::uuid
+       and p.archived_at is null
      order by p.id
        for update of p
   loop
+    v_locked := v_locked + 1;
+
     if v_row.quota_available < v_row.quantity then
       raise exception 'Stok "%" tidak mencukupi (tersisa %).',
                       v_row.name, v_row.quota_available
@@ -1254,6 +1333,13 @@ begin
     v_subtotal  := v_subtotal  + (v_row.price * v_row.quantity);
     v_total_fee := v_total_fee + (v_row.jastip_fee * v_row.quantity);
   end loop;
+
+  -- A row archived between the count above and the lock would silently drop out
+  -- of the join; refuse instead of creating an order with fewer items.
+  if v_locked <> array_length(v_seen, 1) then
+    raise exception 'Salah satu produk tidak tersedia lagi. Muat ulang halaman.'
+      using errcode = 'P0002', hint = 'PRODUCT_NOT_FOUND';
+  end if;
 
   v_total := v_subtotal + v_total_fee;
   if v_total <= 0 then
@@ -1768,7 +1854,8 @@ grant execute on function public.admin_save_trip(jsonb) to authenticated;
 create or replace function public.admin_start_trip(
   p_city             text,
   p_close_date       timestamptz default null,
-  p_arrival_estimate text default null
+  p_arrival_estimate text default null,
+  p_product_mode     text default 'FRESH'
 )
 returns jsonb
 language plpgsql
@@ -1778,8 +1865,10 @@ as $fn$
 declare
   v_city      text;
   v_eta       text;
+  v_mode      text;
   v_trip      public.trips;
-  v_restocked int;
+  v_archived  int := 0;
+  v_restocked int := 0;
 begin
   perform public.assert_admin();
 
@@ -1792,6 +1881,15 @@ begin
   v_eta := nullif(btrim(coalesce(p_arrival_estimate, '')), '');
   if v_eta is not null and length(v_eta) > 120 then
     raise exception 'Estimasi tiba maksimal 120 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  -- FRESH is the default: a new trip usually brings different souvenirs, so the
+  -- old catalogue is archived (kept for order history) instead of restocked.
+  -- KEEP is the explicit opt-in for a repeat trip with the same items.
+  v_mode := upper(btrim(coalesce(p_product_mode, 'FRESH')));
+  if v_mode not in ('FRESH', 'KEEP') then
+    raise exception 'Mode produk harus FRESH atau KEEP.'
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
 
@@ -1813,13 +1911,22 @@ begin
          is_open          = true
    where id = 1;
 
-  -- A new trip is stocked from scratch: what the admin set per trip becomes
-  -- available again. Orders already placed belong to the archived trip and are
-  -- not touched. The `<>` guard only skips rows that already match.
-  update public.products
-     set quota_available = quota_per_trip
-   where quota_available <> quota_per_trip;
-  get diagnostics v_restocked = row_count;
+  if v_mode = 'FRESH' then
+    -- Hide the previous trip's catalogue. The rows stay for order history and
+    -- for the "copy from another trip" action; quota is deliberately untouched.
+    update public.products
+       set archived_at = now()
+     where archived_at is null;
+    get diagnostics v_archived = row_count;
+  else
+    -- A repeat trip is stocked from scratch: what the admin set per trip
+    -- becomes available again. Archived rows are left alone.
+    update public.products
+       set quota_available = quota_per_trip
+     where archived_at is null
+       and quota_available <> quota_per_trip;
+    get diagnostics v_restocked = row_count;
+  end if;
 
   return jsonb_build_object(
     'id',               v_trip.id,
@@ -1829,6 +1936,8 @@ begin
     'is_open',          v_trip.is_open,
     'is_active',        v_trip.is_active,
     'created_at',       v_trip.created_at,
+    'product_mode',     v_mode,
+    'archived',         v_archived,
     'restocked',        v_restocked
   );
 
@@ -1843,12 +1952,137 @@ exception
 end;
 $fn$;
 
-comment on function public.admin_start_trip(text, timestamptz, text) is
-  'Archives the active trip, opens a new one and restocks every product to quota_per_trip. Existing orders keep their trip_id. Admins only.';
+comment on function public.admin_start_trip(text, timestamptz, text, text) is
+  'Archives the active trip and opens a new one. FRESH (default) archives every active product so the catalogue starts empty; KEEP restocks them to quota_per_trip. Existing orders keep their trip_id. Admins only.';
 
-revoke all on function public.admin_start_trip(text, timestamptz, text)
+revoke all on function public.admin_start_trip(text, timestamptz, text, text)
   from public, anon, authenticated, service_role;
-grant execute on function public.admin_start_trip(text, timestamptz, text) to authenticated;
+grant execute on function public.admin_start_trip(text, timestamptz, text, text) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 6b1. admin_copy_products — duplicate selected products into the active trip
+--
+--    A FRESH trip starts with no products. Re-typing a repeat trip's catalogue
+--    is the cost of that, so the admin can copy chosen rows from a previous
+--    trip. Each copy is a new row (fresh id, trip_id and quota) so the source
+--    rows and their order history stay untouched. Quota defaults to the source
+--    allowance when the payload omits it.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_copy_products(
+  p_source_trip_id uuid,
+  p_items          jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_active_trip uuid;
+  v_item        jsonb;
+  v_src         public.products;
+  v_id          uuid;
+  v_quota       int;
+  v_seen        uuid[] := '{}';
+  v_ids         uuid[] := '{}';
+  v_count       int := 0;
+begin
+  perform public.assert_admin();
+
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'Pilih minimal satu produk untuk disalin.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+  if jsonb_array_length(p_items) > 100 then
+    raise exception 'Maksimal 100 produk sekali salin.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select t.id into v_active_trip from public.trips t where t.is_active;
+  if v_active_trip is null then
+    raise exception 'Pengaturan trip belum dikonfigurasi oleh admin.'
+      using errcode = 'P0005', hint = 'TRIP_NOT_CONFIGURED';
+  end if;
+
+  for v_item in select value from jsonb_array_elements(p_items) loop
+    if jsonb_typeof(v_item) <> 'object' then
+      raise exception 'Format item salinan tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    if coalesce(v_item ->> 'product_id', '')
+         !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      raise exception 'ID produk tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    v_id := (v_item ->> 'product_id')::uuid;
+    if v_id = any (v_seen) then
+      raise exception 'Produk yang sama dipilih lebih dari sekali.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_seen := v_seen || v_id;
+
+    select * into v_src
+      from public.products p
+     where p.id = v_id
+       and (p_source_trip_id is null or p.trip_id = p_source_trip_id);
+    if not found then
+      raise exception 'Produk sumber tidak ditemukan.'
+        using errcode = 'P0002', hint = 'PRODUCT_NOT_FOUND';
+    end if;
+
+    if v_item ? 'quota' and nullif(btrim(coalesce(v_item ->> 'quota', '')), '') is not null then
+      if (v_item ->> 'quota') !~ '^[0-9]{1,7}$' then
+        raise exception 'Kuota salinan harus bilangan bulat 0-1000000.'
+          using errcode = '22023', hint = 'VALIDATION_ERROR';
+      end if;
+      v_quota := (v_item ->> 'quota')::int;
+    else
+      v_quota := v_src.quota_per_trip;
+    end if;
+    if v_quota < 0 or v_quota > 1000000 then
+      raise exception 'Kuota salinan harus bilangan bulat 0-1000000.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    insert into public.products (
+      name, category, store_location, price, jastip_fee,
+      quota_available, quota_per_trip, image_url, description,
+      trip_id, archived_at
+    ) values (
+      v_src.name, v_src.category, v_src.store_location, v_src.price, v_src.jastip_fee,
+      v_quota, v_quota, v_src.image_url, v_src.description,
+      v_active_trip, null
+    ) returning id into v_id;
+
+    v_ids   := v_ids || v_id;
+    v_count := v_count + 1;
+  end loop;
+
+  return jsonb_build_object(
+    'copied',      v_count,
+    'trip_id',     v_active_trip,
+    'product_ids', to_jsonb(v_ids)
+  );
+
+exception
+  when others then
+    if sqlstate in ('22023', '42501', 'P0002', 'P0005', '22P02') then
+      raise;
+    end if;
+    raise warning 'admin_copy_products failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menyalin produk. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_copy_products(uuid, jsonb) is
+  'Copies selected products from a source trip into the active trip as new rows with fresh quotas. Source rows and order history are untouched. Admins only.';
+
+revoke all on function public.admin_copy_products(uuid, jsonb)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_copy_products(uuid, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6b2. admin_set_bank_selection — choose the at-most-two accounts buyers see

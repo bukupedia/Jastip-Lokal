@@ -7,6 +7,41 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.21.0] — 2026-12-10
+
+### Added
+
+- **Starting a trip can start from an empty catalogue.** `admin_start_trip()`
+  takes `p_product_mode` (`FRESH` by default, `KEEP` for a repeat trip). `FRESH`
+  archives every active product (`products.archived_at`) instead of restocking
+  it; `KEEP` keeps the old restock. The Trip tab defaults to "Mulai kosong" and
+  warns how many products will be archived.
+- **Copy products from a previous trip.** `admin_copy_products(source_trip_id,
+  items)` inserts selected rows into the active trip as new products with fresh
+  per-item quotas. The Produk tab has an **Arsip** view and a "Salin dari trip
+  lain" dialog; archived rows and order history are untouched.
+- `products.trip_id` tags the trip a product was created for. Existing rows are
+  backfilled to the trip active at migration time; new rows inherit the active
+  trip through a `before insert` trigger.
+
+### Changed
+
+- **Archived products are invisible to buyers and unsellable.** The public
+  `products` read policy filters `archived_at is null`; admins still read the
+  whole table through `products_admin_read`. `submit_jastip_order()` treats an
+  archived product as `PRODUCT_NOT_FOUND`, and a `v_locked` guard stops a row
+  archived between the count and the lock from producing a short order.
+- The old 3-argument `admin_start_trip()` is dropped, so a stale caller cannot
+  keep the restock behaviour by accident; a 3-argument call now defaults to
+  `FRESH`.
+
+### Migration
+
+Run `supabase/migrations/0.21.0-fresh-trip-products.sql` before deploying the
+frontend. A frontend-first deploy is safe: the panel falls back to the old
+product select and the old 3-argument RPC, and the storefront sees every
+product as it does today.
+
 ## [Unreleased]
 
 ### Changed
