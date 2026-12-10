@@ -415,6 +415,17 @@ const AdminApi = (() => {
     return data;
   };
 
+  const restoreProduct = async (id) => {
+    const { data, error } = await getClient()
+      .from('products')
+      .update({ archived_at: null })
+      .eq('id', id)
+      .select(productSelect())
+      .maybeSingle();
+    if (error) throw error;
+    return data;
+  };
+
   const deleteProduct = async (id) => {
     const { error } = await getClient().from('products').delete().eq('id', id);
     if (error) throw error;
@@ -708,7 +719,7 @@ const AdminApi = (() => {
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
-    fetchProducts, createProduct, updateProduct, deleteProduct,
+    fetchProducts, createProduct, updateProduct, restoreProduct, deleteProduct,
     supportsProductCatalog, copyProducts,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus,
@@ -1150,8 +1161,10 @@ const AdminUI = (() => {
 
     row.querySelector('[data-action="edit"]').classList.toggle('hidden', archived);
     row.querySelector('[data-action="copy"]').classList.toggle('hidden', !archived);
+    row.querySelector('[data-action="restore"]').classList.toggle('hidden', !archived);
     row.querySelector('[data-action="edit"]').setAttribute('aria-label', `Ubah ${name}`);
     row.querySelector('[data-action="copy"]').setAttribute('aria-label', `Salin ${name} ke trip aktif`);
+    row.querySelector('[data-action="restore"]').setAttribute('aria-label', `Pulihkan ${name} ke katalog aktif`);
     row.querySelector('[data-action="delete"]').setAttribute('aria-label', `Hapus ${name}`);
     return row;
   };
@@ -3656,6 +3669,30 @@ const AdminApp = (() => {
     }
   };
 
+  const restoreProduct = async (productId, button) => {
+    if (button?.disabled) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+
+    try {
+      const product = await AdminApi.restoreProduct(productId);
+      if (!product) throw new Error('Produk tidak ditemukan.');
+      AdminStore.set({
+        products: AdminStore.get().products.map((item) => (item.id === productId ? product : item)),
+      });
+      AdminUI.showToast('Produk dipulihkan ke katalog aktif.', 'success');
+    } catch (error) {
+      console.error('[Admin] restoreProduct failed', error);
+      AdminUI.showToast(mapDbError(error), 'error');
+      if (button?.isConnected) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    }
+  };
+
   /* ---------------------------------------------------------------- orders */
   /* Quota is compensated inside the RPC; re-read it so the product tab stops
      showing the pre-cancel numbers. Failures are non-fatal. */
@@ -4288,6 +4325,7 @@ const AdminApp = (() => {
       const productId = button.closest('[data-id]')?.dataset.id;
       if (!productId) return;
       if (button.dataset.action === 'edit') startEditProduct(productId);
+      else if (button.dataset.action === 'restore') restoreProduct(productId, button);
       else if (button.dataset.action === 'copy') {
         const product = AdminStore.get().products.find((item) => item.id === productId);
         openCopy({ tripId: product?.trip_id ?? '', productId });

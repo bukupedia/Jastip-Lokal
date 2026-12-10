@@ -18,8 +18,8 @@ Versions track the build phases: the minor number moves when a phase lands, and
   warns how many products will be archived.
 - **Copy products from a previous trip.** `admin_copy_products(source_trip_id,
   items)` inserts selected rows into the active trip as new products with fresh
-  per-item quotas. The Produk tab has an **Arsip** view and a "Salin dari trip
-  lain" dialog; archived rows and order history are untouched.
+  per-item quotas. The Produk tab has an **Arsip** view with **Pulihkan** and a
+  "Salin dari trip lain" dialog; archived rows and order history are untouched.
 - `products.trip_id` tags the trip a product was created for. Existing rows are
   backfilled to the trip active at migration time; new rows inherit the active
   trip through a `before insert` trigger.

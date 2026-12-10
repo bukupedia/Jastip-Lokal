@@ -1208,6 +1208,10 @@ check('the panel offers FRESH/KEEP and an archive view', () => {
   assert.match(adminHtml, /name="trip-start-products" value="KEEP"/);
   assert.match(adminHtml, /data-products-view="archived"/);
   assert.match(adminHtml, /data-action="copy"/);
+  assert.match(adminHtml, /data-action="restore"/, 'archived rows can be restored');
+  assert.match(adminSrc, /restoreProduct\(productId, button\)/, 'the restore action is wired');
+  assert.match(adminSrc, /update\(\{ archived_at: null \}\)/, 'restore clears archived_at');
+  assert.match(adminSrc, /Pulihkan \$\{name\} ke katalog aktif/, 'the restore button is labelled');
   assert.match(adminSrc, /product_mode: mode/);
   assert.match(adminSrc, /p_product_mode = trip\.product_mode/, 'the mode is only sent when 0.21.0 is present');
   assert.match(adminSrc, /copyProducts\(values\.sourceTripId, items\)/);
