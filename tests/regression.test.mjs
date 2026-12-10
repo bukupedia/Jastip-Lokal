@@ -73,6 +73,7 @@ const migration017 = read('supabase/migrations/0.17.0-terms-consent.sql');
 const migration018 = read('supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql');
 const migration019 = read('supabase/migrations/0.19.0-bank-holder-courier-limits.sql');
 const migration020 = read('supabase/migrations/0.20.0-trip-timezone-display.sql');
+const migration021 = read('supabase/migrations/0.21.0-fresh-trip-products.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -1077,9 +1078,10 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: migration020,
+    submit_jastip_order: migration021,
     admin_save_trip: tripsMigration,
-    admin_start_trip: read('supabase/migrations/0.12.0-trip-quotas.sql'),
+    admin_start_trip: migration021,
+    admin_copy_products: migration021,
   };
   for (const [name, migration] of Object.entries(owners)) {
     const marker = `create or replace function public.${name}`;
@@ -1139,13 +1141,79 @@ section('trip quotas');
 
 const quotMigration = read('supabase/migrations/0.12.0-trip-quotas.sql');
 
-check('starting a trip restocks every product', () => {
+check('starting a trip defaults to archiving the old catalogue', () => {
   const fn = sqlBlock(sql, 'create or replace function public.admin_start_trip');
-  assert.match(fn, /update public\.products\s+set quota_available = quota_per_trip/);
-  // The order path must not have moved: this release only adds a second number.
+  assert.match(fn, /p_product_mode\s+text default 'FRESH'/, 'FRESH is the default');
+  assert.match(fn, /if v_mode = 'FRESH' then[\s\S]*set archived_at = now\(\)/, 'FRESH archives');
+  assert.match(fn, /where archived_at is null/, 'only active rows are archived');
+  assert.match(fn, /'archived',\s+v_archived/, 'the panel is told how many were archived');
+});
+
+check('KEEP mode still restocks the active catalogue', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.admin_start_trip');
+  assert.match(
+    fn,
+    /set quota_available = quota_per_trip\s+where archived_at is null/,
+    'KEEP restocks only rows still on sale'
+  );
+  assert.match(fn, /'restocked',\s+v_restocked/);
+});
+
+check('the order path refuses archived products', () => {
   const submit = sqlBlock(sql, 'create or replace function public.submit_jastip_order');
+  assert.match(
+    submit,
+    /where p\.id = any \(v_seen\)\s+and p\.archived_at is null/,
+    'an archived product must look missing to a stale cart'
+  );
+  assert.match(submit, /and p\.archived_at is null\s+order by p\.id/, 'the lock query skips archived rows');
+  assert.match(submit, /if v_locked <> array_length\(v_seen, 1\)/, 'a row that vanished must not shrink the order');
   assert.match(submit, /set quota_available = quota_available - v_row\.quantity/, 'ordering still deducts');
   assert.ok(!/quota_per_trip/.test(submit), 'ordering must not read the allowance');
+});
+
+check('the public catalogue hides archived products', () => {
+  assert.match(
+    sql,
+    /create policy products_public_read[\s\S]{0,200}using \(archived_at is null\)/,
+    'buyers must not see archived rows'
+  );
+  assert.match(
+    sql,
+    /create policy products_admin_read[\s\S]{0,200}using \(public\.is_admin\(\)\)/,
+    'admins still read the archive'
+  );
+});
+
+check('copying products creates fresh rows in the active trip', () => {
+  const fn = sqlBlock(sql, 'create or replace function public.admin_copy_products');
+  assert.ok(fn, 'missing public.admin_copy_products()');
+  assert.match(fn, /perform public\.assert_admin\(\)/);
+  assert.match(fn, /select t\.id into v_active_trip from public\.trips t where t\.is_active/);
+  assert.match(
+    fn,
+    /quota_available, quota_per_trip, image_url, description,\s+trip_id, archived_at/,
+    'the copy carries the catalogue fields'
+  );
+  assert.match(
+    fn,
+    /v_quota, v_quota, v_src\.image_url, v_src\.description,\s+v_active_trip, null/,
+    'fresh quota and active trip'
+  );
+  assert.match(fn, /Produk yang sama dipilih lebih dari sekali/, 'duplicate ids are rejected');
+});
+
+check('the panel offers FRESH/KEEP and an archive view', () => {
+  assert.match(adminHtml, /name="trip-start-products" value="FRESH"/);
+  assert.match(adminHtml, /name="trip-start-products" value="KEEP"/);
+  assert.match(adminHtml, /data-products-view="archived"/);
+  assert.match(adminHtml, /data-action="copy"/);
+  assert.match(adminSrc, /product_mode: mode/);
+  assert.match(adminSrc, /p_product_mode = trip\.product_mode/, 'the mode is only sent when 0.21.0 is present');
+  assert.match(adminSrc, /copyProducts\(values\.sourceTripId, items\)/);
+  assert.match(adminSrc, /isArchived\(product\) === showArchived/, 'the Produk tab filters the archive view');
+  assert.match(adminSrc, /PRODUCT_COLUMNS_BASE/, 'the old column list is the fallback');
+  assert.match(adminSrc, /isMissingSchema\(result\.error\)/, 'a pre-0.21 database still lists products');
 });
 
 check('the allowance survives a re-run and a fresh install', () => {
@@ -1900,10 +1968,10 @@ check('the order records consent without making it a server-side gate', () => {
   assert.doesNotMatch(fn, /terms[^\n]*raise exception/i, 'consent must not reject an order');
 });
 
-check('the 0.20.0 migration carries the same RPC as schema.sql', () => {
+check('the 0.21.0 migration carries the same order RPC as schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
-  assert.ok(sqlBlock(migration020, marker), 'the migration must redefine the RPC');
-  assert.equal(sqlBlock(migration020, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+  assert.ok(sqlBlock(migration021, marker), 'the migration must redefine the RPC');
+  assert.equal(sqlBlock(migration021, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================
