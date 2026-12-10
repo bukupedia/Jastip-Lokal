@@ -45,7 +45,7 @@ const adminHtml = read('admin.html');
 
 const configCtx = vm.createContext({ console });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode };`,
   configCtx
 );
 const {
@@ -62,7 +62,7 @@ const {
   isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
   timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
   timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
-  formatBankAccount, formatBankAccounts, debounce,
+  formatBankAccount, formatBankAccounts, debounce, tripCode,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
@@ -74,6 +74,7 @@ const migration018 = read('supabase/migrations/0.18.0-admin-timezone-bank-accoun
 const migration019 = read('supabase/migrations/0.19.0-bank-holder-courier-limits.sql');
 const migration020 = read('supabase/migrations/0.20.0-trip-timezone-display.sql');
 const migration021 = read('supabase/migrations/0.21.0-fresh-trip-products.sql');
+const migration022 = read('supabase/migrations/0.22.0-trip-scaling.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -1220,6 +1221,86 @@ check('the panel offers FRESH/KEEP and an archive view', () => {
   assert.match(adminSrc, /isMissingSchema\(result\.error\)/, 'a pre-0.21 database still lists products');
 });
 
+section('trip scaling and product paging (0.22.0)');
+
+check('the trip list is one server page with search, counts and an archive flag', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', migration022]]) {
+    const fn = sqlBlock(src, 'create or replace function public.admin_list_trips');
+    assert.ok(fn, `${name}: missing admin_list_trips()`);
+    assert.match(fn, /perform public\.assert_admin\(\)/);
+    assert.match(fn, /p_include_archived/);
+    assert.match(fn, /least\(greatest\(coalesce\(p_limit, 50\), 1\), 200\)/, `${name}: the page size is bounded`);
+    assert.match(fn, /t\.archived_at is null or t\.is_active/, `${name}: the active trip is always listed`);
+    assert.match(fn, /order_count/, `${name}: the list shows order counts`);
+    assert.match(fn, /product_count/, `${name}: the list shows product counts`);
+    assert.match(fn, /'rows', v_rows, 'total', v_total/, `${name}: returns the page and the total`);
+    assert.match(src, /grant execute on function public\.admin_list_trips[\s\S]{0,80}to authenticated/);
+  }
+});
+
+check('the active trip cannot be archived, and restoring clears the flag', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', migration022]]) {
+    const fn = sqlBlock(src, 'create or replace function public.admin_set_trip_archive');
+    assert.ok(fn, `${name}: missing admin_set_trip_archive()`);
+    assert.match(fn, /perform public\.assert_admin\(\)/);
+    assert.match(fn, /v_trip\.is_active and coalesce\(p_archived, false\)/);
+    assert.match(fn, /hint = 'TRIP_ACTIVE'/);
+    assert.match(fn, /set archived_at = case when coalesce\(p_archived, false\) then now\(\) else null end/);
+  }
+});
+
+check('the recent-trip index matches the default list query', () => {
+  for (const [name, src] of [['schema.sql', sql], ['migration', migration022]]) {
+    assert.match(
+      src,
+      /create index if not exists trips_recent_idx[\s\S]{0,80}where archived_at is null/,
+      `${name}: missing the partial index`
+    );
+  }
+});
+
+check('the panel pages trips, products and the copy source', () => {
+  assert.match(adminHtml, /id="trips-body"/);
+  assert.match(adminHtml, /id="trips-search"/);
+  assert.match(adminHtml, /id="trips-show-archived"/);
+  assert.match(adminHtml, /id="trips-prev"/);
+  assert.match(adminHtml, /id="trips-note"/);
+  assert.match(adminHtml, /id="products-prev"/);
+  assert.match(adminHtml, /id="copy-trip-search"/);
+  assert.match(adminHtml, /id="orders-trip-search"/);
+  assert.match(adminHtml, /id="tpl-trip-row"/);
+
+  assert.match(adminSrc, /admin_list_trips/);
+  assert.match(adminSrc, /TRIP_PAGE_SIZE = 10/);
+  assert.match(adminSrc, /PRODUCT_PAGE_SIZE = 25/);
+  assert.match(adminSrc, /const fetchTripsByIds = async/);
+  assert.match(adminSrc, /const setTripArchived = async/);
+  assert.match(adminSrc, /const fetchProductsByTrip = async/);
+  assert.match(adminSrc, /const fetchProductsByIds = async/);
+  assert.match(adminSrc, /const countProducts = async/);
+  assert.match(adminSrc, /const renderTripsList =/);
+  assert.match(adminSrc, /count: 'exact'/, 'the product page asks for the total');
+  assert.match(adminSrc, /\.range\(from, from \+ size - 1\)/, 'the product page is a range');
+  assert.match(adminSrc, /orderProducts: result\.orderProducts/, 'order rows get their own product names');
+  assert.match(adminSrc, /fetchProductsByTrip\(source\)/, 'the copy dialog loads one source trip');
+  assert.match(adminSrc, /renderTripsList\(state\.trips/, 'the store paints the Trips page');
+  assert.match(adminSrc, /els\.tripsNote/, 'a pre-0.22 database gets a note');
+});
+
+check('a pre-0.22 database keeps the old unbounded read and disables the search', () => {
+  assert.match(adminSrc, /Pre-0\.22 has no server-side paging\/search/);
+  assert.match(adminSrc, /els\.tripsSearch\.disabled = !scalingSupported/);
+  assert.match(adminSrc, /scaling: false/);
+  assert.match(adminSrc, /tripScalingSupported/);
+  assert.match(adminSrc, /supportsTripScaling/);
+});
+
+check('a trip code is short, stable and timezone-aware', () => {
+  assert.equal(tripCode({ city: 'Yogyakarta', close_date: '2027-01-10T06:15:00Z' }), 'YOG-2027-01');
+  assert.equal(tripCode({ city: 'Bandung', created_at: '2026-12-10T06:15:00Z' }), 'BAN-2026-12');
+  assert.equal(tripCode({ city: '' }), 'TRIP');
+});
+
 check('the allowance survives a re-run and a fresh install', () => {
   for (const [name, src] of [['schema.sql', sql], ['migration', quotMigration]]) {
     assert.match(src, /add column if not exists quota_per_trip int/, `${name}: no additive column`);
@@ -1891,7 +1972,9 @@ check('the template editor stays disabled when its column is missing', () => {
 check('store-wide saves repaint the timezone-sensitive trip filter', () => {
   const save = blockAt(adminSrc, 'const handleSettingsSubmit = async');
   assert.match(save, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
-  assert.match(save, /renderTripFilterOptions\(AdminStore\.get\(\)\.trips\)/,
+  assert.match(save, /const options = AdminStore\.get\(\)\.tripOptions/,
+    'the filter is one page of options, not the whole trip table');
+  assert.match(save, /renderTripFilterOptions\(options, \{/,
     'trip labels carry formatted dates');
 });
 

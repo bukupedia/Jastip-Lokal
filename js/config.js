@@ -8,7 +8,7 @@
  * timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
  * timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
  * formatBankAccount, formatBankAccounts,
- * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel,
+ * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, tripCode,
  * quotaAvailableForCapacity,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
@@ -605,6 +605,35 @@ function tripLabel(trip) {
     return stamp === '—' ? city : `${city} · mulai ${stamp}`;
   }
   return city;
+}
+
+/**
+ * A short label for pickers and the Trips list. It is a visual aid, not a key:
+ * two trips can still share a city and a month, but the city name alone makes a
+ * long dropdown much harder to scan.
+ * @param {{ city?: string, close_date?: string, created_at?: string }} trip
+ * @returns {string} e.g. "YOG-2027-01"
+ */
+function tripCode(trip) {
+  const city = String(trip?.city ?? '').trim();
+  const words = city.split(/\s+/).filter(Boolean);
+  const initials = (words.length > 1
+    ? words.map((word) => word[0] ?? '').join('').slice(0, 3)
+    : (words[0] ?? '').slice(0, 3)
+  ).toUpperCase() || 'TRIP';
+  const stamp = trip?.close_date || trip?.created_at;
+  const date = stamp ? new Date(stamp) : null;
+  if (!date || Number.isNaN(date.getTime())) return initials;
+  try {
+    const month = new Intl.DateTimeFormat('en-CA', {
+      timeZone: getDisplayTimezone(),
+      year: 'numeric',
+      month: '2-digit',
+    }).format(date);
+    return `${initials}-${month}`;
+  } catch {
+    return initials;
+  }
 }
 
 /**

@@ -216,16 +216,88 @@ const AdminApi = (() => {
   };
 
   /** Columns of the trip entity itself (0.11.0), not the trip_settings mirror. */
-  const TRIP_LIST_COLUMNS = 'id, city, close_date, arrival_estimate, is_open, is_active, created_at';
+  const TRIP_LIST_COLUMNS = 'id, city, close_date, arrival_estimate, is_open, is_active, created_at, archived_at';
 
-  /** Every trip, newest first. Admin-only by RLS; throws when 0.11.0 is not applied. */
-  const fetchTrips = async () => {
-    const { data, error } = await getClient()
+  /** One Trips-list page; the pickers use the same call with a bigger limit. */
+  const TRIP_PAGE_SIZE = 10;
+  const TRIP_OPTION_LIMIT = 50;
+
+  /** null until the first answer; false once 0.22.0 is known to be missing. */
+  let tripScaling = null;
+  const supportsTripScaling = () => tripScaling === true;
+
+  /**
+   * One page of trips. The 0.22.0 RPC adds search, counts and a stable active
+   * row; an older database falls back to the old unbounded read so the panel
+   * still works, just without search/pagination.
+   * @returns {Promise<{rows: object[], total: number, scaling: boolean}>}
+   */
+  const fetchTrips = async ({ search = '', limit = TRIP_OPTION_LIMIT, offset = 0, includeArchived = false } = {}) => {
+    const client = getClient();
+    if (tripScaling !== false) {
+      const { data, error } = await client.rpc('admin_list_trips', {
+        p_search: String(search ?? '').trim() || null,
+        p_limit: Math.max(1, Math.min(200, Math.trunc(Number(limit) || TRIP_OPTION_LIMIT))),
+        p_offset: Math.max(0, Math.trunc(Number(offset) || 0)),
+        p_include_archived: Boolean(includeArchived),
+      });
+      if (!error) {
+        tripScaling = true;
+        const rows = Array.isArray(data?.rows) ? data.rows : [];
+        return { rows, total: Number(data?.total) || rows.length, scaling: true };
+      }
+      if (!isMissingSchema(error)) throw error;
+      tripScaling = false;
+    }
+
+    // Pre-0.22 has no server-side paging/search: keep the old unbounded read so
+    // the order filter still reaches an old trip. The Trips list says so.
+    const { data, error } = await client
       .from('trips')
       .select(TRIP_LIST_COLUMNS)
       .order('created_at', { ascending: false });
     if (error) throw error;
-    return Array.isArray(data) ? data : [];
+    const rows = Array.isArray(data) ? data : [];
+    return { rows, total: rows.length, scaling: false };
+  };
+
+  const fetchTripsByIds = async (ids = []) => {
+    const unique = [...new Set(ids.map((id) => String(id ?? '')).filter(Boolean))];
+    if (!unique.length) return [];
+    const chunks = [];
+    for (let index = 0; index < unique.length; index += 100) {
+      chunks.push(unique.slice(index, index + 100));
+    }
+    const results = await Promise.all(chunks.map((chunk) =>
+      getClient().from('trips').select(TRIP_LIST_COLUMNS).in('id', chunk)
+    ));
+    const rows = [];
+    for (const { data, error } of results) {
+      if (error) throw error;
+      rows.push(...(Array.isArray(data) ? data : []));
+    }
+    return rows;
+  };
+
+  const setTripArchived = async (tripId, archived) => {
+    const client = getClient();
+    if (tripScaling !== false) {
+      const { data, error } = await client.rpc('admin_set_trip_archive', {
+        p_trip_id: tripId,
+        p_archived: Boolean(archived),
+      });
+      if (!error) return data ?? null;
+      if (!isMissingSchema(error)) throw error;
+      tripScaling = false;
+    }
+    const { data, error } = await client
+      .from('trips')
+      .update({ archived_at: archived ? new Date().toISOString() : null })
+      .eq('id', tripId)
+      .select(TRIP_LIST_COLUMNS)
+      .single();
+    if (error) throw error;
+    return data;
   };
 
   /** True when the error means "that table/column/function is not in the schema yet". */
@@ -362,25 +434,107 @@ const AdminApi = (() => {
   // lists products instead of blanking the Produk tab.
   const PRODUCT_COLUMNS = `${PRODUCT_COLUMNS_BASE}, archived_at, trip_id`;
 
+  const PRODUCT_PAGE_SIZE = 25;
+
   let productCatalogSupported = false;
+  let productCatalogChecked = false;
   const supportsProductCatalog = () => productCatalogSupported;
   const productSelect = () => (productCatalogSupported ? PRODUCT_COLUMNS : PRODUCT_COLUMNS_BASE);
 
-  const fetchProducts = async () => {
-    const read = (columns) => getClient()
-      .from('products')
-      .select(columns)
-      .order('created_at', { ascending: false });
+  /**
+   * One page of products for the active or archived tab. The total is the
+   * server count for that tab, not the page length, so the UI can say "25 dari
+   * 140" and the Prev/Next bounds are real.
+   * @returns {Promise<{rows: object[], total: number}>}
+   */
+  const fetchProducts = async ({ archived = false, limit = PRODUCT_PAGE_SIZE, offset = 0 } = {}) => {
+    const client = getClient();
+    const read = (columns, withArchive) => {
+      let request = client.from('products').select(columns, { count: 'exact' });
+      if (withArchive) {
+        request = archived
+          ? request.not('archived_at', 'is', null)
+          : request.is('archived_at', null);
+      }
+      const from = Math.max(0, Math.trunc(Number(offset) || 0));
+      const size = Math.max(1, Math.trunc(Number(limit) || PRODUCT_PAGE_SIZE));
+      return request.order('created_at', { ascending: false }).range(from, from + size - 1);
+    };
 
-    let result = await read(PRODUCT_COLUMNS);
+    let result = await read(PRODUCT_COLUMNS, !productCatalogChecked || productCatalogSupported);
     if (result.error && isMissingSchema(result.error)) {
-      result = await read(PRODUCT_COLUMNS_BASE);
+      result = await read(PRODUCT_COLUMNS_BASE, false);
       productCatalogSupported = false;
+      productCatalogChecked = true;
     } else if (!result.error) {
       productCatalogSupported = true;
+      productCatalogChecked = true;
     }
     if (result.error) throw result.error;
-    return Array.isArray(result.data) ? result.data : [];
+    const rows = Array.isArray(result.data) ? result.data : [];
+    return { rows, total: typeof result.count === 'number' ? result.count : rows.length };
+  };
+
+  /** Both tab badges in one call; each is a `head: true` count, not a row read. */
+  const countProducts = async () => {
+    const client = getClient();
+    const count = async (archived) => {
+      const run = (withArchive) => {
+        let request = client.from('products').select('id', { count: 'exact', head: true });
+        if (withArchive) {
+          request = archived
+            ? request.not('archived_at', 'is', null)
+            : request.is('archived_at', null);
+        }
+        return request;
+      };
+      let result = await run(!productCatalogChecked || productCatalogSupported);
+      if (result.error && isMissingSchema(result.error)) {
+        productCatalogSupported = false;
+        productCatalogChecked = true;
+        if (archived) return 0; // a pre-0.21 database has no archive tab
+        result = await run(false);
+      }
+      if (result.error) throw result.error;
+      return Number(result.count) || 0;
+    };
+    if (productCatalogSupported === false && productCatalogChecked) {
+      return { active: await count(false), archived: 0 };
+    }
+    const [active, archived] = await Promise.all([count(false), count(true)]);
+    return { active, archived };
+  };
+
+  /** Names for the order rows, so a paginated product tab cannot blank them. */
+  const fetchProductsByIds = async (ids = []) => {
+    const unique = [...new Set(ids.map((id) => String(id ?? '')).filter(Boolean))];
+    if (!unique.length) return [];
+    const chunks = [];
+    for (let index = 0; index < unique.length; index += 100) {
+      chunks.push(unique.slice(index, index + 100));
+    }
+    const results = await Promise.all(chunks.map((chunk) =>
+      getClient().from('products').select('id, name').in('id', chunk)
+    ));
+    const rows = [];
+    for (const { data, error } of results) {
+      if (error) throw error;
+      rows.push(...(Array.isArray(data) ? data : []));
+    }
+    return rows;
+  };
+
+  /** The copy dialog loads one source trip instead of filtering the whole catalogue. */
+  const fetchProductsByTrip = async (tripId = '') => {
+    const id = String(tripId ?? '');
+    let request = getClient()
+      .from('products')
+      .select(productSelect())
+      .order('created_at', { ascending: false });
+    request = id ? request.eq('trip_id', id) : request.is('trip_id', null);
+    const { data, error } = await request;
+    if (error) throw error;
+    return Array.isArray(data) ? data : [];
   };
 
   const createProduct = async (row) => {
@@ -554,11 +708,26 @@ const AdminApi = (() => {
     if (pendingResult.error) console.warn('[Admin] pending count failed', pendingResult.error);
 
     const rows = Array.isArray(pageResult.data) ? pageResult.data : [];
+    // The product tab is a page now, so the order rows cannot borrow its array
+    // to resolve item names. Fetch just the products this page references.
+    const productIds = [];
+    rows.forEach((order) => {
+      (Array.isArray(order.order_items) ? order.order_items : []).forEach((item) => {
+        if (item?.product_id) productIds.push(item.product_id);
+      });
+    });
+    let orderProducts = [];
+    try {
+      orderProducts = await fetchProductsByIds(productIds);
+    } catch (error) {
+      console.warn('[Admin] order product names failed', error);
+    }
     return {
       rows,
       total: typeof pageResult.count === 'number' ? pageResult.count : rows.length,
       pending: typeof pendingResult.count === 'number' ? pendingResult.count : 0,
       attribution: tripAttribution !== false,
+      orderProducts,
     };
   };
 
@@ -712,15 +881,18 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, saveSettings, saveDefaultCourier, fetchTrips, startTrip, isMissingSchema,
+    fetchTrip, saveTrip, saveSettings, saveDefaultCourier, fetchTrips, fetchTripsByIds,
+    setTripArchived, supportsTripScaling, startTrip, isMissingSchema,
+    TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
-    fetchProducts, createProduct, updateProduct, restoreProduct, deleteProduct,
-    supportsProductCatalog, copyProducts,
+    fetchProducts, countProducts, fetchProductsByIds, fetchProductsByTrip,
+    createProduct, updateProduct, restoreProduct, deleteProduct,
+    supportsProductCatalog, copyProducts, PRODUCT_PAGE_SIZE,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus,
   };
@@ -735,9 +907,19 @@ const AdminStore = (() => {
   const state = {
     session: null,
     trip: null,        // the active trip as the storefront sees it (trip_settings mirror)
-    trips: [],         // every trip, newest first (0.11.0; empty until the migration runs)
-    products: [],      // active and archived rows (RLS shows both to an admin)
+    trips: [],          // the Trips-list page (0.22.0)
+    tripsTotal: 0,
+    tripsQuery: { search: '', includeArchived: false, page: 1 },
+    tripOptions: [],    // the order filter's options (searchable, recent first)
+    tripScalingSupported: false,
+    products: [],       // the current active/archived page (0.22.0)
     productsView: 'active', // 'active' | 'archived' (0.21.0)
+    productsPage: 1,
+    productsTotal: 0,
+    productsActiveTotal: 0,
+    productsArchivedTotal: 0,
+    productTrips: [],   // trips referenced by the product page, for row labels
+    orderProducts: [],  // products referenced by the order page, for item names
     orders: [],        // the rows on screen, not every order
     ordersTotal: 0,    // rows matching the current status/search/trip/courier filter
     ordersPending: 0,  // PENDING_DP across all pages
@@ -777,8 +959,18 @@ const AdminStore = (() => {
       session: null,
       trip: null,
       trips: [],
+      tripsTotal: 0,
+      tripsQuery: { search: '', includeArchived: false, page: 1 },
+      tripOptions: [],
+      tripScalingSupported: false,
       products: [],
       productsView: 'active',
+      productsPage: 1,
+      productsTotal: 0,
+      productsActiveTotal: 0,
+      productsArchivedTotal: 0,
+      productTrips: [],
+      orderProducts: [],
       orders: [],
       ordersTotal: 0,
       ordersPending: 0,
@@ -828,8 +1020,10 @@ const AdminUI = (() => {
       'products-view-active', 'products-view-archived',
       'products-view-active-count', 'products-view-archived-count',
       'products-copy-open', 'products-catalog-note',
+      'products-page-info', 'products-prev', 'products-next',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
-      'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-kurir', 'orders-sort',
+      'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-trip-search',
+      'orders-kurir', 'orders-sort',
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
@@ -838,6 +1032,8 @@ const AdminUI = (() => {
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
       'trip-start-products-fresh', 'trip-start-products-keep',
       'trip-start-archive-count', 'trip-start-products-note',
+      'trips-search', 'trips-show-archived', 'trips-note', 'trips-body', 'trips-empty',
+      'trips-page-info', 'trips-prev', 'trips-next',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
       'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
@@ -853,7 +1049,7 @@ const AdminUI = (() => {
       'setting-tagline', 'setting-tagline-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
-      'copy-dialog', 'copy-form', 'copy-trip', 'copy-all', 'copy-list', 'copy-empty',
+      'copy-dialog', 'copy-form', 'copy-trip', 'copy-trip-search', 'copy-all', 'copy-list', 'copy-empty',
       'copy-error', 'copy-cancel', 'copy-submit', 'copy-spinner', 'copy-submit-label',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
       'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
@@ -865,6 +1061,7 @@ const AdminUI = (() => {
     });
 
     els.tplProductRow = document.getElementById('tpl-product-row');
+    els.tplTripRow = document.getElementById('tpl-trip-row');
     els.tplOrderRow = document.getElementById('tpl-order-row');
     els.tabs = Array.from(document.querySelectorAll('[data-tab]'));
     els.panels = {
@@ -1169,13 +1366,17 @@ const AdminUI = (() => {
     return row;
   };
 
-  const renderProducts = (products, { view = 'active', trips = [] } = {}) => {
+  const renderProducts = (products, {
+    view = 'active', trips = [], total = 0, activeTotal = 0, archivedTotal = 0,
+    page = 1, pageSize = 25,
+  } = {}) => {
     const all = Array.isArray(products) ? products : [];
     const showArchived = view === 'archived';
     const list = all.filter((product) => isArchived(product) === showArchived);
+    const activeCount = Number.isFinite(Number(activeTotal)) ? Number(activeTotal) : all.length;
+    const archivedCount = Number.isFinite(Number(archivedTotal)) ? Number(archivedTotal) : 0;
+    const totalCount = Number.isFinite(Number(total)) ? Number(total) : list.length;
 
-    const archivedCount = all.filter(isArchived).length;
-    const activeCount = all.length - archivedCount;
     if (els.productsViewActiveCount) {
       els.productsViewActiveCount.textContent = activeCount ? `(${activeCount})` : '';
     }
@@ -1189,7 +1390,7 @@ const AdminUI = (() => {
       els.productsEmpty.textContent = showArchived
         ? 'Belum ada produk di arsip.'
         : 'Belum ada produk. Tambahkan produk pertama di form atas.';
-      els.productsEmpty.classList.toggle('hidden', list.length > 0);
+      els.productsEmpty.classList.toggle('hidden', totalCount > 0);
     }
     if (els.productsCount) {
       const totals = list.reduce((acc, item) => {
@@ -1201,10 +1402,21 @@ const AdminUI = (() => {
         }
         return acc;
       }, { left: 0, per: 0, known: false });
+      const pageLabel = totalCount > list.length
+        ? `${list.length} dari ${totalCount} produk`
+        : `${list.length} produk`;
       els.productsCount.textContent = list.length
-        ? `${list.length} produk · ${totals.left}${totals.known ? ` dari ${totals.per}` : ''} kuota`
+        ? `${pageLabel} · ${totals.left}${totals.known ? ` dari ${totals.per}` : ''} kuota halaman ini`
         : '';
     }
+
+    const pages = Math.max(1, Math.ceil(totalCount / Math.max(1, pageSize)));
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    if (els.productsPageInfo) {
+      els.productsPageInfo.textContent = totalCount ? `Halaman ${current} dari ${pages}` : '';
+    }
+    if (els.productsPrev) els.productsPrev.disabled = current <= 1;
+    if (els.productsNext) els.productsNext.disabled = current >= pages;
 
     const fragment = document.createDocumentFragment();
     list.forEach((product) => fragment.append(buildProductRow(product, { archived: showArchived, trips })));
@@ -1231,10 +1443,11 @@ const AdminUI = (() => {
   };
 
   /** The Trip tab warns how many products a FRESH start will archive. */
-  const renderStartTripArchiveCount = (products) => {
+  const renderStartTripArchiveCount = (activeTotal) => {
     if (!els.tripStartArchiveCount) return;
-    const list = Array.isArray(products) ? products : [];
-    const active = list.filter((product) => !isArchived(product)).length;
+    const active = Array.isArray(activeTotal)
+      ? activeTotal.filter((product) => !isArchived(product)).length
+      : Math.max(0, Math.trunc(Number(activeTotal) || 0));
     const fresh = els.tripStartProductsFresh?.checked !== false;
     els.tripStartArchiveCount.textContent = fresh && active > 0
       ? `${active} produk aktif akan diarsipkan dan hilang dari toko.`
@@ -1591,15 +1804,22 @@ const AdminUI = (() => {
     els.ordersSort.dataset.ready = '1';
   };
 
+  const tripOptionLabel = (trip) => {
+    const parts = [`${tripCode(trip)} · ${tripLabel(trip)}`];
+    if (trip?.is_active) parts.push('aktif');
+    if (trip?.archived_at) parts.push('arsip');
+    return parts.join(' · ');
+  };
+
   /**
-   * Rebuilds the trip filter. Options are rebuilt rather than appended because
-   * starting a new trip adds one while the panel is open.
-   * @param {object[]} trips newest first
+   * Rebuilds the trip filter. The list is one page/search from the RPC, so a
+   * selected trip that is not in the new page is kept as an extra option
+   * instead of silently resetting the order filter to "Semua trip".
    */
-  const renderTripFilterOptions = (trips) => {
+  const renderTripFilterOptions = (trips, { selected = ORDER_FILTER_ALL, selectedTrip = null, scalingSupported = false } = {}) => {
     if (!els.ordersTrip) return;
     const list = Array.isArray(trips) ? trips : [];
-    const previous = els.ordersTrip.value || ORDER_FILTER_ALL;
+    const previous = String(selected ?? '') || els.ordersTrip.value || ORDER_FILTER_ALL;
 
     const all = document.createElement('option');
     all.value = ORDER_FILTER_ALL;
@@ -1610,13 +1830,78 @@ const AdminUI = (() => {
     list.forEach((trip) => {
       const option = document.createElement('option');
       option.value = String(trip?.id ?? '');
-      option.textContent = `${tripLabel(trip)}${trip?.is_active ? ' · aktif' : ''}`;
+      option.textContent = tripOptionLabel(trip);
       fragment.append(option);
     });
-    els.ordersTrip.replaceChildren(fragment);
 
     const values = [ORDER_FILTER_ALL, ...list.map((trip) => String(trip?.id ?? ''))];
+    if (previous !== ORDER_FILTER_ALL && !values.includes(previous) && selectedTrip) {
+      const option = document.createElement('option');
+      option.value = previous;
+      option.textContent = tripOptionLabel(selectedTrip);
+      fragment.append(option);
+      values.push(previous);
+    }
+    els.ordersTrip.replaceChildren(fragment);
     els.ordersTrip.value = values.includes(previous) ? previous : ORDER_FILTER_ALL;
+    els.ordersTripSearch?.classList.toggle('hidden', !scalingSupported);
+  };
+
+  const buildTripRow = (trip) => {
+    const row = els.tplTripRow.content.firstElementChild.cloneNode(true);
+    row.dataset.tripId = String(trip?.id ?? '');
+    row.dataset.archived = String(Boolean(trip?.archived_at));
+    row.dataset.active = String(Boolean(trip?.is_active));
+
+    row.querySelector('[data-city]').textContent = tripCode(trip);
+    const meta = [tripLabel(trip)];
+    if (trip?.is_active) meta.push('Aktif');
+    if (trip?.archived_at) meta.push('Arsip');
+    row.querySelector('[data-meta]').textContent = meta.join(' · ');
+    row.querySelector('[data-orders]').textContent = Number.isFinite(Number(trip?.order_count))
+      ? String(Math.max(0, Math.trunc(Number(trip.order_count))))
+      : '—';
+    row.querySelector('[data-products]').textContent = Number.isFinite(Number(trip?.product_count))
+      ? String(Math.max(0, Math.trunc(Number(trip.product_count))))
+      : '—';
+
+    const archive = row.querySelector('[data-trip-action="archive"]');
+    const restore = row.querySelector('[data-trip-action="restore"]');
+    const copy = row.querySelector('[data-trip-action="copy"]');
+    archive.classList.toggle('hidden', Boolean(trip?.is_active) || Boolean(trip?.archived_at));
+    restore.classList.toggle('hidden', !trip?.archived_at);
+    copy.classList.toggle('hidden', Boolean(trip?.is_active));
+    archive.setAttribute('aria-label', `Arsipkan trip ${trip?.city ?? ''}`);
+    restore.setAttribute('aria-label', `Pulihkan trip ${trip?.city ?? ''}`);
+    copy.setAttribute('aria-label', `Salin produk dari trip ${trip?.city ?? ''}`);
+    return row;
+  };
+
+  const renderTripsList = (trips, { total = 0, page = 1, pageSize = 10, includeArchived = false, scalingSupported = false } = {}) => {
+    if (!els.tripsBody) return;
+    const list = Array.isArray(trips) ? trips : [];
+    const fragment = document.createDocumentFragment();
+    list.forEach((trip) => fragment.append(buildTripRow(trip)));
+    els.tripsBody.replaceChildren(fragment);
+    els.tripsEmpty?.classList.toggle('hidden', list.length > 0);
+    els.tripsNote?.classList.toggle('hidden', scalingSupported);
+    if (els.tripsShowArchived) {
+      els.tripsShowArchived.checked = Boolean(includeArchived);
+      els.tripsShowArchived.disabled = !scalingSupported;
+    }
+    if (els.tripsSearch) els.tripsSearch.disabled = !scalingSupported;
+
+    const pages = scalingSupported
+      ? Math.max(1, Math.ceil((Number(total) || 0) / Math.max(1, pageSize)))
+      : 1;
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    if (els.tripsPageInfo) {
+      els.tripsPageInfo.textContent = total
+        ? (scalingSupported ? `Halaman ${current} dari ${pages} · ${total} trip` : `${total} trip`)
+        : '';
+    }
+    if (els.tripsPrev) els.tripsPrev.disabled = !scalingSupported || current <= 1;
+    if (els.tripsNext) els.tripsNext.disabled = !scalingSupported || current >= pages;
   };
 
   /**
@@ -1627,6 +1912,7 @@ const AdminUI = (() => {
   const setTripAttributionAvailable = (available) => {
     els.ordersTripField?.classList.toggle('hidden', !available);
     els.ordersTripNote?.classList.toggle('hidden', available);
+    els.ordersTripSearch?.classList.toggle('hidden', !available || !AdminApi.supportsTripScaling());
   };
 
   /** Without 0.13.0 the tagline column is not there: disable it and say what to run. */
@@ -2376,6 +2662,7 @@ const AdminUI = (() => {
   const setCopyBusy = (busy) => {
     if (els.copySubmit) els.copySubmit.disabled = busy;
     if (els.copyTrip) els.copyTrip.disabled = busy;
+    if (els.copyTripSearch) els.copyTripSearch.disabled = busy || !AdminApi.supportsTripScaling();
     if (els.copyAll) els.copyAll.disabled = busy;
     if (els.copyCancel) els.copyCancel.disabled = busy;
     els.copySpinner?.classList.toggle('hidden', !busy);
@@ -2456,10 +2743,10 @@ const AdminUI = (() => {
     return list;
   };
 
-  const renderCopyTrips = (trips, products) => {
-    if (!els.copyTrip) return;
+  const renderCopyTrips = (trips, { selected = '', hasUnattributed = false } = {}) => {
+    if (!els.copyTrip) return '';
     const list = Array.isArray(trips) ? trips : [];
-    const rows = Array.isArray(products) ? products : [];
+    const previous = String(selected ?? '') || els.copyTrip.value || '';
     const fragment = document.createDocumentFragment();
 
     // The active trip is the destination, not a source: duplicating inside one
@@ -2467,30 +2754,31 @@ const AdminUI = (() => {
     list.filter((trip) => !trip?.is_active).forEach((trip) => {
       const option = document.createElement('option');
       option.value = String(trip?.id ?? '');
-      option.textContent = tripLabel(trip);
+      option.textContent = `${tripCode(trip)} · ${tripLabel(trip)}${trip?.archived_at ? ' · arsip' : ''}`;
       fragment.append(option);
     });
 
-    if (rows.some((product) => !product.trip_id)) {
+    if (hasUnattributed) {
       const option = document.createElement('option');
       option.value = '';
       option.textContent = 'Tanpa trip';
       fragment.append(option);
     }
     els.copyTrip.replaceChildren(fragment);
+    const values = Array.from(els.copyTrip.options).map((option) => option.value);
+    els.copyTrip.value = values.includes(previous) ? previous : (values[0] ?? '');
+    if (els.copyTripSearch) els.copyTripSearch.disabled = !AdminApi.supportsTripScaling();
+    return els.copyTrip.value;
   };
 
-  const openCopyDialog = ({ trips = [], products = [], tripId = '', productId = '' } = {}) => {
+  const openCopyDialog = ({ trips = [], products = [], tripId = '', productId = '', hasUnattributed = false } = {}) => {
     if (!els.copyDialog?.showModal) return false;
     if (!AdminApi.supportsProductCatalog()) {
       showCopyError('Migrasi 0.21.0 belum dijalankan, jadi salin produk belum aktif.');
       return false;
     }
-    renderCopyTrips(trips, products);
-    const source = String(tripId ?? '');
-    const hasSource = Array.from(els.copyTrip.options).some((option) => option.value === source);
-    els.copyTrip.value = hasSource ? source : (els.copyTrip.options[0]?.value ?? '');
-    renderCopyProducts(products, els.copyTrip.value);
+    const source = renderCopyTrips(trips, { selected: tripId, hasUnattributed });
+    renderCopyProducts(products, source);
 
     if (productId) {
       const row = Array.from(els.copyList?.querySelectorAll('[data-copy-product]') ?? [])
@@ -2559,6 +2847,7 @@ const AdminUI = (() => {
     setProductCatalogAvailable,
     setProductsView,
     renderStartTripArchiveCount,
+    renderTripsList,
     renderOrders,
     buildContactLink,
     renderTemplates,
@@ -2640,14 +2929,29 @@ const AdminApp = (() => {
   const render = (state) => {
     if (!state.session) return; // signed out: nothing to paint
     AdminUI.setSessionEmail(state.session.user?.email);
-    AdminUI.renderProducts(state.products, { view: state.productsView, trips: state.trips });
-    AdminUI.renderStartTripArchiveCount(state.products);
+    AdminUI.renderProducts(state.products, {
+      view: state.productsView,
+      trips: state.productTrips,
+      total: state.productsTotal,
+      activeTotal: state.productsActiveTotal,
+      archivedTotal: state.productsArchivedTotal,
+      page: state.productsPage,
+      pageSize: AdminApi.PRODUCT_PAGE_SIZE,
+    });
+    AdminUI.renderStartTripArchiveCount(state.productsActiveTotal);
+    AdminUI.renderTripsList(state.trips, {
+      total: state.tripsTotal,
+      page: state.tripsQuery.page,
+      pageSize: AdminApi.TRIP_PAGE_SIZE,
+      includeArchived: state.tripsQuery.includeArchived,
+      scalingSupported: state.tripScalingSupported,
+    });
     AdminUI.renderBankList(state.bankAccounts);
     AdminUI.renderCourierDefaultOptions();
     AdminUI.renderLookupList('couriers', state.lookups.couriers, {
       defaultCourier: state.trip?.default_courier,
     });
-    AdminUI.renderOrders(state.orders, state.products, {
+    AdminUI.renderOrders(state.orders, state.orderProducts, {
       total: state.ordersTotal,
       page: state.ordersQuery.page,
       pending: state.ordersPending,
@@ -2655,7 +2959,7 @@ const AdminApp = (() => {
       search: state.ordersQuery.search,
       trip: state.ordersQuery.trip,
       courier: state.ordersQuery.courier,
-      trips: state.trips,
+      trips: state.tripOptions,
     });
 
     const current = state.editingId ? state.products.find((product) => product.id === state.editingId) : null;
@@ -2708,14 +3012,22 @@ const AdminApp = (() => {
   const loadAll = async () => {
     const loadedQueryKey = orderQueryKey(AdminStore.get().ordersQuery);
     const session = AdminStore.get().session;
+    const view = AdminStore.get().productsView;
+    const productPage = Math.max(1, AdminStore.get().productsPage);
+    const tripsQuery = AdminStore.get().tripsQuery;
+    const productOffset = (productPage - 1) * AdminApi.PRODUCT_PAGE_SIZE;
+    const tripOffset = (Math.max(1, tripsQuery.page) - 1) * AdminApi.TRIP_PAGE_SIZE;
+
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
-    const [probe, tripResult, productsResult, ordersResult, tripsResult, banksResult] = await Promise.allSettled([
+    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
-      AdminApi.fetchProducts(),
+      AdminApi.fetchProducts({ archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
+      AdminApi.countProducts(),
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
-      AdminApi.fetchTrips(),
+      AdminApi.fetchTrips({ search: tripsQuery.search, limit: AdminApi.TRIP_PAGE_SIZE, offset: tripOffset, includeArchived: tripsQuery.includeArchived }),
+      AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true }),
       AdminApi.fetchBankAccounts(),
     ]);
     // Signed out (or replaced by another session) while the reads were running:
@@ -2732,22 +3044,52 @@ const AdminApp = (() => {
     const orders =
       ordersResult.status === 'fulfilled'
         ? ordersResult.value
-        : { rows: [], total: 0, pending: 0, attribution: true };
-    const trips = tripsResult.status === 'fulfilled' ? tripsResult.value : [];
+        : { rows: [], total: 0, pending: 0, attribution: true, orderProducts: [] };
+    const products = productsResult.status === 'fulfilled'
+      ? productsResult.value
+      : { rows: [], total: 0 };
+    const counts = countsResult.status === 'fulfilled'
+      ? countsResult.value
+      : { active: 0, archived: 0 };
+    const trips = tripsResult.status === 'fulfilled'
+      ? tripsResult.value
+      : { rows: [], total: 0, scaling: false };
+    const tripOptions = tripOptionsResult.status === 'fulfilled'
+      ? tripOptionsResult.value
+      : { rows: [], total: 0, scaling: false };
     // Both must hold: the columns on orders, and the table to label them with.
     const attribution = orders.attribution !== false && tripsResult.status === 'fulfilled';
     const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
+    const activeTotal = countsResult.status === 'fulfilled'
+      ? counts.active
+      : products.rows.filter((product) => !product.archived_at).length;
+    const archivedTotal = countsResult.status === 'fulfilled'
+      ? counts.archived
+      : products.rows.filter((product) => product.archived_at).length;
+
+    const productTrips = products.rows.length
+      ? await AdminApi.fetchTripsByIds(products.rows.map((product) => product.trip_id)).catch(() => [])
+      : [];
+    if (!session || AdminStore.get().session !== session) return;
+
     // A filter changed while the first read was running: its rows belong to a
     // query the controls no longer show, so leave the order state to that load.
     const orderState = orderQueryKey(AdminStore.get().ordersQuery) === loadedQueryKey
-      ? { orders: orders.rows, ordersTotal: orders.total, ordersPending: orders.pending }
+      ? { orders: orders.rows, ordersTotal: orders.total, ordersPending: orders.pending, orderProducts: orders.orderProducts ?? [] }
       : {};
 
     AdminStore.set({
       trip,
       settingsLoaded: tripResult.status === 'fulfilled',
-      trips: attribution ? trips : [],
-      products: productsResult.status === 'fulfilled' ? productsResult.value : [],
+      trips: attribution ? trips.rows : [],
+      tripsTotal: attribution ? trips.total : 0,
+      tripScalingSupported: Boolean(trips.scaling || tripOptions.scaling),
+      tripOptions: attribution ? tripOptions.rows : [],
+      products: products.rows,
+      productsTotal: products.total,
+      productsActiveTotal: activeTotal,
+      productsArchivedTotal: archivedTotal,
+      productTrips,
       ...orderState,
       bankAccounts,
       loaded: true,
@@ -2765,8 +3107,15 @@ const AdminApp = (() => {
     AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
     AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
-    AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
-    if (attribution) AdminUI.renderTripFilterOptions(trips);
+    AdminUI.renderStartTripArchiveCount(activeTotal);
+    if (attribution) {
+      const selected = AdminStore.get().ordersQuery.trip;
+      AdminUI.renderTripFilterOptions(tripOptions.rows, {
+        selected,
+        selectedTrip: tripOptions.rows.find((item) => item.id === selected) ?? null,
+        scalingSupported: Boolean(trips.scaling || tripOptions.scaling),
+      });
+    }
 
     // The probe may have withdrawn Disiapkan from the menus, so repaint them.
     AdminUI.renderOrderFilterOptions();
@@ -2813,6 +3162,9 @@ const AdminApp = (() => {
     }
     if (tripsResult.status === 'rejected' && !AdminApi.isMissingSchema(tripsResult.reason)) {
       AdminUI.showToast(`Daftar trip gagal dimuat: ${mapDbError(tripsResult.reason)}`, 'error');
+    }
+    if (countsResult.status === 'rejected') {
+      console.warn('[Admin] product counts failed', countsResult.reason);
     }
   };
 
@@ -2868,7 +3220,12 @@ const AdminApp = (() => {
         return false;
       }
 
-      AdminStore.set({ orders: result.rows, ordersTotal: result.total, ordersPending: result.pending });
+      AdminStore.set({
+        orders: result.rows,
+        ordersTotal: result.total,
+        ordersPending: result.pending,
+        orderProducts: result.orderProducts ?? [],
+      });
       return true;
     } catch (error) {
       console.error('[Admin] load orders failed', error);
@@ -2896,21 +3253,117 @@ const AdminApp = (() => {
     loadOrders();
   };
 
-  /** Re-reads the trip list and repaints the filter. Follow-up work: never throws. */
+  /** Re-reads the Trips page and the order-filter options. Follow-up work: never throws. */
   const refreshTrips = async () => {
     const session = AdminStore.get().session;
     if (!session) return [];
     try {
-      const trips = await AdminApi.fetchTrips();
+      const query = AdminStore.get().tripsQuery;
+      const offset = (Math.max(1, query.page) - 1) * AdminApi.TRIP_PAGE_SIZE;
+      const [list, options] = await Promise.all([
+        AdminApi.fetchTrips({
+          search: query.search,
+          limit: AdminApi.TRIP_PAGE_SIZE,
+          offset,
+          includeArchived: query.includeArchived,
+        }),
+        AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true }),
+      ]);
       if (AdminStore.get().session !== session) return [];
-      AdminStore.set({ trips });
-      AdminUI.renderTripFilterOptions(trips);
+      const scalingSupported = Boolean(list.scaling || options.scaling);
+      AdminStore.set({
+        trips: list.rows,
+        tripsTotal: list.total,
+        tripOptions: options.rows,
+        tripScalingSupported: scalingSupported,
+      });
+      const selected = AdminStore.get().ordersQuery.trip;
+      AdminUI.renderTripFilterOptions(options.rows, {
+        selected,
+        selectedTrip: options.rows.find((item) => item.id === selected) ?? null,
+        scalingSupported,
+      });
       AdminUI.setTripAttributionAvailable(true);
-      return trips;
+      return list.rows;
     } catch (error) {
       if (AdminStore.get().session !== session) return [];
       if (!AdminApi.isMissingSchema(error)) console.error('[Admin] refresh trips failed', error);
       return [];
+    }
+  };
+
+  const loadTrips = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    const query = AdminStore.get().tripsQuery;
+    const offset = (Math.max(1, query.page) - 1) * AdminApi.TRIP_PAGE_SIZE;
+    try {
+      const list = await AdminApi.fetchTrips({
+        search: query.search,
+        limit: AdminApi.TRIP_PAGE_SIZE,
+        offset,
+        includeArchived: query.includeArchived,
+      });
+      if (AdminStore.get().session !== session) return;
+      AdminStore.set({
+        trips: list.rows,
+        tripsTotal: list.total,
+        tripScalingSupported: Boolean(list.scaling),
+      });
+    } catch (error) {
+      if (AdminStore.get().session !== session) return;
+      if (!AdminApi.isMissingSchema(error)) {
+        AdminUI.showToast(`Daftar trip gagal dimuat: ${mapDbError(error)}`, 'error');
+      }
+    }
+  };
+
+  const queueTripSearch = debounce((term) => {
+    const query = AdminStore.get().tripsQuery;
+    AdminStore.set({ tripsQuery: { ...query, search: String(term ?? '').trim(), page: 1 } });
+    loadTrips();
+  }, 300);
+
+  const toggleTripsArchived = (checked) => {
+    const query = AdminStore.get().tripsQuery;
+    AdminStore.set({ tripsQuery: { ...query, includeArchived: Boolean(checked), page: 1 } });
+    loadTrips();
+  };
+
+  const goToTripsPage = (delta) => {
+    const { tripsQuery, tripsTotal } = AdminStore.get();
+    const pages = Math.max(1, Math.ceil(tripsTotal / AdminApi.TRIP_PAGE_SIZE));
+    const page = Math.min(Math.max(1, tripsQuery.page + delta), pages);
+    if (page === tripsQuery.page) return;
+    AdminStore.set({ tripsQuery: { ...tripsQuery, page } });
+    loadTrips();
+  };
+
+  const handleTripArchive = async (tripId, archived, button) => {
+    if (!tripId || button?.disabled) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await AdminApi.setTripArchived(tripId, archived);
+      await loadTrips();
+      await refreshTrips();
+      AdminUI.showToast(archived ? 'Trip diarsipkan.' : 'Trip dipulihkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] setTripArchived failed', error);
+      const code = String(error?.code ?? '');
+      AdminUI.showToast(
+        code === '22023' || error?.hint === 'TRIP_ACTIVE'
+          ? 'Trip aktif tidak bisa diarsipkan. Mulai trip baru untuk mengarsipkannya.'
+          : mapDbError(error),
+        'error'
+      );
+    } finally {
+      if (button?.isConnected) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
     }
   };
 
@@ -2925,6 +3378,34 @@ const AdminApp = (() => {
 
   /** Typing should cost one request, not one per key. */
   const queueOrderSearch = debounce(applyOrderFilters, 300);
+
+  /** The trip filter is a search over one page of trips, not the whole table. */
+  const queueTripFilterSearch = debounce(async (term) => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    try {
+      const { rows } = await AdminApi.fetchTrips({
+        search: String(term ?? '').trim(),
+        limit: AdminApi.TRIP_OPTION_LIMIT,
+        includeArchived: true,
+      });
+      if (AdminStore.get().session !== session) return;
+      const selected = AdminStore.get().ordersQuery.trip;
+      // Keep the current filter visible when the search no longer matches it.
+      const selectedTrip = rows.find((item) => item.id === selected)
+        ?? AdminStore.get().tripOptions.find((item) => item.id === selected)
+        ?? null;
+      AdminStore.set({ tripOptions: rows });
+      AdminUI.renderTripFilterOptions(rows, {
+        selected,
+        selectedTrip,
+        scalingSupported: true,
+      });
+    } catch (error) {
+      if (AdminStore.get().session !== session) return;
+      if (!AdminApi.isMissingSchema(error)) console.error('[Admin] trip filter search failed', error);
+    }
+  }, 300);
 
   /**
    * Reflects a status change in the loaded page. When a status filter is on and
@@ -3249,7 +3730,13 @@ const AdminApp = (() => {
       AdminUI.fillTripForm(saved);
       AdminUI.fillSettingsForm(saved);
       // Trip labels in the Pesanan filter carry formatted dates too.
-      AdminUI.renderTripFilterOptions(AdminStore.get().trips);
+      const selected = AdminStore.get().ordersQuery.trip;
+      const options = AdminStore.get().tripOptions;
+      AdminUI.renderTripFilterOptions(options, {
+        selected,
+        selectedTrip: options.find((item) => item.id === selected) ?? null,
+        scalingSupported: AdminStore.get().tripScalingSupported,
+      });
       AdminUI.setSettingsSavedAt(new Date());
       AdminUI.showToast('Pengaturan toko disimpan.', 'success');
     } catch (error) {
@@ -3367,6 +3854,13 @@ const AdminApp = (() => {
       });
       if (AdminStore.get().session !== session) return;
 
+      // A new trip is the newest row: show page 1 with no search so the admin
+      // sees it, and put the Produk tab back on the active catalogue.
+      AdminStore.set({
+        productsView: 'active',
+        productsPage: 1,
+        tripsQuery: { search: '', includeArchived: false, page: 1 },
+      });
       await refreshTrips();
       // FRESH archived the old catalogue; KEEP restocked it. Either way the
       // Produk tab is one trip out of date until this read lands.
@@ -3377,7 +3871,6 @@ const AdminApp = (() => {
       AdminStore.set({
         trip: mirror,
         settingsLoaded: Boolean(mirror),
-        productsView: 'active',
         ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
       });
       if (mirror) AdminUI.fillTripForm(mirror);
@@ -3385,7 +3878,7 @@ const AdminApp = (() => {
       // form.reset() restores the markup default (FRESH); re-apply the
       // capability so an older database lands back on KEEP.
       AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
-      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().productsActiveTotal);
       AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
       const archived = Math.max(0, Math.trunc(Number(started?.archived) || 0));
       const restocked = Math.max(0, Math.trunc(Number(started?.restocked) || 0));
@@ -3408,26 +3901,74 @@ const AdminApp = (() => {
 
   /* ------------------------------------------------------- product archive */
   const handleProductsView = (view) => {
-    AdminStore.set({ productsView: AdminUI.setProductsView(view) });
+    if (AdminStore.get().editingId) cancelEditProduct();
+    AdminStore.set({ productsView: AdminUI.setProductsView(view), productsPage: 1 });
+    loadProducts();
   };
 
-  const openCopy = ({ tripId = '', productId = '' } = {}) => {
+  const openCopy = async ({ tripId = '', productId = '' } = {}) => {
     if (!AdminApi.supportsProductCatalog()) {
       AdminUI.showToast('Migrasi 0.21.0 belum dijalankan, jadi salin produk belum aktif.', 'error');
       return;
     }
-    const state = AdminStore.get();
-    AdminUI.openCopyDialog({
-      trips: state.trips,
-      products: state.products,
-      tripId,
-      productId,
-    });
+    const session = AdminStore.get().session;
+    if (!session) return;
+    try {
+      const options = await AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true });
+      if (AdminStore.get().session !== session) return;
+      let trips = options.rows;
+      if (tripId && !trips.some((trip) => trip.id === tripId)) {
+        const extra = await AdminApi.fetchTripsByIds([tripId]);
+        trips = [...extra, ...trips];
+      }
+      // The active trip is the destination; a product row from it still opens
+      // the dialog, but the source falls back to the newest non-active trip.
+      const source = tripId && trips.some((trip) => trip.id === tripId && !trip.is_active)
+        ? tripId
+        : (trips.find((trip) => !trip.is_active)?.id ?? '');
+      const products = source ? await AdminApi.fetchProductsByTrip(source) : [];
+      if (AdminStore.get().session !== session) return;
+      AdminUI.openCopyDialog({ trips, products, tripId: source, productId, hasUnattributed: false });
+    } catch (error) {
+      console.error('[Admin] open copy failed', error);
+      AdminUI.showToast(`Gagal memuat trip sumber: ${mapDbError(error)}`, 'error');
+    }
   };
 
-  const handleCopyTripChange = () => {
-    AdminUI.renderCopyProducts(AdminStore.get().products, AdminUI.els.copyTrip?.value ?? '');
+  const handleCopyTripChange = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    const source = String(AdminUI.els.copyTrip?.value ?? '');
+    AdminUI.showCopyError('');
+    try {
+      const products = source ? await AdminApi.fetchProductsByTrip(source) : [];
+      if (AdminStore.get().session !== session) return;
+      AdminUI.renderCopyProducts(products, source);
+    } catch (error) {
+      console.error('[Admin] copy source products failed', error);
+      AdminUI.showCopyError(mapDbError(error));
+      AdminUI.renderCopyProducts([], source);
+    }
   };
+
+  const queueCopyTripSearch = debounce(async (term) => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    try {
+      const { rows } = await AdminApi.fetchTrips({
+        search: String(term ?? '').trim(),
+        limit: AdminApi.TRIP_OPTION_LIMIT,
+        includeArchived: true,
+      });
+      if (AdminStore.get().session !== session) return;
+      const previous = AdminUI.els.copyTrip?.value ?? '';
+      const selected = AdminUI.renderCopyTrips(rows, { selected: previous, hasUnattributed: false });
+      if (selected !== previous) await handleCopyTripChange();
+    } catch (error) {
+      if (AdminStore.get().session !== session) return;
+      if (!AdminApi.isMissingSchema(error)) AdminUI.showCopyError(mapDbError(error));
+    }
+  }, 300);
 
   const handleCopySubmit = async (event) => {
     event.preventDefault();
@@ -3462,9 +4003,9 @@ const AdminApp = (() => {
       if (AdminStore.get().session !== session) return;
       const copied = Math.max(0, Math.trunc(Number(result?.copied) || 0));
       AdminUI.closeCopyDialog();
-      await refreshProductQuotas();
-      AdminStore.set({ productsView: 'active' });
+      AdminStore.set({ productsView: 'active', productsPage: 1 });
       AdminUI.setProductsView('active');
+      await refreshProductQuotas();
       AdminUI.showToast(`${copied} produk disalin ke trip aktif.`, 'success');
     } catch (error) {
       console.error('[Admin] copy products failed', error);
@@ -3587,13 +4128,10 @@ const AdminApp = (() => {
         });
       }
 
-      const products = editingId
-        ? AdminStore.get().products.map((product) => (product.id === saved.id ? saved : product))
-        : [saved, ...AdminStore.get().products];
-
-      AdminStore.set({ products, editingId: null });
+      AdminStore.set({ editingId: null, ...(editingId ? {} : { productsPage: 1 }) });
       AdminUI.renderProductForm(null);
       AdminUI.showToast(editingId ? 'Produk diperbarui.' : 'Produk ditambahkan.', 'success');
+      await loadProducts();
       els.productName.focus();
     } catch (error) {
       console.error('[Admin] save product failed', error);
@@ -3653,11 +4191,11 @@ const AdminApp = (() => {
     try {
       await AdminApi.deleteProduct(productId);
       AdminStore.set({
-        products: AdminStore.get().products.filter((item) => item.id !== productId),
         editingId: AdminStore.get().editingId === productId ? null : AdminStore.get().editingId,
       });
       if (AdminUI.editingId() === productId) AdminUI.renderProductForm(null);
       AdminUI.showToast('Produk dihapus.', 'info');
+      await loadProducts();
     } catch (error) {
       console.error('[Admin] deleteProduct failed', error);
       AdminUI.showToast(mapDbError(error), 'error');
@@ -3679,10 +4217,8 @@ const AdminApp = (() => {
     try {
       const product = await AdminApi.restoreProduct(productId);
       if (!product) throw new Error('Produk tidak ditemukan.');
-      AdminStore.set({
-        products: AdminStore.get().products.map((item) => (item.id === productId ? product : item)),
-      });
       AdminUI.showToast('Produk dipulihkan ke katalog aktif.', 'success');
+      await loadProducts();
     } catch (error) {
       console.error('[Admin] restoreProduct failed', error);
       AdminUI.showToast(mapDbError(error), 'error');
@@ -3696,20 +4232,55 @@ const AdminApp = (() => {
   /* ---------------------------------------------------------------- orders */
   /* Quota is compensated inside the RPC; re-read it so the product tab stops
      showing the pre-cancel numbers. Failures are non-fatal. */
-  const refreshProductQuotas = async () => {
+  const loadProducts = async () => {
     const session = AdminStore.get().session;
     if (!session) return;
+    const view = AdminStore.get().productsView;
+    const page = Math.max(1, AdminStore.get().productsPage);
+    const offset = (page - 1) * AdminApi.PRODUCT_PAGE_SIZE;
     try {
-      const products = await AdminApi.fetchProducts();
+      const [products, counts] = await Promise.all([
+        AdminApi.fetchProducts({ archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset }),
+        AdminApi.countProducts(),
+      ]);
       if (AdminStore.get().session !== session) return;
-      AdminStore.set({ products });
+      // A page can fall off the end after a delete or a view change.
+      if (products.rows.length === 0 && products.total > 0 && page > 1) {
+        const last = Math.ceil(products.total / AdminApi.PRODUCT_PAGE_SIZE);
+        AdminStore.set({ productsPage: last });
+        return loadProducts();
+      }
+      const productTrips = products.rows.length
+        ? await AdminApi.fetchTripsByIds(products.rows.map((product) => product.trip_id)).catch(() => [])
+        : [];
+      if (AdminStore.get().session !== session) return;
+      AdminStore.set({
+        products: products.rows,
+        productsTotal: products.total,
+        productsActiveTotal: counts.active,
+        productsArchivedTotal: counts.archived,
+        productTrips,
+      });
       AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
-      AdminUI.renderStartTripArchiveCount(products);
+      AdminUI.renderStartTripArchiveCount(counts.active);
     } catch (error) {
       if (AdminStore.get().session !== session) return;
-      console.error('[Admin] quota refresh failed', error);
+      console.error('[Admin] product page failed', error);
+      AdminUI.showToast(`Produk gagal dimuat: ${mapDbError(error)}`, 'error');
     }
   };
+
+  const goToProductsPage = (delta) => {
+    const { productsPage, productsTotal } = AdminStore.get();
+    const pages = Math.max(1, Math.ceil(productsTotal / AdminApi.PRODUCT_PAGE_SIZE));
+    const page = Math.min(Math.max(1, productsPage + delta), pages);
+    if (page === productsPage) return;
+    if (AdminStore.get().editingId) cancelEditProduct();
+    AdminStore.set({ productsPage: page });
+    loadProducts();
+  };
+
+  const refreshProductQuotas = () => loadProducts();
 
   /** @returns {Promise<boolean>} true when the database accepted the change. */
   const applyStatus = async (orderId, status, control, tracking = null) => {
@@ -3779,13 +4350,7 @@ const AdminApp = (() => {
 
     // Cancelling an order moves stock, so a refresh has to bring the product
     // list along; otherwise the quota column keeps showing pre-cancel numbers.
-    try {
-      const products = await AdminApi.fetchProducts();
-      AdminStore.set({ products });
-    } catch (error) {
-      console.error('[Admin] refresh products failed', error);
-      AdminUI.showToast(`Stok gagal dimuat: ${mapDbError(error)}`, 'error');
-    }
+    await refreshProductQuotas();
 
     const ok = await loadOrders({ quiet: true });
     if (ok) AdminUI.showToast('Pesanan dan stok dimuat ulang.', 'success');
@@ -4283,12 +4848,27 @@ const AdminApp = (() => {
     els.courierDefault?.addEventListener('change', handleDefaultCourierChange);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.tripStartProductsFresh?.addEventListener('change', () => {
-      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().productsActiveTotal);
     });
     els.tripStartProductsKeep?.addEventListener('change', () => {
-      AdminUI.renderStartTripArchiveCount(AdminStore.get().products);
+      AdminUI.renderStartTripArchiveCount(AdminStore.get().productsActiveTotal);
+    });
+    els.tripsSearch?.addEventListener('input', () => queueTripSearch(els.tripsSearch.value));
+    els.tripsShowArchived?.addEventListener('change', () => toggleTripsArchived(els.tripsShowArchived.checked));
+    els.tripsPrev?.addEventListener('click', () => goToTripsPage(-1));
+    els.tripsNext?.addEventListener('click', () => goToTripsPage(1));
+    els.tripsBody?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-trip-action]');
+      if (!button) return;
+      const tripId = button.closest('[data-trip-id]')?.dataset.tripId;
+      if (!tripId) return;
+      if (button.dataset.tripAction === 'archive') handleTripArchive(tripId, true, button);
+      else if (button.dataset.tripAction === 'restore') handleTripArchive(tripId, false, button);
+      else if (button.dataset.tripAction === 'copy') openCopy({ tripId });
     });
     els.productForm?.addEventListener('submit', handleProductSubmit);
+    els.productsPrev?.addEventListener('click', () => goToProductsPage(-1));
+    els.productsNext?.addEventListener('click', () => goToProductsPage(1));
     els.productCancel?.addEventListener('click', cancelEditProduct);
     els.productsViewActive?.addEventListener('click', () => handleProductsView('active'));
     els.productsViewArchived?.addEventListener('click', () => handleProductsView('archived'));
@@ -4296,6 +4876,7 @@ const AdminApp = (() => {
     els.copyForm?.addEventListener('submit', handleCopySubmit);
     els.copyCancel?.addEventListener('click', () => AdminUI.closeCopyDialog());
     els.copyTrip?.addEventListener('change', handleCopyTripChange);
+    els.copyTripSearch?.addEventListener('input', () => queueCopyTripSearch(els.copyTripSearch.value));
     els.copyAll?.addEventListener('change', () => AdminUI.setCopyAll(els.copyAll.checked));
     els.copyList?.addEventListener('change', (event) => {
       if (event.target.closest('[data-copy-check]')) AdminUI.syncCopySubmit();
@@ -4383,6 +4964,7 @@ const AdminApp = (() => {
 
     els.ordersStatus?.addEventListener('change', applyOrderFilters);
     els.ordersTrip?.addEventListener('change', applyOrderFilters);
+    els.ordersTripSearch?.addEventListener('input', () => queueTripFilterSearch(els.ordersTripSearch.value));
     els.ordersKurir?.addEventListener('change', applyOrderFilters);
     els.ordersSort?.addEventListener('change', applyOrderFilters);
     // 300 ms of quiet, so a six-letter name is one request, not six.

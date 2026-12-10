@@ -329,6 +329,51 @@
               </div>
             </form>
           </details>
+
+          <div class="card mt-4 overflow-hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
+              <div>
+                <h3 class="text-sm font-extrabold text-slate-900">Daftar trip</h3>
+                <p class="mt-0.5 text-[11px] text-slate-500">Trip lama tetap tersimpan untuk riwayat pesanan.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative">
+                  <i class="fa-solid fa-magnifying-glass pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400" aria-hidden="true"></i>
+                  <input id="trips-search" type="search" class="field field-icon w-48" placeholder="Cari kota / event"
+                         autocomplete="off" autocapitalize="none" spellcheck="false" />
+                </div>
+                <label class="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600">
+                  <input id="trips-show-archived" type="checkbox" class="h-4 w-4 accent-brand-600" />
+                  Tampilkan arsip
+                </label>
+              </div>
+            </div>
+            <p id="trips-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700">
+              Migrasi <code class="rounded bg-amber-100 px-1 py-0.5">0.22.0-trip-scaling.sql</code>
+              belum dijalankan. Daftar trip masih dimuat sekaligus tanpa pencarian/paginasi.
+            </p>
+            <div class="overflow-x-auto">
+              <table class="w-full min-w-[640px] border-collapse">
+                <thead class="bg-slate-50">
+                  <tr>
+                    <th class="th">Trip</th>
+                    <th class="th text-right">Pesanan</th>
+                    <th class="th text-right">Produk</th>
+                    <th class="th text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="trips-body"></tbody>
+              </table>
+            </div>
+            <p id="trips-empty" class="hidden px-5 py-8 text-center text-sm text-slate-500">Belum ada trip.</p>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-5 py-3">
+              <span id="trips-page-info" class="text-xs text-slate-500"></span>
+              <div class="flex items-center gap-2">
+                <button id="trips-prev" type="button" class="btn-ghost px-3 py-1.5 text-xs">Sebelumnya</button>
+                <button id="trips-next" type="button" class="btn-ghost px-3 py-1.5 text-xs">Berikutnya</button>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ---------------- PRODUK ---------------- -->
@@ -431,6 +476,13 @@
               </table>
             </div>
             <p id="products-empty" class="hidden px-5 py-8 text-center text-sm text-slate-500">Belum ada produk. Tambahkan produk pertama di form atas.</p>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-5 py-3">
+              <span id="products-page-info" class="text-xs text-slate-500"></span>
+              <div class="flex items-center gap-2">
+                <button id="products-prev" type="button" class="btn-ghost px-3 py-1.5 text-xs">Sebelumnya</button>
+                <button id="products-next" type="button" class="btn-ghost px-3 py-1.5 text-xs">Berikutnya</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -461,6 +513,8 @@
               <!-- 0.11.0: shown by js/admin.js once it knows trips are attributable. -->
               <div id="orders-trip-field" class="w-56 hidden">
                 <label class="label" for="orders-trip">Trip</label>
+                <input id="orders-trip-search" type="search" class="field mb-1" placeholder="Cari trip…"
+                       autocomplete="off" autocapitalize="none" spellcheck="false" />
                 <select id="orders-trip" class="field"></select>
               </div>
               <div class="w-44">
@@ -790,6 +844,22 @@
     </tr>
   </template>
 
+  <template id="tpl-trip-row">
+    <tr class="border-t border-slate-100 align-top">
+      <td class="px-3 py-3">
+        <p data-city class="text-sm font-semibold text-slate-800"></p>
+        <p data-meta class="text-[11px] text-slate-500"></p>
+      </td>
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-orders></td>
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-products></td>
+      <td class="whitespace-nowrap px-3 py-3 text-right">
+        <button type="button" data-trip-action="archive" class="btn-ghost px-2 py-1 text-[11px]">Arsipkan</button>
+        <button type="button" data-trip-action="restore" class="btn-ghost px-2 py-1 text-[11px]">Pulihkan</button>
+        <button type="button" data-trip-action="copy" class="btn-ghost px-2 py-1 text-[11px]">Salin</button>
+      </td>
+    </tr>
+  </template>
+
   <template id="tpl-order-row">
     <tr class="border-t border-slate-100 align-top">
       <td class="px-3 py-3">
@@ -849,6 +919,12 @@
       </p>
 
       <div class="mt-4">
+        <label class="label" for="copy-trip-search">Cari trip sumber</label>
+        <input id="copy-trip-search" type="search" class="field" placeholder="Kota / event"
+               autocomplete="off" autocapitalize="none" spellcheck="false" />
+      </div>
+
+      <div class="mt-2">
         <label class="label" for="copy-trip">Sumber trip</label>
         <select id="copy-trip" class="field"></select>
       </div>

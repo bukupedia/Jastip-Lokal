@@ -7,6 +7,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.22.0] — 2026-12-10
+
+### Added
+
+- **The Trips list is a server page.** `admin_list_trips(p_search,
+  p_include_archived, p_limit, p_offset)` returns `{ rows, total }` with
+  per-trip order and product counts; `trips_recent_idx` keeps the default read
+  cheap. The Trip tab gets a search box, a "Tampilkan arsip" toggle and
+  Prev/Next paging. A pre-0.22 database keeps the old unbounded read, disables
+  the controls and says which migration to run.
+- **Trips can be archived and restored.** `admin_set_trip_archive(trip_id,
+  archived)` refuses the active trip (`22023` / `TRIP_ACTIVE`) and clears
+  `archived_at` on restore. The row actions are "Arsipkan", "Pulihkan" and
+  "Salin".
+- **The Produk tab pages the catalogue** (25 rows, `count: 'exact'`) and the
+  "Arsip" view shows the archived rows with their trip labels. The
+  active/archive buttons carry the full counts.
+- **The order trip filter is searchable.** The filter options are one page of
+  trips (`TRIP_OPTION_LIMIT`) with a search box, so a long trip history is still
+  reachable; the selected trip is always kept in the list.
+- **The copy dialog loads one source trip at a time.** `fetchProductsByTrip()`
+  replaces the whole-catalogue read, and the source picker has its own search.
+
+### Changed
+
+- Order rows get their item names from a separate `fetchProductsByIds()` read,
+  so paginating the Produk tab cannot blank the order history.
+- The Trips list shows the trip code (city prefix + month) and the order/product
+  counts; the active trip is always included even when archived.
+
+### Migration
+
+Run `supabase/migrations/0.22.0-trip-scaling.sql` before expecting the Trips
+list, its archive action or the trip-filter search to use the server. A
+frontend-first deploy is safe: the Trips list falls back to the old unbounded
+read, the archive action writes `archived_at` directly, and the search controls
+are disabled with a note.
+
 ## [0.21.0] — 2026-12-10
 
 ### Added

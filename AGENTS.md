@@ -36,13 +36,14 @@ Tailwind and Font Awesome via CDN.
   Providers). Belt and braces: `is_admin()` is what authorises, not the role.
 - Deploy branch: `main` (Pages, *Deploy from a branch*, `/ (root)`). If Pages is
   ever pointed at a side branch, deleting that branch takes the site down.
-- 0.18.0 and 0.19.0 are applied on staging: the Setting tab loads
-  `admin_timezone`, and the Bank/Kurir tabs load their rows. `0.20.0` is the
-  next delta — it changes `lookup_order()` and the order-code date prefix — so
-  run `supabase/migrations/0.20.0-trip-timezone-display.sql` before expecting
-  the lookup page or order-code date to use a non-WIB trip zone. The storefront
-  itself already reads the existing `admin_timezone` column; until 0.20.0 it
-  falls back to WIB on the lookup page.
+- 0.20.0 and 0.21.0 are applied on staging: the Setting tab loads
+  `admin_timezone`, the Bank/Kurir tabs load their rows, and the products carry
+  `archived_at`/`trip_id` (the FRESH/KEEP start flow and the archive/copy dialog
+  work). `0.22.0` is applied on staging (2026-12-10): `admin_list_trips()` and
+  `admin_set_trip_archive()` exist, so the Trips list uses the server page
+  (search, archive toggle, counts) and the archive action calls the RPC. The
+  panel's fallback remains for an un-migrated project; the storefront and lookup
+  page do not use the new functions.
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -238,6 +239,43 @@ would answer `PGRST202`. A frontend-first deploy is safe: `fetchProducts()`
 falls back to the pre-0.21 column list, the Trip tab locks to `KEEP` with a
 note, and the archive/copy controls are hidden; the storefront sees every
 product until the SQL runs.
+
+### The trip list scales with the trip history (0.22.0)
+
+A trip is one per event, so `public.trips` grows without bound. The panel no
+longer reads the whole table: `admin_list_trips(p_search, p_include_archived,
+p_limit, p_offset)` returns `{ rows, total }` for one page, with `order_count`
+and `product_count` per row. `trips_recent_idx` (`created_at desc where
+archived_at is null`) is the default query. `p_search` matches the city with
+`ilike`; `p_limit` is clamped to 1..200; `p_include_archived` false keeps the
+active trip even if its `archived_at` is set, because the active trip is never
+an archive row.
+
+`admin_set_trip_archive(p_trip_id, p_archived)` is the only way to archive a
+trip. It refuses the active trip (`22023`, hint `TRIP_ACTIVE`) and clears
+`archived_at` on restore. The Trips list actions are `Arsipkan`, `Pulihkan` and
+`Salin`; the copy action opens the same product dialog with the source trip
+preselected, so "run a similar trip again" is one click after starting the new
+trip.
+
+The Produk tab pages 25 rows (`count: 'exact'` plus `.range()`) and the order
+rows get their item names from `fetchProductsByIds()`, not from the product
+page — otherwise paging the catalogue would blank the order history. The copy
+dialog also reads one source trip (`fetchProductsByTrip()`), not the whole
+catalogue, and its source picker has its own search.
+
+The order trip filter's options are one page of trips (`TRIP_OPTION_LIMIT`), with
+`orders-trip-search` to find an older trip; the selected trip is always kept in
+the list even when it is outside the page. `renderTripsList()` is the list
+renderer; `renderTripFilterOptions()` is the filter renderer. `tripCode()` in
+`config.js` gives the short label (`YOG-2027-01`).
+
+A pre-0.22 database degrades instead of failing: `fetchTrips()` falls back to
+the old unbounded `trips` read, the Trips list disables its search/archive
+controls and shows the migration note, the archive action writes `archived_at`
+directly (the active-trip guard is client-side), and the trip-filter search is
+hidden. The counts show `—` because the fallback has no server-side count. Apply
+`supabase/migrations/0.22.0-trip-scaling.sql` to turn the server page on.
 
 ### The footer line is site copy (0.13.0)
 
@@ -608,7 +646,8 @@ Run these in order, and all of them are safe to re-run:
    `0.18.0-admin-timezone-bank-accounts.sql`,
    `0.19.0-bank-holder-courier-limits.sql`,
    `0.20.0-trip-timezone-display.sql`,
-   `0.21.0-fresh-trip-products.sql`) — an existing project needs these
+   `0.21.0-fresh-trip-products.sql`,
+   `0.22.0-trip-scaling.sql`) — an existing project needs these
    even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
