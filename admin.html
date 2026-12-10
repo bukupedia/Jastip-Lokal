@@ -318,10 +318,7 @@
                   </span>
                 </label>
                 <p id="trip-start-archive-count" class="mt-2 px-2 text-[11px] font-medium text-amber-700"></p>
-                <p id="trip-start-products-note" class="mt-2 hidden px-2 text-[11px] font-medium text-amber-700">
-                  Migrasi <code class="rounded bg-amber-50 px-1 py-0.5">0.21.0-fresh-trip-products.sql</code>
-                  belum dijalankan. Trip baru masih memakai perilaku lama (isi ulang kuota).
-                </p>
+                <p id="trip-start-products-note" class="mt-2 hidden px-2 text-[11px] font-medium text-amber-700"></p>
               </fieldset>
               <div class="sm:col-span-2">
                 <button id="trip-start-submit" type="submit" class="btn-primary">
@@ -350,10 +347,7 @@
                 </label>
               </div>
             </div>
-            <p id="trips-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700">
-              Migrasi <code class="rounded bg-amber-100 px-1 py-0.5">0.22.0-trip-scaling.sql</code>
-              belum dijalankan. Daftar trip masih dimuat sekaligus tanpa pencarian/paginasi.
-            </p>
+            <p id="trips-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700"></p>
             <div class="overflow-x-auto">
               <table class="w-full min-w-[640px] border-collapse">
                 <thead class="bg-slate-50">
@@ -459,10 +453,7 @@
                 </button>
               </div>
             </div>
-            <p id="products-catalog-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700">
-              Migrasi <code class="rounded bg-amber-100 px-1 py-0.5">0.21.0-fresh-trip-products.sql</code>
-              belum dijalankan. Arsip dan salin produk belum aktif.
-            </p>
+            <p id="products-catalog-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700"></p>
             <div class="overflow-x-auto">
               <table class="w-full min-w-[720px] border-collapse">
                 <thead class="bg-slate-50">
@@ -540,12 +531,7 @@
                 <i class="fa-solid fa-xmark" aria-hidden="true"></i> Reset
               </button>
             </div>
-            <p id="orders-trip-note" class="mt-3 hidden text-[11px] font-medium text-amber-700">
-              <i class="fa-solid fa-circle-info mr-1" aria-hidden="true"></i>
-              Atribusi trip belum aktif. Jalankan
-              <code class="rounded bg-amber-50 px-1 py-0.5">supabase/migrations/0.11.0-trip-attribution.sql</code>
-              untuk menandai setiap pesanan dengan tripnya.
-            </p>
+            <p id="orders-trip-note" class="mt-3 hidden text-[11px] font-medium text-amber-700"></p>
             <p id="orders-summary" class="mt-3 text-xs font-medium text-slate-500" role="status" aria-live="polite"></p>
           </div>
 
@@ -915,6 +901,30 @@
         </button>
       </td>
     </tr>
+  </template>
+
+  <!-- Migration notes are cloned in only when the probe confirms the column
+       or RPC is missing, so a supported database never carries the warning. -->
+  <template id="tpl-trip-start-products-note">
+    Migrasi <code class="rounded bg-amber-50 px-1 py-0.5">0.21.0-fresh-trip-products.sql</code>
+    belum dijalankan. Trip baru masih memakai perilaku lama (isi ulang kuota).
+  </template>
+
+  <template id="tpl-trips-note">
+    Migrasi <code class="rounded bg-amber-100 px-1 py-0.5">0.22.0-trip-scaling.sql</code>
+    belum dijalankan. Daftar trip masih dimuat sekaligus tanpa pencarian/paginasi.
+  </template>
+
+  <template id="tpl-products-catalog-note">
+    Migrasi <code class="rounded bg-amber-100 px-1 py-0.5">0.21.0-fresh-trip-products.sql</code>
+    belum dijalankan. Arsip dan salin produk belum aktif.
+  </template>
+
+  <template id="tpl-orders-trip-note">
+    <i class="fa-solid fa-circle-info mr-1" aria-hidden="true"></i>
+    Atribusi trip belum aktif. Jalankan
+    <code class="rounded bg-amber-50 px-1 py-0.5">supabase/migrations/0.11.0-trip-attribution.sql</code>
+    untuk menandai setiap pesanan dengan tripnya.
   </template>
 
   <!-- ===================== DIALOGS ===================== -->

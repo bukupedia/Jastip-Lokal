@@ -135,6 +135,8 @@ product as it does today.
   from a missing column or RPC. A failed trips read no longer hides the trip
   filter or claims 0.11.0 is missing, and the 0.21.0/0.22.0 notes only appear
   when the schema actually lacks the archive columns or `admin_list_trips()`.
+  The warning text is cloned from a `<template>` on a miss, so a supported
+  database never carries it in the DOM for a hidden-markup extractor to report.
 - **Produk tab saves no longer fail silently.** `readProductForm()` validates
   against `AdminUI.categoryList()`; the helper lives in the `AdminUI` IIFE, and a
   bare call threw `categoryList is not defined` after the submit handler ran,

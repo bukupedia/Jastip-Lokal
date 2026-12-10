@@ -1135,6 +1135,9 @@ check('a failed trips read does not claim 0.11.0 is missing', () => {
     /attribution = orders\.attribution !== false && tripsResult\.status === 'fulfilled'/,
     'the trips read must not gate attribution'
   );
+  assert.match(adminSrc, /setMigrationNote\(els\.ordersTripNote, els\.tplOrdersTripNote, !available\)/);
+  assert.match(adminHtml, /<p id="orders-trip-note"[^>]*><\/p>/, 'no warning text in the static markup');
+  assert.match(adminHtml, /<template id="tpl-orders-trip-note">/);
 });
 
 check('orders can be filtered by trip', () => {
@@ -1240,10 +1243,13 @@ check('the 0.21.0 note only appears on a confirmed schema miss', () => {
   assert.match(adminSrc, /let productCatalogCapability = null/);
   assert.match(adminSrc, /const productCatalogMissing = \(\) => productCatalogCapability === false/);
   assert.match(adminSrc, /const setProductCatalogAvailable = \(available, missing = false\)/);
-  assert.match(adminSrc, /els\.productsCatalogNote\?\.classList\.toggle\('hidden', !missing\)/);
-  assert.match(adminSrc, /els\.tripStartProductsNote\?\.classList\.toggle\('hidden', !missing\)/);
+  assert.match(adminSrc, /setMigrationNote\(els\.productsCatalogNote, els\.tplProductsCatalogNote, missing\)/);
+  assert.match(adminSrc, /setMigrationNote\(els\.tripStartProductsNote, els\.tplTripStartProductsNote, missing\)/);
   assert.match(adminSrc, /AdminApi\.productCatalogMissing\(\)/);
   assert.match(adminSrc, /productCatalogCapability !== false/, 'a transient failure must not force the old columns');
+  assert.match(adminHtml, /<p id="products-catalog-note"[^>]*><\/p>/, 'no warning text in the static markup');
+  assert.match(adminHtml, /<template id="tpl-products-catalog-note">/);
+  assert.match(adminHtml, /<template id="tpl-trip-start-products-note">/);
 });
 
 section('trip scaling and product paging (0.22.0)');
@@ -1326,11 +1332,13 @@ check('the 0.22.0 note only appears on a confirmed schema miss', () => {
   assert.match(adminSrc, /scalingMissing = false/);
   assert.match(
     adminSrc,
-    /els\.tripsNote\?\.classList\.toggle\('hidden', scalingSupported \|\| !scalingMissing\)/,
+    /setMigrationNote\(els\.tripsNote, els\.tplTripsNote, !scalingSupported && scalingMissing\)/,
     'an unknown capability must keep the migration note hidden'
   );
   assert.match(adminSrc, /AdminApi\.tripScalingMissing\(\)/);
   assert.match(adminSrc, /scalingSupported: state\.tripScalingSupported \|\| AdminApi\.supportsTripScaling\(\)/);
+  assert.match(adminHtml, /<p id="trips-note"[^>]*><\/p>/, 'no warning text in the static markup');
+  assert.match(adminHtml, /<template id="tpl-trips-note">/);
 });
 
 check('a trip code is short, stable and timezone-aware', () => {

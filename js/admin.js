@@ -1092,6 +1092,7 @@ const AdminUI = (() => {
       'trip-start-archive-count', 'trip-start-products-note',
       'trips-search', 'trips-show-archived', 'trips-note', 'trips-body', 'trips-empty',
       'trips-page-info', 'trips-prev', 'trips-next',
+      'tpl-trip-start-products-note', 'tpl-trips-note', 'tpl-products-catalog-note', 'tpl-orders-trip-note',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
       'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
@@ -1497,6 +1498,16 @@ const AdminUI = (() => {
     return next;
   };
 
+  /** Clones a migration note into view only when the schema is confirmed missing. */
+  const setMigrationNote = (element, template, missing) => {
+    if (!element) return;
+    element.replaceChildren();
+    element.classList.toggle('hidden', !missing);
+    if (missing && template?.content) {
+      element.append(template.content.cloneNode(true));
+    }
+  };
+
   /** Hides the archive/copy controls on a database that predates 0.21.0. */
   const setProductCatalogAvailable = (available, missing = false) => {
     if (els.tripStartProductsFresh) els.tripStartProductsFresh.disabled = !available;
@@ -1504,9 +1515,9 @@ const AdminUI = (() => {
     if (!available && els.tripStartProductsKeep) els.tripStartProductsKeep.checked = true;
     // The note is about a missing migration, so a transient read failure must
     // leave it hidden instead of telling the operator to run SQL.
-    els.tripStartProductsNote?.classList.toggle('hidden', !missing);
+    setMigrationNote(els.tripStartProductsNote, els.tplTripStartProductsNote, missing);
     els.productsCopyOpen?.classList.toggle('hidden', !available);
-    els.productsCatalogNote?.classList.toggle('hidden', !missing);
+    setMigrationNote(els.productsCatalogNote, els.tplProductsCatalogNote, missing);
     els.productsViewActive?.closest('[role="tablist"]')?.classList.toggle('hidden', !available);
     if (!available) setProductsView('active');
   };
@@ -1971,7 +1982,7 @@ const AdminUI = (() => {
     els.tripsEmpty?.classList.toggle('hidden', list.length > 0);
     // A transient trips read leaves the flag unknown; only a confirmed schema
     // miss should tell the operator to run the migration.
-    els.tripsNote?.classList.toggle('hidden', scalingSupported || !scalingMissing);
+    setMigrationNote(els.tripsNote, els.tplTripsNote, !scalingSupported && scalingMissing);
     if (els.tripsShowArchived) {
       els.tripsShowArchived.checked = Boolean(includeArchived);
       els.tripsShowArchived.disabled = !scalingSupported;
@@ -1998,7 +2009,7 @@ const AdminUI = (() => {
    */
   const setTripAttributionAvailable = (available) => {
     els.ordersTripField?.classList.toggle('hidden', !available);
-    els.ordersTripNote?.classList.toggle('hidden', available);
+    setMigrationNote(els.ordersTripNote, els.tplOrdersTripNote, !available);
     els.ordersTripSearch?.classList.toggle('hidden', !available || !AdminApi.supportsTripScaling());
   };
 

@@ -185,7 +185,9 @@ trip.
 `loadAll()` decides attribution from the `orders` select alone. The Trips list
 is a separate read and can fail without meaning the columns are missing; before
 this was fixed a failed trips read hid the filter and showed the 0.11.0 note
-even though every order row carried `trip_id`/`trip_city`.
+even though every order row carried `trip_id`/`trip_city`. The note text lives
+in `tpl-orders-trip-note` and is cloned into the empty `<p>` only when the
+orders select actually falls back.
 
 ### Quotas are per trip (0.12.0)
 
@@ -249,7 +251,9 @@ The capability is tri-state (`null` = not probed yet, `true`/`false` = the
 archive columns answered or are missing). `fetchProducts()` only writes `false`
 on a schema error; a network blip leaves it unknown, so the 0.21.0 note stays
 hidden and the Trip tab keeps the safe `KEEP` fallback instead of telling the
-operator to run SQL.
+operator to run SQL. `setMigrationNote()` uses the same template trick for
+`products-catalog-note` and `trip-start-products-note`: the `<p>` is empty until
+a confirmed miss clones the warning in.
 
 ### The trip list scales with the trip history (0.22.0)
 
@@ -293,7 +297,9 @@ call: `null` means not probed yet and a transient read failure leaves the flag
 unchanged, so the note only appears when `admin_list_trips()` is actually
 missing. `renderTripsList()` receives `scalingMissing` separately from the
 current page's `scalingSupported`; a failed refresh keeps the controls enabled
-when the RPC has answered before.
+when the RPC has answered before. `setMigrationNote()` clones the warning from
+`tpl-trips-note` only on a confirmed miss and clears the `<p>` otherwise, so a
+supported database never carries the warning text in the DOM.
 
 ### The footer line is site copy (0.13.0)
 
