@@ -526,6 +526,62 @@ product-by-product in ascending id order, which is the order
 | 42501 | FORBIDDEN        | caller is not an authenticated admin     |
 | P0001 | INTERNAL_ERROR   | unexpected (details in PG logs)          |
 
+### RPC: admin order edits (0.23.0–0.23.3)
+
+The panel edits an existing order without changing its `order_code`, so the
+buyer's "Cek pesanan" link keeps working. Three RPCs, one audit table:
+
+| RPC | Edits | Allowed when |
+|-----|-------|--------------|
+| `admin_update_order_details(id, patch)` | `customer_wa`, `shipping_address`, `courier` | any non-terminal status, even an archived trip |
+| `admin_set_order_scheme(id, scheme)` | `payment_scheme`, recomputed `dp_amount`/`remaining_amount` | `PENDING_DP` only |
+| `admin_update_order_items(id, items)` | the whole line set | `PENDING_DP` … `DISIAPKAN`; not `SHIPPED`/final/archived trip |
+
+Every change writes one `public.order_edits` row (`kind` = `DETAILS`,
+`SCHEME`, `ITEMS`) with `before`/`after` jsonb and the admin id. The table is
+append-only: RLS is enabled, the only policy is `select` for `is_admin()`, and
+no client role holds `insert`/`update`/`delete`. `anon` cannot read it.
+
+Money rules:
+
+- `PENDING_DP` recomputes the split through `order_amounts(total, scheme)`, the
+  same helper `submit_jastip_order()` uses.
+- After the first payment (`DP_PAID` onward) the collected `dp_amount` is
+  frozen: an item edit moves only `remaining_amount`, and a new total below the
+  deposit is refused with `TOTAL_BELOW_DEPOSIT` (that would be a refund).
+  `dp_amount + remaining_amount = total_amount` still holds.
+- The scheme cannot change after `PENDING_DP` (`SCHEME_LOCKED`): the deposit is
+  a record of money received, not a formula.
+
+Quota rules:
+
+- Item edits move `quota_available` by the per-product difference
+  (`new_qty − old_qty`) in ascending `product_id` order — the same lock order as
+  `submit_jastip_order()` and `apply_order_status()`. A failed edit rolls the
+  whole transaction back, so quota never goes negative and the old lines stay.
+- Existing lines keep `price_at_purchase`/`fee_at_purchase`; only newly added
+  products snapshot today's price and fee.
+- A new product must be non-archived and belong to the order's trip when both
+  are tagged (`PRODUCT_OTHER_TRIP`). A product already on the order may be
+  archived; the historical line stays editable.
+- `COMPLETED`/`CANCELLED` answer `ORDER_FINAL`; `SHIPPED` answers
+  `ORDER_LOCKED`; an archived trip answers `TRIP_ARCHIVED`.
+
+The phone is normalised with `normalize_wa()`, the same helper
+`submit_jastip_order()` and `lookup_order()` use. Changing it changes the key
+the buyer must type on `cek.html`; the dialog warns about that.
+
+The panel probes each RPC (`admin_update_order_details`,
+`admin_set_order_scheme`, `admin_update_order_items`) with a sentinel id, so a
+frontend-first deploy hides the controls instead of failing. The edit buttons
+are hidden on terminal orders and, for products, on `SHIPPED`. The item dialog's
+preview uses `calcAmountDue()` (the `config.js` mirror of `order_amounts()`),
+and its save button is blocked when the preview total is below the frozen
+deposit.
+
+Apply `0.23.0-order-edits-audit.sql` before the frontend. `0.23.1`, `0.23.2`
+and `0.23.3` each add one RPC and are safe to re-run.
+
 ### RPC: stale-order expiry (`release_expired_orders`)
 
 Quota is deducted when an order is *created*, so abandoned `PENDING_DP` carts
@@ -647,7 +703,9 @@ Run these in order, and all of them are safe to re-run:
    `0.19.0-bank-holder-courier-limits.sql`,
    `0.20.0-trip-timezone-display.sql`,
    `0.21.0-fresh-trip-products.sql`,
-   `0.22.0-trip-scaling.sql`) — an existing project needs these
+   `0.22.0-trip-scaling.sql`, `0.23.0-order-edits-audit.sql`,
+   `0.23.1-order-details-edit.sql`, `0.23.2-order-scheme-edit.sql`,
+   `0.23.3-order-items-edit.sql`) — an existing project needs these
    even though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

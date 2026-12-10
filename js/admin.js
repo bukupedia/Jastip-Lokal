@@ -120,12 +120,19 @@ const AdminApi = (() => {
    * letting the operator pick a status its CHECK constraint would reject.
    */
   let features = { tracking: false, templates: false, taxonomy: false, banks: false };
+  // 0.23.x order edits are functions, not columns, so they are probed by calling
+  // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
+  // answer means the function exists (P0002 for the sentinel).
+  let orderEditFeatures = { details: false, scheme: false, items: false };
   // The probe is one signal; the order select is the other. Once the select has
   // answered, trust it over a transient probe failure.
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
   const supportsTemplates = () => features.templates;
   const supportsTaxonomy = () => features.taxonomy;
   const supportsBanks = () => features.banks;
+  const supportsOrderDetails = () => orderEditFeatures.details;
+  const supportsOrderScheme = () => orderEditFeatures.scheme;
+  const supportsOrderItems = () => orderEditFeatures.items;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -137,14 +144,27 @@ const AdminApi = (() => {
         return false;
       }
     };
-    const [tracking, templates, taxonomy, banks] = await Promise.all([
+    const hasRpc = async (name, params) => {
+      try {
+        const { error } = await client.rpc(name, params);
+        return !(error && (error.code === 'PGRST202' || error.code === '42883'));
+      } catch {
+        return false;
+      }
+    };
+    const sentinel = '00000000-0000-4000-8000-000000000000';
+    const [tracking, templates, taxonomy, banks, details, scheme, items] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
       has('bank_accounts', 'id'),
+      hasRpc('admin_update_order_details', { p_order_id: sentinel, p_patch: {} }),
+      hasRpc('admin_set_order_scheme', { p_order_id: sentinel, p_scheme: 'DP' }),
+      hasRpc('admin_update_order_items', { p_order_id: sentinel, p_items: [{ product_id: sentinel, quantity: 1 }] }),
     ]);
     features = { tracking, templates, taxonomy, banks };
-    return features;
+    orderEditFeatures = { details, scheme, items };
+    return { ...features, orderEdits: orderEditFeatures };
   };
 
   /**
@@ -747,6 +767,38 @@ const AdminApi = (() => {
     return data ?? null;
   };
 
+  /* 0.23.1: contact + courier edit. Same write path rule as the status RPC —
+     the function owns validation and the audit row, the panel only sends the
+     fields that changed. */
+  const updateOrderDetails = async (id, patch) => {
+    const { data, error } = await getClient().rpc('admin_update_order_details', {
+      p_order_id: id,
+      p_patch: patch,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /* 0.23.2: DP/FULL switch, allowed only while the order is PENDING_DP. */
+  const setOrderScheme = async (id, scheme) => {
+    const { data, error } = await getClient().rpc('admin_set_order_scheme', {
+      p_order_id: id,
+      p_scheme: scheme,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /* 0.23.3: replace the product lines. The function owns the quota delta. */
+  const updateOrderItems = async (id, items) => {
+    const { data, error } = await getClient().rpc('admin_update_order_items', {
+      p_order_id: id,
+      p_items: items,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
   /* ------------------------------------------------------- message templates */
   const fetchMessageTemplates = async () => {
     const { data, error } = await getClient()
@@ -886,6 +938,7 @@ const AdminApi = (() => {
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
+    supportsOrderDetails, supportsOrderScheme, supportsOrderItems,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
@@ -894,7 +947,7 @@ const AdminApi = (() => {
     createProduct, updateProduct, restoreProduct, deleteProduct,
     supportsProductCatalog, copyProducts, PRODUCT_PAGE_SIZE,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
-    fetchOrders, setOrderStatus,
+    fetchOrders, setOrderStatus, updateOrderDetails, setOrderScheme, updateOrderItems,
   };
 })();
 
@@ -1054,6 +1107,15 @@ const AdminUI = (() => {
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
       'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
       'tracking-spinner', 'tracking-save-label',
+      'order-edit-dialog', 'order-edit-form', 'order-edit-code', 'order-edit-wa',
+      'order-edit-address', 'order-edit-courier', 'order-edit-error',
+      'order-edit-cancel', 'order-edit-save', 'order-edit-spinner', 'order-edit-save-label',
+      'order-scheme-form', 'order-scheme', 'order-scheme-note', 'order-scheme-save', 'order-scheme-error',
+      'order-items-dialog', 'order-items-form', 'order-items-code', 'order-items-list',
+      'order-items-empty', 'order-items-add-product', 'order-items-add-qty', 'order-items-add',
+      'order-items-total', 'order-items-dp', 'order-items-remaining', 'order-items-hint',
+      'order-items-error', 'order-items-cancel', 'order-items-save', 'order-items-spinner',
+      'order-items-save-label',
     ];
 
     ids.forEach((id) => {
@@ -1652,6 +1714,22 @@ const AdminUI = (() => {
     if (trackingButton) {
       trackingButton.classList.toggle('hidden', order.status !== 'SHIPPED' || !AdminApi.supportsTracking());
       trackingButton.dataset.action = 'tracking';
+    }
+
+    // Contact/courier edits are offered on any non-terminal order once the RPC
+    // exists. A finished order is a closed record.
+    const editButton = row.querySelector('[data-edit-order]');
+    if (editButton) {
+      editButton.classList.toggle('hidden', final || !AdminApi.supportsOrderDetails());
+    }
+
+    // Product lines are frozen once shipped, and need the 0.23.3 RPC.
+    const itemsButton = row.querySelector('[data-edit-items]');
+    if (itemsButton) {
+      itemsButton.classList.toggle(
+        'hidden',
+        final || order.status === 'SHIPPED' || !AdminApi.supportsOrderItems()
+      );
     }
 
     return row;
@@ -2652,6 +2730,256 @@ const AdminUI = (() => {
     tracking_url: String(els.trackingUrl?.value ?? '').trim(),
   });
 
+  /* --------------------------------------------------- order edit dialog */
+  const showOrderEditError = (message) => {
+    if (!els.orderEditError) return;
+    els.orderEditError.textContent = String(message ?? '');
+    els.orderEditError.classList.toggle('hidden', !message);
+  };
+
+  const setOrderEditBusy = (busy) => {
+    if (els.orderEditSave) els.orderEditSave.disabled = busy;
+    if (els.orderEditWa) els.orderEditWa.disabled = busy;
+    if (els.orderEditAddress) els.orderEditAddress.disabled = busy;
+    if (els.orderEditCourier) els.orderEditCourier.disabled = busy;
+    if (els.orderEditCancel) els.orderEditCancel.disabled = busy;
+    els.orderEditSpinner?.classList.toggle('hidden', !busy);
+    if (els.orderEditSaveLabel) els.orderEditSaveLabel.textContent = busy ? 'Menyimpan…' : 'Simpan';
+  };
+
+  /**
+   * The courier menu follows the Kurir tab. A legacy free-text label that is no
+   * longer in the table stays selectable, so opening the dialog and saving an
+   * address change cannot silently rewrite the courier.
+   */
+  const renderOrderEditCouriers = (current) => {
+    if (!els.orderEditCourier) return;
+    const list = courierList();
+    const values = list.map((item) => item.value);
+    const options = list.map((item) => {
+      const option = document.createElement('option');
+      option.value = item.value;
+      option.textContent = item.label;
+      return option;
+    });
+    const chosen = String(current ?? '').trim();
+    if (chosen && !values.includes(chosen)) {
+      const legacy = document.createElement('option');
+      legacy.value = chosen;
+      legacy.textContent = `${chosen} (data lama)`;
+      options.unshift(legacy);
+    }
+    els.orderEditCourier.replaceChildren(...options);
+    els.orderEditCourier.value = chosen || (options[0]?.value ?? '');
+  };
+
+  const openOrderEditDialog = (order) => {
+    if (!els.orderEditDialog?.showModal) return false;
+    if (els.orderEditCode) els.orderEditCode.textContent = String(order?.order_code ?? '');
+    if (els.orderEditWa) els.orderEditWa.value = String(order?.customer_wa ?? '');
+    if (els.orderEditAddress) els.orderEditAddress.value = String(order?.shipping_address ?? '');
+    renderOrderEditCouriers(order?.courier);
+    renderOrderScheme(order);
+    showOrderEditError('');
+    setOrderEditBusy(false);
+    els.orderEditDialog.showModal();
+    window.setTimeout(() => els.orderEditWa?.focus(), 40);
+    return true;
+  };
+
+  const closeOrderEditDialog = () => {
+    els.orderEditDialog?.close?.();
+  };
+
+  const orderEditValues = () => ({
+    customer_wa: String(els.orderEditWa?.value ?? '').trim(),
+    shipping_address: String(els.orderEditAddress?.value ?? '').trim(),
+    courier: String(els.orderEditCourier?.value ?? '').trim(),
+  });
+
+  const showOrderSchemeError = (message) => {
+    if (!els.orderSchemeError) return;
+    els.orderSchemeError.textContent = String(message ?? '');
+    els.orderSchemeError.classList.toggle('hidden', !message);
+  };
+
+  const setOrderSchemeBusy = (busy) => {
+    const editable = els.orderScheme && !els.orderScheme.dataset.locked;
+    if (els.orderSchemeSave) els.orderSchemeSave.disabled = busy || !editable;
+    if (els.orderScheme) els.orderScheme.disabled = busy || !editable;
+    if (els.orderSchemeSave) els.orderSchemeSave.textContent = busy ? 'Menyimpan…' : 'Simpan metode';
+  };
+
+  /** DP/FULL is only editable while PENDING_DP; after that the deposit is history. */
+  const renderOrderScheme = (order) => {
+    if (!els.orderScheme) return;
+    const current = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+    const supported = AdminApi.supportsOrderScheme();
+    const editable = supported && order?.status === 'PENDING_DP';
+    const options = [
+      { value: PAYMENT.DP, label: 'DP 50%' },
+      { value: PAYMENT.FULL, label: 'Lunas 100%' },
+    ].map((item) => {
+      const option = document.createElement('option');
+      option.value = item.value;
+      option.textContent = item.label;
+      return option;
+    });
+    els.orderScheme.replaceChildren(...options);
+    els.orderScheme.value = current;
+    els.orderScheme.dataset.locked = editable ? '' : '1';
+    els.orderScheme.disabled = !editable;
+    if (els.orderSchemeSave) els.orderSchemeSave.disabled = !editable;
+    if (els.orderSchemeNote) {
+      els.orderSchemeNote.textContent = !supported
+        ? 'Fitur ini belum ada di database. Jalankan supabase/migrations/0.23.2-order-scheme-edit.sql.'
+        : editable
+          ? 'DP 50% atau lunas 100%. Mengubah metode menghitung ulang tagihan dan sisa.'
+          : 'Metode pembayaran terkunci setelah pembayaran pertama.';
+    }
+    showOrderSchemeError('');
+  };
+
+  const orderSchemeValue = () => String(els.orderScheme?.value ?? '');
+
+  /* --------------------------------------------------- order items dialog */
+  const showOrderItemsError = (message) => {
+    if (!els.orderItemsError) return;
+    els.orderItemsError.textContent = String(message ?? '');
+    els.orderItemsError.classList.toggle('hidden', !message);
+  };
+
+  const setOrderItemsBusy = (busy) => {
+    if (els.orderItemsSave) {
+      els.orderItemsSave.disabled = busy || els.orderItemsSave.dataset.blocked === '1';
+    }
+    if (els.orderItemsCancel) els.orderItemsCancel.disabled = busy;
+    if (els.orderItemsAdd) els.orderItemsAdd.disabled = busy || !els.orderItemsAddProduct?.value;
+    if (els.orderItemsAddProduct) els.orderItemsAddProduct.disabled = busy;
+    if (els.orderItemsAddQty) els.orderItemsAddQty.disabled = busy;
+    els.orderItemsList?.querySelectorAll('input, button').forEach((control) => {
+      control.disabled = busy;
+    });
+    els.orderItemsSpinner?.classList.toggle('hidden', !busy);
+    if (els.orderItemsSaveLabel) {
+      els.orderItemsSaveLabel.textContent = busy ? 'Menyimpan…' : 'Simpan produk';
+    }
+  };
+
+  const itemsLineRow = (line) => {
+    const row = document.createElement('div');
+    row.className = 'rounded-xl border border-slate-200 p-3';
+    row.dataset.line = line.product_id;
+
+    const top = document.createElement('div');
+    top.className = 'flex items-start justify-between gap-2';
+    const name = document.createElement('p');
+    name.className = 'text-sm font-bold text-slate-800';
+    name.textContent = line.name || 'Produk';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'rounded-lg px-2 py-1 text-[11px] font-bold text-rose-600 transition hover:bg-rose-50';
+    remove.dataset.removeItem = '';
+    remove.textContent = 'Hapus';
+    top.append(name, remove);
+
+    const controls = document.createElement('div');
+    controls.className = 'mt-2 flex items-center gap-2';
+    const qty = document.createElement('input');
+    qty.type = 'number';
+    qty.min = '1';
+    qty.max = '999';
+    qty.value = String(line.quantity);
+    qty.className = 'field field-qty';
+    qty.dataset.lineQty = '';
+    qty.setAttribute('aria-label', `Jumlah ${line.name || 'produk'}`);
+    const notes = document.createElement('input');
+    notes.type = 'text';
+    notes.maxLength = 200;
+    notes.value = String(line.notes ?? '');
+    notes.placeholder = 'Catatan (opsional)';
+    notes.className = 'field flex-1';
+    notes.dataset.lineNotes = '';
+    notes.setAttribute('aria-label', `Catatan ${line.name || 'produk'}`);
+    controls.append(qty, notes);
+
+    const price = document.createElement('p');
+    price.className = 'mt-1 text-[11px] text-slate-500';
+    price.textContent = `${formatRupiah(line.price + line.fee)} / item`;
+
+    row.append(top, controls, price);
+    return row;
+  };
+
+  const renderOrderItemsLines = (lines) => {
+    if (!els.orderItemsList) return;
+    els.orderItemsList.replaceChildren(...lines.map(itemsLineRow));
+    els.orderItemsEmpty?.classList.toggle('hidden', lines.length > 0);
+  };
+
+  const renderOrderItemsAddMenu = (products, lines, note = '') => {
+    if (!els.orderItemsAddProduct) return;
+    const used = new Set(lines.map((line) => line.product_id));
+    const options = products
+      .filter((product) => !used.has(product.id))
+      .map((product) => {
+        const option = document.createElement('option');
+        option.value = product.id;
+        option.textContent = `${product.name} — ${formatRupiah(product.price + product.fee)}`;
+        return option;
+      });
+    if (options.length === 0) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = note || 'Tidak ada produk lain';
+      options.push(option);
+    }
+    els.orderItemsAddProduct.replaceChildren(...options);
+    if (els.orderItemsAdd) els.orderItemsAdd.disabled = !options[0]?.value;
+  };
+
+  /** Mirrors submit_jastip_order(): the panel preview must match the RPC. */
+  const renderOrderItemsTotals = (order, lines) => {
+    const total = lines.reduce(
+      (sum, line) => sum + Math.max(0, line.quantity) * (line.price + line.fee),
+      0
+    );
+    const pending = order?.status === 'PENDING_DP';
+    const paid = pending ? calcAmountDue(total, order?.payment_scheme) : Number(order?.dp_amount ?? 0);
+    const remaining = total - paid;
+    if (els.orderItemsTotal) els.orderItemsTotal.textContent = formatRupiah(total);
+    if (els.orderItemsDp) els.orderItemsDp.textContent = formatRupiah(paid);
+    if (els.orderItemsRemaining) els.orderItemsRemaining.textContent = formatRupiah(Math.max(0, remaining));
+    if (els.orderItemsHint) {
+      els.orderItemsHint.textContent = pending
+        ? `Tagihan dihitung ulang dari total baru (${order?.payment_scheme === PAYMENT.FULL ? 'lunas' : 'DP 50%'}).`
+        : remaining < 0
+          ? 'Total baru lebih kecil dari pembayaran yang sudah diterima. Kurangi lagi tidak bisa.'
+          : 'Pembayaran yang sudah diterima tetap; sisa menyesuaikan total baru.';
+      els.orderItemsHint.classList.toggle('text-rose-600', remaining < 0);
+    }
+    if (els.orderItemsSave) {
+      els.orderItemsSave.dataset.blocked = remaining < 0 || lines.length === 0 ? '1' : '';
+      els.orderItemsSave.disabled = els.orderItemsSave.dataset.blocked === '1';
+    }
+  };
+
+  const openOrderItemsDialog = (order, lines) => {
+    if (!els.orderItemsDialog?.showModal) return false;
+    if (els.orderItemsCode) els.orderItemsCode.textContent = String(order?.order_code ?? '');
+    renderOrderItemsLines(lines);
+    renderOrderItemsAddMenu([], lines, 'Memuat produk…');
+    renderOrderItemsTotals(order, lines);
+    showOrderItemsError('');
+    setOrderItemsBusy(false);
+    els.orderItemsDialog.showModal();
+    return true;
+  };
+
+  const closeOrderItemsDialog = () => {
+    els.orderItemsDialog?.close?.();
+  };
+
   /* ------------------------------------------------------------- copy dialog */
   const showCopyError = (message) => {
     if (!els.copyError) return;
@@ -2871,6 +3199,22 @@ const AdminUI = (() => {
     trackingValues,
     setTrackingBusy,
     showTrackingError,
+    openOrderEditDialog,
+    closeOrderEditDialog,
+    orderEditValues,
+    setOrderEditBusy,
+    showOrderEditError,
+    renderOrderScheme,
+    orderSchemeValue,
+    setOrderSchemeBusy,
+    showOrderSchemeError,
+    openOrderItemsDialog,
+    closeOrderItemsDialog,
+    renderOrderItemsLines,
+    renderOrderItemsAddMenu,
+    renderOrderItemsTotals,
+    setOrderItemsBusy,
+    showOrderItemsError,
     openCopyDialog,
     closeCopyDialog,
     copyValues,
@@ -2915,6 +3259,8 @@ const AdminApp = (() => {
   let ordersReloadQueued = false;
   let ordersRevision = 0;
   const trackingRequest = { orderId: '', control: null };
+  const orderEditRequest = { orderId: '' };
+  const itemsRequest = { orderId: '', order: null, lines: [], products: [] };
 
   const orderQueryKey = (query = {}) => [
     query.status ?? 'ALL',
@@ -3000,6 +3346,16 @@ const AdminApp = (() => {
     if (error?.hint === 'BANK_LIMIT_REACHED') return 'Maksimal 5 rekening bank. Hapus salah satu dulu.';
     if (error?.hint === 'BANK_ACTIVE') return 'Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.';
     if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
+    if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir itu tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
+    if (error?.hint === 'ORDER_FINAL') return 'Pesanan yang sudah selesai atau dibatalkan tidak bisa diubah.';
+    if (error?.hint === 'SCHEME_LOCKED') return 'Metode pembayaran terkunci setelah pembayaran pertama.';
+    if (error?.hint === 'TRIP_ARCHIVED') return 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.';
+    if (error?.hint === 'ORDER_LOCKED') return 'Pesanan yang sudah dikirim tidak bisa diubah produknya.';
+    if (error?.hint === 'TOTAL_BELOW_DEPOSIT') return 'Total baru lebih kecil dari DP yang sudah dibayar.';
+    if (error?.hint === 'PRODUCT_OTHER_TRIP') return 'Produk itu bukan bagian dari trip pesanan ini.';
+    if (error?.hint === 'PRODUCT_NOT_FOUND') return 'Produk tidak ditemukan atau sudah diarsipkan.';
+    if (error?.hint === 'OUT_OF_STOCK') return message || 'Stok produk tidak mencukupi.';
+    if (error?.hint === 'ORDER_NOT_FOUND') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
@@ -3453,6 +3809,67 @@ const AdminApp = (() => {
     AdminStore.set({ orders });
   };
 
+  /** Reflects a contact/courier edit in the loaded page. */
+  const applyDetailsLocally = (orderId, result) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          customer_wa: result?.customer_wa ?? order.customer_wa,
+          shipping_address: result?.shipping_address ?? order.shipping_address,
+          courier: result?.courier ?? order.courier,
+        }
+        : order
+    ));
+    ordersRevision += 1;
+    AdminStore.set({ orders });
+  };
+
+  /** Reflects a DP/FULL switch in the loaded page; labels and totals follow. */
+  const applySchemeLocally = (orderId, result) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          payment_scheme: result?.payment_scheme ?? order.payment_scheme,
+          dp_amount: result?.dp_amount ?? order.dp_amount,
+          remaining_amount: result?.remaining_amount ?? order.remaining_amount,
+        }
+        : order
+    ));
+    ordersRevision += 1;
+    AdminStore.set({ orders });
+  };
+
+  /** Reflects an item edit in the loaded page, including new product names. */
+  const applyItemsLocally = (orderId, result, lines) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          total_amount: result?.total_amount ?? order.total_amount,
+          dp_amount: result?.dp_amount ?? order.dp_amount,
+          remaining_amount: result?.remaining_amount ?? order.remaining_amount,
+          order_items: Array.isArray(result?.items)
+            ? result.items.map((item) => ({
+              product_id: item.product_id,
+              quantity: item.quantity,
+              notes: item.notes,
+              price_at_purchase: item.price_at_purchase,
+              fee_at_purchase: item.fee_at_purchase,
+            }))
+            : order.order_items,
+        }
+        : order
+    ));
+    const known = new Map((AdminStore.get().orderProducts ?? []).map((product) => [String(product.id), product]));
+    lines.forEach((line) => {
+      if (!known.has(line.product_id)) known.set(line.product_id, { id: line.product_id, name: line.name });
+    });
+    ordersRevision += 1;
+    AdminStore.set({ orders, orderProducts: [...known.values()] });
+  };
+
   /* ------------------------------------------------------------------ auth */
   /**
    * Fails closed. An unreachable or missing is_admin() is "not an admin", never
@@ -3530,6 +3947,11 @@ const AdminApp = (() => {
     authSubscription?.unsubscribe?.();
     trackingRequest.orderId = '';
     trackingRequest.control = null;
+    orderEditRequest.orderId = '';
+    AdminUI.closeOrderEditDialog();
+    itemsRequest.orderId = '';
+    itemsRequest.order = null;
+    AdminUI.closeOrderItemsDialog();
     ordersReloadQueued = false;
     ordersRevision = 0;
     AdminStore.reset();
@@ -3587,6 +4009,11 @@ const AdminApp = (() => {
         if (event === 'SIGNED_OUT' || !session) {
           trackingRequest.orderId = '';
           trackingRequest.control = null;
+          orderEditRequest.orderId = '';
+          AdminUI.closeOrderEditDialog();
+          itemsRequest.orderId = '';
+          itemsRequest.order = null;
+          AdminUI.closeOrderItemsDialog();
           ordersReloadQueued = false;
           ordersRevision = 0;
           AdminStore.reset();
@@ -4822,6 +5249,185 @@ const AdminApp = (() => {
     }
   };
 
+  const submitOrderEdit = async (event) => {
+    event.preventDefault();
+    const orderId = orderEditRequest.orderId;
+    if (!orderId) return;
+
+    const order = AdminStore.get().orders.find((item) => item.id === orderId);
+    if (!order) {
+      AdminUI.showOrderEditError('Pesanan sudah tidak ada. Muat ulang daftar pesanan.');
+      return;
+    }
+
+    const values = AdminUI.orderEditValues();
+    const patch = {};
+    if (normalizePhoneId(values.customer_wa) !== normalizePhoneId(order.customer_wa)) {
+      patch.customer_wa = values.customer_wa;
+    }
+    if (values.shipping_address !== String(order.shipping_address ?? '').trim()) {
+      patch.shipping_address = values.shipping_address;
+    }
+    if (values.courier !== String(order.courier ?? '').trim()) {
+      patch.courier = values.courier;
+    }
+
+    if (Object.keys(patch).length === 0) {
+      AdminUI.showToast('Tidak ada perubahan untuk disimpan.', 'info');
+      AdminUI.closeOrderEditDialog();
+      orderEditRequest.orderId = '';
+      return;
+    }
+
+    if ('customer_wa' in patch && !isValidWaNumber(values.customer_wa)) {
+      AdminUI.showOrderEditError('Nomor WhatsApp tidak valid. Contoh: 0812 3456 7890.');
+      els.orderEditWa?.focus();
+      return;
+    }
+    if ('shipping_address' in patch
+        && (values.shipping_address.length < 10 || values.shipping_address.length > 400)) {
+      AdminUI.showOrderEditError('Alamat pengiriman harus 10-400 karakter.');
+      els.orderEditAddress?.focus();
+      return;
+    }
+
+    AdminUI.showOrderEditError('');
+    AdminUI.setOrderEditBusy(true);
+    try {
+      const result = await AdminApi.updateOrderDetails(orderId, patch);
+      if (result?.changed === false) {
+        AdminUI.showToast('Tidak ada yang berubah.', 'info');
+      } else {
+        applyDetailsLocally(orderId, result);
+        AdminUI.showToast('Data pesanan diperbarui.', 'success');
+      }
+      AdminUI.closeOrderEditDialog();
+      orderEditRequest.orderId = '';
+    } catch (error) {
+      console.error('[Admin] updateOrderDetails failed', error);
+      AdminUI.showOrderEditError(mapDbError(error));
+    } finally {
+      AdminUI.setOrderEditBusy(false);
+    }
+  };
+
+  const submitOrderScheme = async (event) => {
+    event.preventDefault();
+    const orderId = orderEditRequest.orderId;
+    if (!orderId) return;
+
+    const order = AdminStore.get().orders.find((item) => item.id === orderId);
+    if (!order) {
+      AdminUI.showOrderSchemeError('Pesanan sudah tidak ada. Muat ulang daftar pesanan.');
+      return;
+    }
+
+    const scheme = AdminUI.orderSchemeValue();
+    if (scheme === order.payment_scheme) {
+      AdminUI.showToast('Metode pembayaran sudah sama.', 'info');
+      return;
+    }
+
+    AdminUI.showOrderSchemeError('');
+    AdminUI.setOrderSchemeBusy(true);
+    try {
+      const result = await AdminApi.setOrderScheme(orderId, scheme);
+      if (result?.changed === false) {
+        AdminUI.showToast('Metode pembayaran sudah sama.', 'info');
+      } else {
+        applySchemeLocally(orderId, result);
+        AdminUI.showToast('Metode pembayaran diperbarui.', 'success');
+      }
+      AdminUI.closeOrderEditDialog();
+      orderEditRequest.orderId = '';
+    } catch (error) {
+      console.error('[Admin] setOrderScheme failed', error);
+      AdminUI.showOrderSchemeError(mapDbError(error));
+    } finally {
+      AdminUI.setOrderSchemeBusy(false);
+    }
+  };
+
+  const productNameFor = (id) => {
+    const row = (AdminStore.get().orderProducts ?? []).find((product) => String(product.id) === String(id));
+    return row?.name ?? 'Produk';
+  };
+
+  const openItemsEditor = async (order) => {
+    itemsRequest.orderId = order.id;
+    itemsRequest.order = order;
+    itemsRequest.lines = (Array.isArray(order.order_items) ? order.order_items : []).map((item) => ({
+      product_id: String(item.product_id),
+      name: productNameFor(item.product_id),
+      quantity: Number(item.quantity) || 0,
+      notes: item.notes ?? '',
+      price: Number(item.price_at_purchase) || 0,
+      fee: Number(item.fee_at_purchase) || 0,
+    }));
+    itemsRequest.products = [];
+    if (!AdminUI.openOrderItemsDialog(order, itemsRequest.lines)) return;
+
+    try {
+      const rows = await AdminApi.fetchProductsByTrip(order.trip_id);
+      if (itemsRequest.orderId !== order.id) return;
+      itemsRequest.products = rows
+        .filter((product) => !product.archived_at
+          && (product.quota_available === undefined || Number(product.quota_available) > 0))
+        .map((product) => ({
+          id: String(product.id),
+          name: String(product.name ?? ''),
+          price: Number(product.price) || 0,
+          fee: Number(product.jastip_fee) || 0,
+        }));
+      AdminUI.renderOrderItemsAddMenu(itemsRequest.products, itemsRequest.lines);
+    } catch (error) {
+      console.warn('[Admin] item product list failed', error);
+      AdminUI.renderOrderItemsAddMenu([], itemsRequest.lines, 'Daftar produk tidak tersedia');
+    }
+  };
+
+  const submitOrderItems = async (event) => {
+    event.preventDefault();
+    const orderId = itemsRequest.orderId;
+    if (!orderId) return;
+    if (itemsRequest.lines.length === 0) {
+      AdminUI.showOrderItemsError('Tambahkan minimal satu produk.');
+      return;
+    }
+
+    const items = [];
+    for (const line of itemsRequest.lines) {
+      const quantity = Math.trunc(Number(line.quantity));
+      if (!Number.isFinite(quantity) || quantity < 1 || quantity > 999) {
+        AdminUI.showOrderItemsError(`Jumlah ${line.name} harus 1-999.`);
+        return;
+      }
+      const notes = String(line.notes ?? '').trim();
+      if (notes.length > 200) {
+        AdminUI.showOrderItemsError(`Catatan ${line.name} maksimal 200 karakter.`);
+        return;
+      }
+      items.push({ product_id: line.product_id, quantity, notes });
+    }
+
+    AdminUI.showOrderItemsError('');
+    AdminUI.setOrderItemsBusy(true);
+    try {
+      const result = await AdminApi.updateOrderItems(orderId, items);
+      applyItemsLocally(orderId, result, itemsRequest.lines);
+      AdminUI.showToast('Produk pesanan diperbarui.', 'success');
+      AdminUI.closeOrderItemsDialog();
+      itemsRequest.orderId = '';
+      itemsRequest.order = null;
+      itemsRequest.lines = [];
+    } catch (error) {
+      console.error('[Admin] updateOrderItems failed', error);
+      AdminUI.showOrderItemsError(mapDbError(error));
+    } finally {
+      AdminUI.setOrderItemsBusy(false);
+    }
+  };
+
   const bindEvents = () => {
     els.loginForm?.addEventListener('submit', handleLogin);
     els.loginForm?.addEventListener('input', () => AdminUI.showLoginError(''));
@@ -4954,6 +5560,25 @@ const AdminApp = (() => {
         return;
       }
 
+      const editButton = event.target.closest('[data-edit-order]');
+      if (editButton) {
+        const orderId = editButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        orderEditRequest.orderId = orderId;
+        AdminUI.openOrderEditDialog(order);
+        return;
+      }
+
+      const itemsButton = event.target.closest('[data-edit-items]');
+      if (itemsButton) {
+        const orderId = itemsButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        openItemsEditor(order);
+        return;
+      }
+
       const button = event.target.closest('[data-next]');
       if (!button || button.disabled) return;
       const orderId = button.closest('[data-id]')?.dataset.id;
@@ -5015,6 +5640,71 @@ const AdminApp = (() => {
     els.trackingDialog?.addEventListener('cancel', () => {
       trackingRequest.orderId = '';
       trackingRequest.control = null;
+    });
+
+    els.orderEditForm?.addEventListener('submit', submitOrderEdit);
+    els.orderEditCancel?.addEventListener('click', () => AdminUI.closeOrderEditDialog());
+    els.orderEditDialog?.addEventListener('cancel', () => {
+      orderEditRequest.orderId = '';
+    });
+    els.orderSchemeForm?.addEventListener('submit', submitOrderScheme);
+
+    els.orderItemsForm?.addEventListener('submit', submitOrderItems);
+    els.orderItemsCancel?.addEventListener('click', () => AdminUI.closeOrderItemsDialog());
+    els.orderItemsDialog?.addEventListener('cancel', () => {
+      itemsRequest.orderId = '';
+      itemsRequest.order = null;
+    });
+    els.orderItemsAdd?.addEventListener('click', () => {
+      const productId = String(els.orderItemsAddProduct?.value ?? '');
+      const product = itemsRequest.products.find((item) => item.id === productId);
+      if (!product) return;
+      const raw = String(els.orderItemsAddQty?.value ?? '').trim();
+      const quantity = raw === '' ? 0 : Math.trunc(Number(raw));
+      if (!Number.isFinite(quantity) || quantity < 1 || quantity > 999) {
+        AdminUI.showOrderItemsError('Jumlah produk harus 1-999.');
+        return;
+      }
+      if (itemsRequest.lines.some((line) => line.product_id === productId)) {
+        AdminUI.showOrderItemsError('Produk itu sudah ada di pesanan.');
+        return;
+      }
+      itemsRequest.lines.push({
+        product_id: productId,
+        name: product.name,
+        quantity,
+        notes: '',
+        price: product.price,
+        fee: product.fee,
+      });
+      AdminUI.showOrderItemsError('');
+      AdminUI.renderOrderItemsLines(itemsRequest.lines);
+      AdminUI.renderOrderItemsAddMenu(itemsRequest.products, itemsRequest.lines);
+      AdminUI.renderOrderItemsTotals(itemsRequest.order, itemsRequest.lines);
+      if (els.orderItemsAddQty) els.orderItemsAddQty.value = '1';
+    });
+    els.orderItemsList?.addEventListener('input', (event) => {
+      const row = event.target.closest('[data-line]');
+      if (!row) return;
+      const line = itemsRequest.lines.find((item) => item.product_id === row.dataset.line);
+      if (!line) return;
+      if (event.target.matches('[data-line-qty]')) {
+        const raw = String(event.target.value ?? '').trim();
+        const quantity = raw === '' ? 0 : Math.trunc(Number(raw));
+        line.quantity = Number.isFinite(quantity) ? quantity : 0;
+        AdminUI.renderOrderItemsTotals(itemsRequest.order, itemsRequest.lines);
+      } else if (event.target.matches('[data-line-notes]')) {
+        line.notes = String(event.target.value ?? '').slice(0, 200);
+      }
+    });
+    els.orderItemsList?.addEventListener('click', (event) => {
+      const remove = event.target.closest('[data-remove-item]');
+      if (!remove) return;
+      const productId = remove.closest('[data-line]')?.dataset.line;
+      itemsRequest.lines = itemsRequest.lines.filter((line) => line.product_id !== productId);
+      AdminUI.renderOrderItemsLines(itemsRequest.lines);
+      AdminUI.renderOrderItemsAddMenu(itemsRequest.products, itemsRequest.lines);
+      AdminUI.renderOrderItemsTotals(itemsRequest.order, itemsRequest.lines);
     });
   };
 

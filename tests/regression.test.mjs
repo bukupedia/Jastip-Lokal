@@ -75,6 +75,10 @@ const migration019 = read('supabase/migrations/0.19.0-bank-holder-courier-limits
 const migration020 = read('supabase/migrations/0.20.0-trip-timezone-display.sql');
 const migration021 = read('supabase/migrations/0.21.0-fresh-trip-products.sql');
 const migration022 = read('supabase/migrations/0.22.0-trip-scaling.sql');
+const migration0230 = read('supabase/migrations/0.23.0-order-edits-audit.sql');
+const migration0231 = read('supabase/migrations/0.23.1-order-details-edit.sql');
+const migration0232 = read('supabase/migrations/0.23.2-order-scheme-edit.sql');
+const migration0233 = read('supabase/migrations/0.23.3-order-items-edit.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -663,10 +667,10 @@ check('the newest migration and schema.sql define the same function', () => {
   // 0.20.0 redefined lookup_order (display timezone), so that delta — not the
   // 0.15.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration020,
+    migration0230,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.20.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.23.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -1079,7 +1083,7 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: migration021,
+    submit_jastip_order: migration0230,
     admin_save_trip: tripsMigration,
     admin_start_trip: migration021,
     admin_copy_products: migration021,
@@ -2055,10 +2059,10 @@ check('the order records consent without making it a server-side gate', () => {
   assert.doesNotMatch(fn, /terms[^\n]*raise exception/i, 'consent must not reject an order');
 });
 
-check('the 0.21.0 migration carries the same order RPC as schema.sql', () => {
+check('the newest order-RPC migration matches schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
-  assert.ok(sqlBlock(migration021, marker), 'the migration must redefine the RPC');
-  assert.equal(sqlBlock(migration021, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+  assert.ok(sqlBlock(migration0230, marker), '0.23.0 must redefine the RPC');
+  assert.equal(sqlBlock(migration0230, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================
@@ -2445,6 +2449,186 @@ check('payment placeholders are short labels, not a.n. formatting', () => {
     const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
     assert.match(template.body, /\{\{akun_bank\}\}/, `${id} must still name the account`);
   }
+});
+
+
+/* ==========================================================================
+ * Admin order editing (0.23.x)
+ * ==========================================================================*/
+section('admin order editing');
+
+check('order edits are audited in an append-only, admin-only table', () => {
+  for (const [name, src] of [['schema.sql', schemaSrc], ['0.23.0', migration0230]]) {
+    assert.match(src, /create table if not exists public\.order_edits/, `${name}: table`);
+    assert.match(
+      src,
+      /constraint order_edits_kind_chk check \(kind in \('DETAILS', 'SCHEME', 'ITEMS'\)\)/,
+      `${name}: kind check`
+    );
+    assert.match(src, /alter table public\.order_edits\s+enable row level security/, `${name}: RLS`);
+    assert.match(src, /create policy order_edits_admin_read/, `${name}: policy`);
+    assert.match(src, /using \(public\.is_admin\(\)\)/, `${name}: admin gate`);
+    assert.doesNotMatch(src, /create policy order_edits_(insert|update|delete)/, `${name}: no write policy`);
+    assert.match(
+      src,
+      /revoke all on table[^;]*public\.order_edits[^;]*from anon, authenticated/,
+      `${name}: clients lose write access`
+    );
+    assert.match(
+      src,
+      /grant select on table[^;]*public\.order_edits[^;]*to authenticated/,
+      `${name}: admins can read the log`
+    );
+    assert.doesNotMatch(
+      src,
+      /grant[^;]*on table[^;]*public\.order_edits[^;]*to [^;]*anon/,
+      `${name}: anon must not read the log`
+    );
+  }
+});
+
+check('the DP split and the 62… phone form have one home', () => {
+  const amounts = sqlBlock(schemaSrc, 'create or replace function public.order_amounts');
+  assert.match(amounts, /ceil\(\(total \* pct\)::numeric \/ 10000\) \* 100/, 'rounds up to Rp 100');
+  assert.match(amounts, /least\(.*total\)/, 'caps at the total');
+  const wa = sqlBlock(schemaSrc, 'create or replace function public.normalize_wa');
+  assert.match(wa, /when digits like '0%'\s+then '62' \|\| substr\(digits, 2\)/, '0… -> 62…');
+
+  const submit = sqlBlock(schemaSrc, 'create or replace function public.submit_jastip_order');
+  assert.match(submit, /public\.order_amounts\(/, 'submit uses the shared split');
+  assert.match(submit, /public\.normalize_wa\(/, 'submit uses the shared phone form');
+  const lookup = sqlBlock(schemaSrc, 'create or replace function public.lookup_order');
+  assert.match(lookup, /public\.normalize_wa\(/, 'lookup uses the shared phone form');
+
+  for (const [name, src] of [['schema.sql', schemaSrc], ['0.23.0', migration0230]]) {
+    assert.match(src, /create or replace function public\.order_amounts/, `${name}: order_amounts`);
+    assert.match(src, /create or replace function public\.normalize_wa/, `${name}: normalize_wa`);
+  }
+});
+
+check('every order-edit RPC is definer, pinned and admin-only', () => {
+  const owners = [
+    ['admin_update_order_details', migration0231],
+    ['admin_set_order_scheme', migration0232],
+    ['admin_update_order_items', migration0233],
+  ];
+  for (const [name, migration] of owners) {
+    const marker = `create or replace function public.${name}`;
+    for (const [label, src] of [['schema.sql', schemaSrc], ['migration', migration]]) {
+      const fn = sqlBlock(src, marker);
+      assert.ok(fn, `${label}: missing ${name}`);
+      assert.match(fn, /security definer/, `${label} ${name}: definer`);
+      assert.match(fn, /set search_path = ''/, `${label} ${name}: pinned path`);
+      assert.match(fn, /public\.assert_admin\(\)/, `${label} ${name}: authorises`);
+    }
+    assert.equal(sqlBlock(schemaSrc, marker), sqlBlock(migration, marker), `${name} has drifted`);
+    assert.match(
+      migration,
+      new RegExp(`revoke all on function public\\.${name}\\([^)]*\\)\\s+from public, anon, authenticated, service_role`),
+      `${name}: revoke`
+    );
+    assert.match(
+      migration,
+      new RegExp(`grant execute on function public\\.${name}\\([^)]*\\) to authenticated`),
+      `${name}: grant`
+    );
+  }
+});
+
+check('the details edit refuses final orders and normalises the phone', () => {
+  const fn = sqlBlock(schemaSrc, 'create or replace function public.admin_update_order_details');
+  assert.match(fn, /v_order\.status in \('COMPLETED', 'CANCELLED'\)/);
+  assert.match(fn, /ORDER_FINAL/);
+  assert.match(fn, /public\.normalize_wa\(/);
+  assert.match(fn, /COURIER_NOT_FOUND/);
+  assert.match(fn, /'DETAILS'/);
+  assert.match(fn, /insert into public\.order_edits/);
+});
+
+check('the scheme edit is PENDING_DP-only and uses the shared split', () => {
+  const fn = sqlBlock(schemaSrc, 'create or replace function public.admin_set_order_scheme');
+  assert.match(fn, /v_order\.status <> 'PENDING_DP'/);
+  assert.match(fn, /SCHEME_LOCKED/);
+  assert.match(fn, /TRIP_ARCHIVED/);
+  assert.match(fn, /public\.order_amounts\(v_order\.total_amount, v_scheme\)/);
+  assert.match(fn, /'SCHEME'/);
+});
+
+check('item edits move quota by the delta and freeze the paid deposit', () => {
+  const fn = sqlBlock(schemaSrc, 'create or replace function public.admin_update_order_items');
+  assert.match(fn, /v_delta := v_new_qty - v_old_qty/);
+  assert.match(fn, /lower\(e\.value ->> 'product_id'\)/, 'payload ids are normalised before the delta map');
+  assert.match(fn, /quota_available >= v_delta/);
+  assert.match(fn, /quota_available \+ \(-v_delta\)/);
+  assert.match(fn, /order by k/, 'products are locked in a stable order');
+  assert.match(fn, /if v_order\.status = 'PENDING_DP' then/);
+  assert.match(fn, /v_dp := v_order\.dp_amount/);
+  assert.match(fn, /TOTAL_BELOW_DEPOSIT/);
+  assert.match(fn, /PRODUCT_OTHER_TRIP/);
+  assert.match(fn, /ORDER_LOCKED/);
+  assert.match(fn, /'ITEMS'/);
+});
+
+check('the panel offers each edit only when its RPC exists', () => {
+  assert.match(adminHtml, /data-edit-order/);
+  assert.match(adminHtml, /data-edit-items/);
+  assert.match(adminHtml, /id="order-edit-dialog"/);
+  assert.match(adminHtml, /id="order-items-dialog"/);
+  assert.match(adminSrc, /const supportsOrderDetails = /);
+  assert.match(adminSrc, /const supportsOrderScheme = /);
+  assert.match(adminSrc, /const supportsOrderItems = /);
+  assert.match(adminSrc, /hasRpc\('admin_update_order_details'/);
+  assert.match(adminSrc, /hasRpc\('admin_set_order_scheme'/);
+  assert.match(adminSrc, /hasRpc\('admin_update_order_items'/);
+  assert.match(adminSrc, /final \|\| !AdminApi\.supportsOrderDetails\(\)/);
+  assert.match(adminSrc, /final \|\| order\.status === 'SHIPPED' \|\| !AdminApi\.supportsOrderItems\(\)/);
+});
+
+check('the item preview mirrors the server split instead of inventing one', () => {
+  assert.match(
+    adminSrc,
+    /const paid = pending \? calcAmountDue\(total, order\?\.payment_scheme\) : Number\(order\?\.dp_amount \?\? 0\)/,
+    'the preview must use the same DP/FULL rule as order_amounts()'
+  );
+  assert.match(
+    adminSrc,
+    /els\.orderItemsSave\.dataset\.blocked = remaining < 0 \|\| lines\.length === 0/,
+    'a total below the deposit blocks the save'
+  );
+});
+
+check('order edits go through the RPC, never a direct order_items write', () => {
+  for (const name of ['updateOrderDetails', 'setOrderScheme', 'updateOrderItems']) {
+    assert.ok(new RegExp(`const ${name} = async`).test(adminSrc), `${name} exists`);
+  }
+  assert.match(adminSrc, /rpc\('admin_update_order_details'/);
+  assert.match(adminSrc, /rpc\('admin_set_order_scheme'/);
+  assert.match(adminSrc, /rpc\('admin_update_order_items'/);
+  assert.doesNotMatch(adminSrc, /from\('order_items'\)\s*\.\s*(insert|update|delete)\(/);
+  assert.doesNotMatch(adminSrc, /from\('orders'\)\s*\.\s*update\(/);
+});
+
+check('the new error hints reach the operator in Indonesian', () => {
+  for (const hint of [
+    'ORDER_FINAL', 'SCHEME_LOCKED', 'TRIP_ARCHIVED', 'ORDER_LOCKED',
+    'TOTAL_BELOW_DEPOSIT', 'PRODUCT_OTHER_TRIP', 'PRODUCT_NOT_FOUND',
+    'OUT_OF_STOCK', 'ORDER_NOT_FOUND',
+  ]) {
+    assert.ok(new RegExp(`error\\?\\.hint === '${hint}'`).test(adminSrc), `${hint} is mapped`);
+  }
+});
+
+check('the order-edit migrations are safe to re-run', () => {
+  for (const [name, src] of [
+    ['0.23.0', migration0230],
+    ['0.23.1', migration0231],
+    ['0.23.2', migration0232],
+    ['0.23.3', migration0233],
+  ]) {
+    assert.doesNotMatch(src, /drop table/i, `${name} must not drop a table`);
+    assert.doesNotMatch(src, /drop function/i, `${name} must not drop a function`);
+  }
+  assert.match(migration0230, /create table if not exists public\.order_edits/);
 });
 
 /* ==========================================================================

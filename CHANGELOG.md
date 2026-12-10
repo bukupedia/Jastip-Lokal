@@ -82,6 +82,35 @@ product as it does today.
 
 ## [Unreleased]
 
+### Added
+
+- **Admin order editing — base layer.** `public.order_edits` is an append-only
+  before/after log for field edits (the status-only `order_events` cannot hold
+  them). Two shared helpers now own rules that used to be copied around:
+  `order_amounts(total, scheme)` for the DP/FULL split and `normalize_wa(text)`
+  for the `62…` phone form; `submit_jastip_order()` and `lookup_order()` call
+  them, so the checkout, the lookup and the new edit RPCs cannot drift. Apply
+  `supabase/migrations/0.23.0-order-edits-audit.sql`.
+- **Admin can correct an order's phone, address and courier.**
+  `admin_update_order_details(order_id, patch)` normalises the phone with the
+  shared helper, validates the courier against the Kurir tab, refuses
+  `COMPLETED`/`CANCELLED`, and writes an `order_edits` row. The panel warns that
+  changing the number changes the "Cek pesanan" key. Apply
+  `supabase/migrations/0.23.1-order-details-edit.sql`.
+- **Admin can switch an unpaid order between DP and full payment.**
+  `admin_set_order_scheme(order_id, scheme)` recomputes `dp_amount` and
+  `remaining_amount` through `order_amounts()`, only while the order is
+  `PENDING_DP` (after the first payment the deposit is history, not a formula),
+  and refuses an archived trip. Apply
+  `supabase/migrations/0.23.2-order-scheme-edit.sql`.
+- **Admin can add, remove or re-count an order's products.**
+  `admin_update_order_items(order_id, items)` moves `quota_available` by the
+  per-product difference in ascending id order, keeps the existing unit-price
+  snapshots, and recomputes the split while `PENDING_DP`. After the first
+  payment the deposit is frozen and a total below it is refused. Archived
+  trips, `SHIPPED` and final orders are locked. Apply
+  `supabase/migrations/0.23.3-order-items-edit.sql`.
+
 ### Changed
 
 - **The trip timezone now drives the storefront and the lookup page.**
