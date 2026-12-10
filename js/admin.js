@@ -242,9 +242,11 @@ const AdminApi = (() => {
   const TRIP_PAGE_SIZE = 10;
   const TRIP_OPTION_LIMIT = 50;
 
-  /** null until the first answer; false once 0.22.0 is known to be missing. */
+  /** null = not probed yet; true/false = the 0.22.0 RPC answered or is missing. */
   let tripScaling = null;
   const supportsTripScaling = () => tripScaling === true;
+  const tripScalingKnown = () => tripScaling !== null;
+  const tripScalingMissing = () => tripScaling === false;
 
   /**
    * One page of trips. The 0.22.0 RPC adds search, counts and a stable active
@@ -424,7 +426,7 @@ const AdminApi = (() => {
       p_close_date: trip.close_date ?? null,
       p_arrival_estimate: trip.arrival_estimate ?? null,
     };
-    if (productCatalogSupported) {
+    if (supportsProductCatalog()) {
       params.p_product_mode = trip.product_mode === 'KEEP' ? 'KEEP' : 'FRESH';
     }
     const { data, error } = await getClient().rpc('admin_start_trip', params);
@@ -456,10 +458,12 @@ const AdminApi = (() => {
 
   const PRODUCT_PAGE_SIZE = 25;
 
-  let productCatalogSupported = false;
-  let productCatalogChecked = false;
-  const supportsProductCatalog = () => productCatalogSupported;
-  const productSelect = () => (productCatalogSupported ? PRODUCT_COLUMNS : PRODUCT_COLUMNS_BASE);
+  /** null = not probed yet; true/false = the archive columns answered or are missing. */
+  let productCatalogCapability = null;
+  const supportsProductCatalog = () => productCatalogCapability === true;
+  const productCatalogKnown = () => productCatalogCapability !== null;
+  const productCatalogMissing = () => productCatalogCapability === false;
+  const productSelect = () => (productCatalogCapability === true ? PRODUCT_COLUMNS : PRODUCT_COLUMNS_BASE);
 
   /**
    * One page of products for the active or archived tab. The total is the
@@ -481,14 +485,13 @@ const AdminApi = (() => {
       return request.order('created_at', { ascending: false }).range(from, from + size - 1);
     };
 
-    let result = await read(PRODUCT_COLUMNS, !productCatalogChecked || productCatalogSupported);
+    const columns = productCatalogCapability === false ? PRODUCT_COLUMNS_BASE : PRODUCT_COLUMNS;
+    let result = await read(columns, productCatalogCapability !== false);
     if (result.error && isMissingSchema(result.error)) {
       result = await read(PRODUCT_COLUMNS_BASE, false);
-      productCatalogSupported = false;
-      productCatalogChecked = true;
+      productCatalogCapability = false;
     } else if (!result.error) {
-      productCatalogSupported = true;
-      productCatalogChecked = true;
+      productCatalogCapability = true;
     }
     if (result.error) throw result.error;
     const rows = Array.isArray(result.data) ? result.data : [];
@@ -508,17 +511,19 @@ const AdminApi = (() => {
         }
         return request;
       };
-      let result = await run(!productCatalogChecked || productCatalogSupported);
+      const withArchive = productCatalogCapability !== false;
+      let result = await run(withArchive);
       if (result.error && isMissingSchema(result.error)) {
-        productCatalogSupported = false;
-        productCatalogChecked = true;
+        productCatalogCapability = false;
         if (archived) return 0; // a pre-0.21 database has no archive tab
         result = await run(false);
+      } else if (!result.error && withArchive) {
+        productCatalogCapability = true;
       }
       if (result.error) throw result.error;
       return Number(result.count) || 0;
     };
-    if (productCatalogSupported === false && productCatalogChecked) {
+    if (productCatalogCapability === false) {
       return { active: await count(false), archived: 0 };
     }
     const [active, archived] = await Promise.all([count(false), count(true)]);
@@ -934,7 +939,7 @@ const AdminApi = (() => {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
     fetchTrip, saveTrip, saveSettings, saveDefaultCourier, fetchTrips, fetchTripsByIds,
-    setTripArchived, supportsTripScaling, startTrip, isMissingSchema,
+    setTripArchived, supportsTripScaling, tripScalingKnown, tripScalingMissing, startTrip, isMissingSchema,
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
@@ -945,7 +950,7 @@ const AdminApi = (() => {
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, countProducts, fetchProductsByIds, fetchProductsByTrip,
     createProduct, updateProduct, restoreProduct, deleteProduct,
-    supportsProductCatalog, copyProducts, PRODUCT_PAGE_SIZE,
+    supportsProductCatalog, productCatalogKnown, productCatalogMissing, copyProducts, PRODUCT_PAGE_SIZE,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus, updateOrderDetails, setOrderScheme, updateOrderItems,
   };
@@ -1493,13 +1498,15 @@ const AdminUI = (() => {
   };
 
   /** Hides the archive/copy controls on a database that predates 0.21.0. */
-  const setProductCatalogAvailable = (available) => {
+  const setProductCatalogAvailable = (available, missing = false) => {
     if (els.tripStartProductsFresh) els.tripStartProductsFresh.disabled = !available;
     if (els.tripStartProductsKeep) els.tripStartProductsKeep.disabled = false;
     if (!available && els.tripStartProductsKeep) els.tripStartProductsKeep.checked = true;
-    els.tripStartProductsNote?.classList.toggle('hidden', available);
+    // The note is about a missing migration, so a transient read failure must
+    // leave it hidden instead of telling the operator to run SQL.
+    els.tripStartProductsNote?.classList.toggle('hidden', !missing);
     els.productsCopyOpen?.classList.toggle('hidden', !available);
-    els.productsCatalogNote?.classList.toggle('hidden', available);
+    els.productsCatalogNote?.classList.toggle('hidden', !missing);
     els.productsViewActive?.closest('[role="tablist"]')?.classList.toggle('hidden', !available);
     if (!available) setProductsView('active');
   };
@@ -1922,7 +1929,7 @@ const AdminUI = (() => {
     }
     els.ordersTrip.replaceChildren(fragment);
     els.ordersTrip.value = values.includes(previous) ? previous : ORDER_FILTER_ALL;
-    els.ordersTripSearch?.classList.toggle('hidden', !scalingSupported);
+    els.ordersTripSearch?.classList.toggle('hidden', !(scalingSupported || AdminApi.supportsTripScaling()));
   };
 
   const buildTripRow = (trip) => {
@@ -1955,14 +1962,16 @@ const AdminUI = (() => {
     return row;
   };
 
-  const renderTripsList = (trips, { total = 0, page = 1, pageSize = 10, includeArchived = false, scalingSupported = false } = {}) => {
+  const renderTripsList = (trips, { total = 0, page = 1, pageSize = 10, includeArchived = false, scalingSupported = false, scalingMissing = false } = {}) => {
     if (!els.tripsBody) return;
     const list = Array.isArray(trips) ? trips : [];
     const fragment = document.createDocumentFragment();
     list.forEach((trip) => fragment.append(buildTripRow(trip)));
     els.tripsBody.replaceChildren(fragment);
     els.tripsEmpty?.classList.toggle('hidden', list.length > 0);
-    els.tripsNote?.classList.toggle('hidden', scalingSupported);
+    // A transient trips read leaves the flag unknown; only a confirmed schema
+    // miss should tell the operator to run the migration.
+    els.tripsNote?.classList.toggle('hidden', scalingSupported || !scalingMissing);
     if (els.tripsShowArchived) {
       els.tripsShowArchived.checked = Boolean(includeArchived);
       els.tripsShowArchived.disabled = !scalingSupported;
@@ -3290,7 +3299,8 @@ const AdminApp = (() => {
       page: state.tripsQuery.page,
       pageSize: AdminApi.TRIP_PAGE_SIZE,
       includeArchived: state.tripsQuery.includeArchived,
-      scalingSupported: state.tripScalingSupported,
+      scalingSupported: state.tripScalingSupported || AdminApi.supportsTripScaling(),
+      scalingMissing: AdminApi.tripScalingMissing(),
     });
     AdminUI.renderBankList(state.bankAccounts);
     AdminUI.renderCourierDefaultOptions();
@@ -3413,8 +3423,9 @@ const AdminApp = (() => {
     const tripOptions = tripOptionsResult.status === 'fulfilled'
       ? tripOptionsResult.value
       : { rows: [], total: 0, scaling: false };
-    // Both must hold: the columns on orders, and the table to label them with.
-    const attribution = orders.attribution !== false && tripsResult.status === 'fulfilled';
+    // The orders select is the authority: a failed trips read must not claim
+    // 0.11.0 is missing when the columns answered.
+    const attribution = orders.attribution !== false;
     const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
     const activeTotal = countsResult.status === 'fulfilled'
       ? counts.active
@@ -3462,7 +3473,7 @@ const AdminApp = (() => {
     AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
     AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
-    AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+    AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
     AdminUI.renderStartTripArchiveCount(activeTotal);
     if (attribution) {
       const selected = AdminStore.get().ordersQuery.trip;
@@ -4304,7 +4315,7 @@ const AdminApp = (() => {
       els.tripStartForm?.reset();
       // form.reset() restores the markup default (FRESH); re-apply the
       // capability so an older database lands back on KEEP.
-      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
       AdminUI.renderStartTripArchiveCount(AdminStore.get().productsActiveTotal);
       AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
       const archived = Math.max(0, Math.trunc(Number(started?.archived) || 0));
@@ -4688,7 +4699,7 @@ const AdminApp = (() => {
         productsArchivedTotal: counts.archived,
         productTrips,
       });
-      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog());
+      AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
       AdminUI.renderStartTripArchiveCount(counts.active);
     } catch (error) {
       if (AdminStore.get().session !== session) return;

@@ -1126,6 +1126,17 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   assert.match(adminSrc, /attribution: tripAttribution !== false/);
 });
 
+check('a failed trips read does not claim 0.11.0 is missing', () => {
+  // The orders select proves the columns exist; the Trips list is a separate
+  // read and can fail on its own without meaning the migration is missing.
+  assert.match(adminSrc, /const attribution = orders\.attribution !== false;/);
+  assert.doesNotMatch(
+    adminSrc,
+    /attribution = orders\.attribution !== false && tripsResult\.status === 'fulfilled'/,
+    'the trips read must not gate attribution'
+  );
+});
+
 check('orders can be filtered by trip', () => {
   assert.match(adminSrc, /if \(withTrip && trip !== 'ALL'\) request = request\.eq\('trip_id', trip\)/);
   assert.match(adminHtml, /id="orders-trip"/);
@@ -1225,6 +1236,16 @@ check('the panel offers FRESH/KEEP and an archive view', () => {
   assert.match(adminSrc, /isMissingSchema\(result\.error\)/, 'a pre-0.21 database still lists products');
 });
 
+check('the 0.21.0 note only appears on a confirmed schema miss', () => {
+  assert.match(adminSrc, /let productCatalogCapability = null/);
+  assert.match(adminSrc, /const productCatalogMissing = \(\) => productCatalogCapability === false/);
+  assert.match(adminSrc, /const setProductCatalogAvailable = \(available, missing = false\)/);
+  assert.match(adminSrc, /els\.productsCatalogNote\?\.classList\.toggle\('hidden', !missing\)/);
+  assert.match(adminSrc, /els\.tripStartProductsNote\?\.classList\.toggle\('hidden', !missing\)/);
+  assert.match(adminSrc, /AdminApi\.productCatalogMissing\(\)/);
+  assert.match(adminSrc, /productCatalogCapability !== false/, 'a transient failure must not force the old columns');
+});
+
 section('trip scaling and product paging (0.22.0)');
 
 check('the trip list is one server page with search, counts and an archive flag', () => {
@@ -1297,6 +1318,19 @@ check('a pre-0.22 database keeps the old unbounded read and disables the search'
   assert.match(adminSrc, /scaling: false/);
   assert.match(adminSrc, /tripScalingSupported/);
   assert.match(adminSrc, /supportsTripScaling/);
+});
+
+check('the 0.22.0 note only appears on a confirmed schema miss', () => {
+  assert.match(adminSrc, /const tripScalingKnown = \(\) => tripScaling !== null/);
+  assert.match(adminSrc, /const tripScalingMissing = \(\) => tripScaling === false/);
+  assert.match(adminSrc, /scalingMissing = false/);
+  assert.match(
+    adminSrc,
+    /els\.tripsNote\?\.classList\.toggle\('hidden', scalingSupported \|\| !scalingMissing\)/,
+    'an unknown capability must keep the migration note hidden'
+  );
+  assert.match(adminSrc, /AdminApi\.tripScalingMissing\(\)/);
+  assert.match(adminSrc, /scalingSupported: state\.tripScalingSupported \|\| AdminApi\.supportsTripScaling\(\)/);
 });
 
 check('a trip code is short, stable and timezone-aware', () => {

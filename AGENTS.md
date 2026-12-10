@@ -182,6 +182,11 @@ Orders placed before 0.11.0 are attributed to whatever trip was active when the
 migration ran. That is a guess and the docs say so — nothing older recorded the
 trip.
 
+`loadAll()` decides attribution from the `orders` select alone. The Trips list
+is a separate read and can fail without meaning the columns are missing; before
+this was fixed a failed trips read hid the filter and showed the 0.11.0 note
+even though every order row carried `trip_id`/`trip_city`.
+
 ### Quotas are per trip (0.12.0)
 
 `products.quota_available` is what is *left*, and orders decrement it, so it can
@@ -240,6 +245,12 @@ falls back to the pre-0.21 column list, the Trip tab locks to `KEEP` with a
 note, and the archive/copy controls are hidden; the storefront sees every
 product until the SQL runs.
 
+The capability is tri-state (`null` = not probed yet, `true`/`false` = the
+archive columns answered or are missing). `fetchProducts()` only writes `false`
+on a schema error; a network blip leaves it unknown, so the 0.21.0 note stays
+hidden and the Trip tab keeps the safe `KEEP` fallback instead of telling the
+operator to run SQL.
+
 ### The trip list scales with the trip history (0.22.0)
 
 A trip is one per event, so `public.trips` grows without bound. The panel no
@@ -276,6 +287,13 @@ controls and shows the migration note, the archive action writes `archived_at`
 directly (the active-trip guard is client-side), and the trip-filter search is
 hidden. The counts show `—` because the fallback has no server-side count. Apply
 `supabase/migrations/0.22.0-trip-scaling.sql` to turn the server page on.
+
+The 0.22.0 note is driven by `tripScaling === false`, not by a single failed
+call: `null` means not probed yet and a transient read failure leaves the flag
+unchanged, so the note only appears when `admin_list_trips()` is actually
+missing. `renderTripsList()` receives `scalingMissing` separately from the
+current page's `scalingSupported`; a failed refresh keeps the controls enabled
+when the RPC has answered before.
 
 ### The footer line is site copy (0.13.0)
 

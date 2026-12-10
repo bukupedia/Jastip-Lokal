@@ -130,6 +130,11 @@ product as it does today.
 
 ### Fixed
 
+- **Migration notes wait for a confirmed schema miss.** The 0.11.0 / 0.21.0 /
+  0.22.0 probes now distinguish "not probed yet" and a transient read failure
+  from a missing column or RPC. A failed trips read no longer hides the trip
+  filter or claims 0.11.0 is missing, and the 0.21.0/0.22.0 notes only appear
+  when the schema actually lacks the archive columns or `admin_list_trips()`.
 - **Produk tab saves no longer fail silently.** `readProductForm()` validates
   against `AdminUI.categoryList()`; the helper lives in the `AdminUI` IIFE, and a
   bare call threw `categoryList is not defined` after the submit handler ran,
