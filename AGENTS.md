@@ -44,11 +44,13 @@ Tailwind and Font Awesome via CDN.
   (search, archive toggle, counts) and the archive action calls the RPC. The
   panel's fallback remains for an un-migrated project; the storefront and lookup
   page do not use the new functions.
-- 0.26.0/0.26.1 are **not** applied on staging yet (checked 2026-12-14:
-  `admin_set_order_fee_receipt` answers `PGRST202`, `order_fee_receipts` is
-  absent, the `order-receipts` bucket is absent). Both staging accounts still
+- 0.26.0/0.26.1 are applied on staging (2026-12-14): `order_fee_receipts`,
+  `admin_set_order_fee_receipt()` and the private `order-receipts` bucket exist.
+  A live receipt was uploaded as PNG and PDF, viewed, refreshed, replaced and
+  removed through the admin fee dialog; `cek.html` showed the live link and
+  "Bukti kedaluwarsa" after the stored expiry passed. Both staging accounts
   sign in (`admin-test@example.com` → `is_admin = true`, `user01@example.com` →
-  `false`). Apply both SQL files before testing receipts.
+  `false`).
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -736,6 +738,13 @@ lists each fee's label and amount and appends `Bukti: <url>` only when
 than sent dead. `MESSAGE_RENDER_MAX` is 8 000 characters, enough for several
 long signed URLs.
 
+PostgREST returns the one-to-one `order_fee_receipts` embed as an **object**,
+not a one-element array. `fetchOrders()` normalises every fee row to
+`order_fee_receipts: [receipt]` on read, and `feeReceiptUrl()` accepts both
+shapes. Without that, a freshly loaded panel showed the upload field instead of
+the existing receipt, and the `fees_info` message dropped its receipt link even
+though the row was present.
+
 Apply `0.26.0-order-fee-receipts.sql` first, then
 `0.26.1-order-receipts-storage.sql` (it needs the table and the Storage schema).
 Both are safe to re-run. A frontend-first deploy is safe: the panel hides the
@@ -748,6 +757,16 @@ Verified on PGlite with the real files: `schema.sql` twice, a DP order, a
 `order_fee_receipts`, a clear that returned the object path, a non-admin
 refused with `42501`, an archived trip refused with `TRIP_ARCHIVED`, and
 `0.26.0` / `0.26.1` re-run cleanly against stub Storage tables.
+
+Live end-to-end on 2026-12-14 with the staging accounts: an order with a
+`5 000` fee accepted a PNG receipt, `Lihat` fetched `image/png` 200, `Perbarui`
+produced a different live URL, `Ganti` replaced it with a PDF (`application/pdf`
+200), and `Info biaya tambahan` carried the fee label, amount and receipt link.
+`cek.html` showed "Lihat bukti (PDF)" with no customer PII; after the stored
+expiry passed it showed "Bukti kedaluwarsa" and the admin `Lihat` button was
+disabled; `Perbarui` restored the link. `Hapus` cleared the metadata and the
+Storage object, `user01` could not open the panel or call the fee/receipt RPCs
+(`42501`), and cancelling the test order restored its quota.
 
 ### RPC: stale-order expiry (`release_expired_orders`)
 

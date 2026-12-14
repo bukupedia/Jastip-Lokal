@@ -7,6 +7,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.26.2] — 2026-12-14
+
+### Fixed
+
+- **Fee receipts survive a page reload.** PostgREST returns the one-to-one
+  `order_fee_receipts` embed as an object, not a one-element array. The panel
+  only read the array form, so a freshly loaded order showed the upload field
+  instead of its existing receipt, and the `Info biaya tambahan` message dropped
+  the receipt link. `fetchOrders()` now normalises every fee row to
+  `order_fee_receipts: [receipt]`, and `feeReceiptUrl()` accepts both shapes.
+
 ## [0.26.1] — 2026-12-14
 
 ### Added

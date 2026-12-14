@@ -664,6 +664,26 @@ const AdminApi = (() => {
   const normalizeOrderSort = (value) => findOrderSort(value).value;
 
   /**
+   * The receipt embed is one-to-one, so PostgREST answers with an object even
+   * though the fee rows themselves are an array. Normalise once on read so every
+   * renderer sees the same `order_fee_receipts: [receipt]` shape.
+   */
+  const normalizeOrderFees = (order) => {
+    const fees = Array.isArray(order?.order_fees) ? order.order_fees : [];
+    return {
+      ...order,
+      order_fees: fees.map((fee) => {
+        const relation = fee?.order_fee_receipts;
+        const receipt = fee?.receipt
+          ?? (Array.isArray(relation) ? relation[0] : relation);
+        const next = { ...fee, order_fee_receipts: receipt ? [receipt] : [] };
+        delete next.receipt;
+        return next;
+      }),
+    };
+  };
+
+  /**
    * One page of orders, with the total for the current filter so the panel can
    * say where you are. The old call pulled 200 rows with no count, so order 201
    * onwards simply did not exist as far as the panel was concerned.
@@ -766,7 +786,7 @@ const AdminApi = (() => {
     if (pageResult.error) throw pageResult.error;
     if (pendingResult.error) console.warn('[Admin] pending count failed', pendingResult.error);
 
-    const rows = Array.isArray(pageResult.data) ? pageResult.data : [];
+    const rows = (Array.isArray(pageResult.data) ? pageResult.data : []).map(normalizeOrderFees);
     // The product tab is a page now, so the order rows cannot borrow its array
     // to resolve item names. Fetch just the products this page references.
     const productIds = [];
@@ -1841,10 +1861,11 @@ const AdminUI = (() => {
 
     const feeRows = Array.isArray(order.order_fees) ? order.order_fees : [];
     const feesTotal = sumAdditionalFees(feeRows);
-    const feeReceipts = feeRows.filter((fee) => (
-      (Array.isArray(fee.order_fee_receipts) && fee.order_fee_receipts.length > 0)
-      || Boolean(fee.receipt)
-    )).length;
+    const feeReceipts = feeRows.filter((fee) => {
+      const relation = fee.order_fee_receipts;
+      const hasRelation = Array.isArray(relation) ? relation.length > 0 : Boolean(relation);
+      return hasRelation || Boolean(fee.receipt);
+    }).length;
     const feeLine = row.querySelector('[data-fees]');
     if (feeLine) {
       feeLine.textContent = feesTotal > 0
@@ -4555,8 +4576,9 @@ const AdminApp = (() => {
 
   /** The RPC returns `receipt`; the order select embeds `order_fee_receipts`. */
   const normalizeFeeRow = (fee) => {
+    const relation = fee?.order_fee_receipts;
     const receipt = fee?.receipt
-      ?? (Array.isArray(fee?.order_fee_receipts) ? fee.order_fee_receipts[0] : null);
+      ?? (Array.isArray(relation) ? relation[0] : relation);
     const next = { ...fee, order_fee_receipts: receipt ? [receipt] : [] };
     delete next.receipt;
     return next;
@@ -6159,9 +6181,10 @@ const AdminApp = (() => {
     feesRequest.order = order;
     feesRequest.removed = [];
     feesRequest.lines = (Array.isArray(order.order_fees) ? order.order_fees : []).map((fee) => {
-      const receipt = Array.isArray(fee.order_fee_receipts)
-        ? fee.order_fee_receipts[0]
-        : (fee.receipt ?? null);
+      const relation = fee.order_fee_receipts;
+      const receipt = Array.isArray(relation)
+        ? relation[0]
+        : (relation ?? fee.receipt ?? null);
       return {
         id: String(fee.id ?? ''),
         label: String(fee.label ?? ''),

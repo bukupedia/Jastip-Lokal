@@ -1216,8 +1216,10 @@ function hasAdditionalFees(order) {
  * @returns {string}
  */
 function feeReceiptUrl(fee) {
+  const relation = fee?.order_fee_receipts;
+  // PostgREST returns a one-to-one embed as an object, not a one-element array.
   const receipt = fee?.receipt
-    ?? (Array.isArray(fee?.order_fee_receipts) ? fee.order_fee_receipts[0] : null);
+    ?? (Array.isArray(relation) ? relation[0] : relation);
   if (!receipt || receipt.expired === true) return '';
   const url = String(receipt.url ?? receipt.signed_url ?? '').trim();
   if (!url) return '';
