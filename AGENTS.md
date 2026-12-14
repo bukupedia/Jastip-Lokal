@@ -50,7 +50,9 @@ Tailwind and Font Awesome via CDN.
   removed through the admin fee dialog; `cek.html` showed the live link and
   "Bukti kedaluwarsa" after the stored expiry passed. Both staging accounts
   sign in (`admin-test@example.com` → `is_admin = true`, `user01@example.com` →
-  `false`).
+  `false`). The 0.26.2–0.26.4 frontend fixes are deployed: receipts survive a
+  reload, an expired `Lihat` stays disabled, and a rejected non-admin sees the
+  reason.
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -745,6 +747,12 @@ shapes. Without that, a freshly loaded panel showed the upload field instead of
 the existing receipt, and the `fees_info` message dropped its receipt link even
 though the row was present.
 
+The receipt card's `Lihat` button carries `data-blocked="1"` while its URL is
+expired, and `setOrderFeesBusy()` respects that flag (0.26.3). Before that,
+opening the dialog called `setOrderFeesBusy(false)`, which re-enabled every
+control and made the expired button clickable; the click only produced an error
+toast.
+
 Apply `0.26.0-order-fee-receipts.sql` first, then
 `0.26.1-order-receipts-storage.sql` (it needs the table and the Storage schema).
 Both are safe to re-run. A frontend-first deploy is safe: the panel hides the
@@ -763,10 +771,11 @@ Live end-to-end on 2026-12-14 with the staging accounts: an order with a
 produced a different live URL, `Ganti` replaced it with a PDF (`application/pdf`
 200), and `Info biaya tambahan` carried the fee label, amount and receipt link.
 `cek.html` showed "Lihat bukti (PDF)" with no customer PII; after the stored
-expiry passed it showed "Bukti kedaluwarsa" and the admin `Lihat` button was
-disabled; `Perbarui` restored the link. `Hapus` cleared the metadata and the
-Storage object, `user01` could not open the panel or call the fee/receipt RPCs
-(`42501`), and cancelling the test order restored its quota.
+expiry passed it showed "Bukti kedaluwarsa", the admin `Lihat` button was
+disabled with "Tautan kedaluwarsa — klik Perbarui.", and `Perbarui` restored
+the link. `Hapus` cleared the metadata and left zero Storage objects. `user01`
+saw "Akun ini tidak terdaftar sebagai admin." and the fee/receipt RPCs answered
+`42501`; cancelling the test order restored its quota.
 
 ### RPC: stale-order expiry (`release_expired_orders`)
 
@@ -1243,6 +1252,12 @@ function missing (`PGRST202`/`42883`, an un-migrated project) both send the user
 back to the login screen with an explanation. A session alone never opens the
 dashboard. That is convenience, not security — the database refuses the same
 user regardless, so keep `requireAdmin()` and keep the policies in step.
+
+The explanation has to survive the sign-out it triggers. `clearSensitive()`
+therefore does not touch the login error (0.26.4); `handleLogout()` clears it on
+an explicit sign-out. Before that, the `SIGNED_OUT` handler ran on the next tick
+and wiped the message the catch block had just set, leaving a rejected
+non-admin on a blank login form.
 
 Security is enforced by RLS, not by this page: `anon` can read `trip_settings`
 and `products` but cannot write anything or read `orders`. Anyone can open
