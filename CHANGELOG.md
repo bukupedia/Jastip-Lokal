@@ -7,6 +7,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.26.4] — 2026-12-14
+
+### Fixed
+
+- **A rejected non-admin sees why.** `requireAdmin()` signs the session out, and
+  the `SIGNED_OUT` handler's `clearSensitive()` cleared the login error just
+  after it was set. `clearSensitive()` no longer touches the login error; an
+  explicit sign-out clears it instead.
+
 ## [0.26.3] — 2026-12-14
 
 ### Fixed
