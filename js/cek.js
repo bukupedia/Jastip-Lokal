@@ -9,8 +9,9 @@
  *
  * Security notes:
  *   - Only the anon key is used. The one RPC is the SECURITY DEFINER
- *     lookup_order(code, wa): it returns status, amounts, item names and the
- *     admin contact — never the customer's name, address or phone.
+ *     lookup_order(code, wa): it returns status, amounts, item names and prices,
+ *     additional fees and the admin contact — never the customer's name,
+ *     address or phone.
  *   - The only table read is trip_settings.footer_tagline, which is public by
  *     design (RLS: anyone may read row 1). It feeds the footer and nothing else.
  *   - Both factors are required by the RPC, so a leaked code alone reveals
@@ -71,6 +72,7 @@ const LookupApi = (() => {
 
 const LookupUI = (() => {
   const els = {};
+  let invoice = null;
 
   /** Status -> badge tone. Unknown statuses fall back to the in-progress look. */
   const STATUS_TONE = Object.freeze({
@@ -95,12 +97,15 @@ const LookupUI = (() => {
       'result-remaining-row',
       'result-items', 'result-meta', 'result-wa', 'lookup-again',
       'result-tracking', 'result-tracking-number', 'result-tracking-link',
+      'result-fees', 'result-fees-list', 'result-print', 'result-share',
+      'result-action-note', 'invoice-print',
     ];
     ids.forEach((id) => {
       const key = id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
       els[key] = document.getElementById(id);
     });
     els.tplItem = document.getElementById('tpl-item');
+    els.tplFee = document.getElementById('tpl-fee');
   };
 
   const setBusy = (busy) => {
@@ -200,10 +205,141 @@ const LookupUI = (() => {
 
     list.forEach((item) => {
       const row = els.tplItem.content.firstElementChild.cloneNode(true);
+      const quantity = Math.max(0, Math.trunc(Number(item?.quantity) || 0));
       row.querySelector('[data-name]').textContent = String(item?.name ?? 'Produk');
-      row.querySelector('[data-qty]').textContent = `${Math.max(0, Math.trunc(Number(item?.quantity) || 0))} pcs`;
+      row.querySelector('[data-qty]').textContent = `${quantity} pcs`;
+
+      // A pre-0.25 lookup payload has no unit prices. Show the detail line only
+      // when the numbers exist; the totals above still come from the order.
+      if (item?.price !== undefined) {
+        const price = Math.max(0, Math.trunc(Number(item.price) || 0));
+        const fee = Math.max(0, Math.trunc(Number(item.fee) || 0));
+        const detail = row.querySelector('[data-detail]');
+        detail.textContent = `${quantity} x ${formatRupiah(price + fee)} = ${formatRupiah(quantity * (price + fee))}`
+          + (fee > 0 ? ` · jastip ${formatRupiah(fee)}/pcs` : '');
+        detail.classList.remove('hidden');
+      }
       els.resultItems.append(row);
     });
+  };
+
+  const renderFees = (fees) => {
+    if (!els.resultFees || !els.resultFeesList) return;
+    const list = Array.isArray(fees) ? fees : [];
+    els.resultFees.classList.toggle('hidden', list.length === 0);
+    if (list.length === 0 || !els.tplFee) {
+      els.resultFeesList.replaceChildren();
+      return;
+    }
+    const rows = list.map((fee) => {
+      const row = els.tplFee.content.firstElementChild.cloneNode(true);
+      row.querySelector('[data-fee-label]').textContent = String(fee?.label ?? 'Biaya tambahan');
+      row.querySelector('[data-fee-amount]').textContent = formatRupiah(fee?.amount);
+      return row;
+    });
+    els.resultFeesList.replaceChildren(...rows);
+  };
+
+  const invoiceEl = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  };
+
+  const invoiceRow = (label, value, strong = false) => {
+    const row = invoiceEl('div', strong
+      ? 'flex justify-between border-t border-slate-200 pt-1 font-bold text-slate-900'
+      : 'flex justify-between text-slate-600');
+    row.append(invoiceEl('span', '', label), invoiceEl('span', '', value));
+    return row;
+  };
+
+  /**
+   * The buyer's printable invoice. Built from the same invoiceSummary() model
+   * as the admin panel, with createElement/textContent only.
+   */
+  const buildInvoiceSheet = (summary) => {
+    const sheet = invoiceEl('article', 'mx-auto w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-5 text-slate-800');
+    const header = invoiceEl('div', 'flex items-start justify-between gap-4 border-b border-slate-100 pb-3');
+    const brand = invoiceEl('div');
+    brand.append(
+      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', 'Jastip Lokal'),
+      invoiceEl('p', 'text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600', 'Invoice pesanan')
+    );
+    const meta = invoiceEl('div', 'text-right text-[11px] text-slate-500');
+    meta.append(
+      invoiceEl('p', 'font-mono text-xs font-bold text-slate-800', summary.code || '—'),
+      invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt) : '')
+    );
+    header.append(brand, meta);
+    sheet.append(header);
+
+    const table = invoiceEl('table', 'mt-4 w-full border-collapse text-[11px]');
+    const headRow = invoiceEl('tr', 'border-b border-slate-200 text-left text-slate-500');
+    ['Produk', 'Qty', 'Harga', 'Jastip', 'Total'].forEach((heading) => {
+      headRow.append(invoiceEl('th', 'py-1.5 pr-2 font-bold', heading));
+    });
+    const thead = invoiceEl('thead');
+    thead.append(headRow);
+    table.append(thead);
+    const tbody = invoiceEl('tbody');
+    summary.lines.forEach((line) => {
+      const row = invoiceEl('tr', 'border-b border-slate-100 align-top');
+      row.append(
+        invoiceEl('td', 'py-1.5 pr-2 font-semibold text-slate-700', line.name),
+        invoiceEl('td', 'py-1.5 pr-2', String(line.quantity)),
+        invoiceEl('td', 'py-1.5 pr-2 text-right', summary.priced ? formatRupiah(line.price) : '—'),
+        invoiceEl('td', 'py-1.5 pr-2 text-right', summary.priced ? formatRupiah(line.fee) : '—'),
+        invoiceEl('td', 'py-1.5 text-right font-semibold', summary.priced ? formatRupiah(line.lineTotal) : '—')
+      );
+      tbody.append(row);
+    });
+    table.append(tbody);
+    sheet.append(table);
+
+    if (summary.feeLines.length > 0) {
+      const fees = invoiceEl('div', 'mt-3 rounded-xl bg-amber-50 p-3 text-[11px]');
+      fees.append(invoiceEl('p', 'font-bold text-amber-800', 'Biaya tambahan'));
+      summary.feeLines.forEach((fee) => fees.append(invoiceRow(fee.label, formatRupiah(fee.amount))));
+      sheet.append(fees);
+    }
+
+    const totals = invoiceEl('div', 'mt-3 space-y-1 text-[11px]');
+    if (summary.priced) {
+      totals.append(invoiceRow('Subtotal produk', formatRupiah(summary.itemsTotal)));
+      totals.append(invoiceRow('Biaya jastip', formatRupiah(summary.jastipTotal)));
+      totals.append(invoiceRow('Biaya tambahan', formatRupiah(summary.feesTotal)));
+    }
+    totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
+    totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
+    totals.append(invoiceRow('Status', summary.statusText));
+    sheet.append(totals);
+    sheet.append(invoiceEl(
+      'p',
+      'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
+      'Dokumen ini dibuat dari data pesanan di Jastip Lokal.'
+    ));
+    return sheet;
+  };
+
+  const renderInvoiceSheet = (order) => {
+    invoice = invoiceSummary(order, {
+      items: Array.isArray(order?.items) ? order.items : [],
+      fees: Array.isArray(order?.fees) ? order.fees : [],
+      includeCustomer: false,
+    });
+    els.invoicePrint?.replaceChildren(buildInvoiceSheet(invoice));
+    return invoice;
+  };
+
+  const currentInvoice = () => invoice;
+
+  const setActionNote = (message) => {
+    if (!els.resultActionNote) return;
+    els.resultActionNote.textContent = String(message ?? '');
+    els.resultActionNote.classList.toggle('hidden', !message);
   };
 
   const renderResult = (order) => {
@@ -220,19 +356,10 @@ const LookupUI = (() => {
 
     renderSteps(status);
 
+    const invoiceModel = renderInvoiceSheet(order);
     if (els.resultTotal) els.resultTotal.textContent = formatRupiah(order?.total_amount);
     if (els.resultPaid) els.resultPaid.textContent = formatRupiah(order?.dp_amount);
-    if (els.resultPaidLabel) {
-      // dp_amount is the amount due at checkout, not proof it was paid. Only
-      // call it "Dibayar" once the order has moved past the first payment.
-      if (status === 'PENDING_DP') {
-        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Tagihan penuh' : 'Tagihan DP';
-      } else if (status === 'CANCELLED') {
-        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Nilai pembayaran' : 'Nilai DP';
-      } else {
-        els.resultPaidLabel.textContent = scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)';
-      }
-    }
+    if (els.resultPaidLabel) els.resultPaidLabel.textContent = invoiceModel.paidLabel;
     // A cancelled order owes nothing, and a settled one has nothing left to
     // pay: showing "Sisa Rp 19.000" next to a Dibatalkan badge reads as a bill.
     const owes = hasOutstandingBalance(order);
@@ -241,6 +368,8 @@ const LookupUI = (() => {
 
     renderTracking(order);
     renderItems(order?.items);
+    renderFees(order?.fees);
+    setActionNote('');
 
     if (els.resultMeta) {
       const courier = String(order?.courier ?? '—');
@@ -267,7 +396,10 @@ const LookupUI = (() => {
     els.lookupResult?.focus({ preventScroll: true });
   };
 
-  const hideResult = () => els.lookupResult?.classList.add('hidden');
+  const hideResult = () => {
+    els.lookupResult?.classList.add('hidden');
+    setActionNote('');
+  };
 
   return {
     els,
@@ -280,6 +412,8 @@ const LookupUI = (() => {
     clearFieldErrors,
     renderResult,
     hideResult,
+    currentInvoice,
+    setActionNote,
   };
 })();
 
@@ -378,9 +512,49 @@ const LookupApp = (() => {
     LookupUI.els.lookupCode?.focus();
   };
 
+  const printInvoice = () => {
+    if (!LookupUI.currentInvoice()) return;
+    const body = document.body;
+    body.classList.add('printing-invoice');
+    const cleanup = () => body.classList.remove('printing-invoice');
+    window.addEventListener('afterprint', cleanup, { once: true });
+    window.print();
+    // Safari does not always fire afterprint when print is cancelled.
+    window.setTimeout(cleanup, 1000);
+  };
+
+  const shareInvoice = async () => {
+    const summary = LookupUI.currentInvoice();
+    if (!summary) return;
+    const text = invoiceText(summary);
+    const title = `Invoice ${summary.code || 'Jastip Lokal'}`;
+    LookupUI.setActionNote('');
+
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title, text });
+        return;
+      } catch (error) {
+        if (error?.name === 'AbortError') return;
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+      LookupUI.setActionNote('Invoice disalin. Tempel di chat atau catatan.');
+      return;
+    } catch (error) {
+      console.warn('[Lookup] clipboard unavailable', error);
+    }
+
+    LookupUI.setActionNote('Bagikan tidak tersedia di browser ini. Gunakan Cetak / PDF.');
+  };
+
   const bind = () => {
     const { els } = LookupUI;
     els.lookupForm?.addEventListener('submit', submit);
+    els.resultPrint?.addEventListener('click', printInvoice);
+    els.resultShare?.addEventListener('click', shareInvoice);
 
     els.lookupCode?.addEventListener('input', () => {
       const input = els.lookupCode;

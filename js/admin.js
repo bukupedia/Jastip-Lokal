@@ -123,7 +123,7 @@ const AdminApi = (() => {
   // 0.23.x order edits are functions, not columns, so they are probed by calling
   // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
   // answer means the function exists (P0002 for the sentinel).
-  let orderEditFeatures = { details: false, scheme: false, items: false };
+  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false };
   // The probe is one signal; the order select is the other. Once the select has
   // answered, trust it over a transient probe failure.
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
@@ -133,6 +133,7 @@ const AdminApi = (() => {
   const supportsOrderDetails = () => orderEditFeatures.details;
   const supportsOrderScheme = () => orderEditFeatures.scheme;
   const supportsOrderItems = () => orderEditFeatures.items;
+  const supportsOrderFees = () => orderEditFeatures.fees;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -153,7 +154,7 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, details, scheme, items] = await Promise.all([
+    const [tracking, templates, taxonomy, banks, details, scheme, items, fees] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
@@ -161,9 +162,10 @@ const AdminApi = (() => {
       hasRpc('admin_update_order_details', { p_order_id: sentinel, p_patch: {} }),
       hasRpc('admin_set_order_scheme', { p_order_id: sentinel, p_scheme: 'DP' }),
       hasRpc('admin_update_order_items', { p_order_id: sentinel, p_items: [{ product_id: sentinel, quantity: 1 }] }),
+      hasRpc('admin_set_order_fees', { p_order_id: sentinel, p_fees: [] }),
     ]);
     features = { tracking, templates, taxonomy, banks };
-    orderEditFeatures = { details, scheme, items };
+    orderEditFeatures = { details, scheme, items, fees };
     return { ...features, orderEdits: orderEditFeatures };
   };
 
@@ -323,7 +325,7 @@ const AdminApi = (() => {
   };
 
   /** True when the error means "that table/column/function is not in the schema yet". */
-  const SCHEMA_ERROR_CODES = ['42703', '42P01', '42883', 'PGRST202', 'PGRST204', 'PGRST205'];
+  const SCHEMA_ERROR_CODES = ['42703', '42P01', '42883', 'PGRST200', 'PGRST202', 'PGRST204', 'PGRST205'];
   const isMissingSchema = (error) => SCHEMA_ERROR_CODES.includes(String(error?.code ?? ''));
 
   /**
@@ -620,10 +622,13 @@ const AdminApi = (() => {
   const ORDER_SELECT_TRIP = ', trip_id, trip_city';
   /** 0.15.0 tracking, asked for separately for the same reason. */
   const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url';
+  /** 0.24.0 additional fees, embedded as rows so the invoice can itemise them. */
+  const ORDER_SELECT_FEES = ', order_fees(id, label, amount)';
 
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
   let trackingColumns = null;
+  let feesColumns = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 25;
@@ -662,10 +667,11 @@ const AdminApi = (() => {
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip, withTracking) => {
+    const buildPage = (withTrip, withTracking, withFees) => {
       const columns = ORDER_SELECT_BASE
         + (withTracking ? ORDER_SELECT_TRACKING : '')
-        + (withTrip ? ORDER_SELECT_TRIP : '');
+        + (withTrip ? ORDER_SELECT_TRIP : '')
+        + (withFees ? ORDER_SELECT_FEES : '');
       let request = client.from('orders').select(columns, { count: 'exact' });
       if (status !== 'ALL') request = request.eq('status', status);
       if (withTrip && trip !== 'ALL') request = request.eq('trip_id', trip);
@@ -699,19 +705,26 @@ const AdminApi = (() => {
     // shape first, then drop whichever pair the database rejects, so an older
     // project still lists orders instead of blanking the tab.
     const attempts = [];
-    const addAttempt = (withTrip, withTracking) => {
-      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}`;
+    const addAttempt = (withTrip, withTracking, withFees) => {
+      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}`;
       if (!attempts.some((attempt) => attempt.key === key)) {
-        attempts.push({ key, withTrip, withTracking });
+        attempts.push({ key, withTrip, withTracking, withFees });
       }
     };
-    if (tripAttribution !== false) addAttempt(true, trackingColumns !== false);
-    addAttempt(false, trackingColumns !== false);
-    if (tripAttribution !== false) addAttempt(true, false);
-    addAttempt(false, false);
+    const canFees = feesColumns !== false;
+    if (tripAttribution !== false) addAttempt(true, trackingColumns !== false, canFees);
+    addAttempt(false, trackingColumns !== false, canFees);
+    if (tripAttribution !== false) addAttempt(true, false, canFees);
+    addAttempt(false, false, canFees);
+    if (canFees) {
+      if (tripAttribution !== false) addAttempt(true, trackingColumns !== false, false);
+      addAttempt(false, trackingColumns !== false, false);
+      if (tripAttribution !== false) addAttempt(true, false, false);
+      addAttempt(false, false, false);
+    }
 
     const [firstPage, pendingResult] = await Promise.all([
-      buildPage(attempts[0].withTrip, attempts[0].withTracking),
+      buildPage(attempts[0].withTrip, attempts[0].withTracking, attempts[0].withFees),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
@@ -721,12 +734,13 @@ const AdminApi = (() => {
     let chosen = attempts[0];
     for (let index = 1; index < attempts.length && pageResult.error && isMissingSchema(pageResult.error); index += 1) {
       chosen = attempts[index];
-      pageResult = await buildPage(chosen.withTrip, chosen.withTracking);
+      pageResult = await buildPage(chosen.withTrip, chosen.withTracking, chosen.withFees);
     }
 
     if (!pageResult.error) {
       tripAttribution = chosen.withTrip;
       trackingColumns = chosen.withTracking;
+      feesColumns = chosen.withFees;
     }
 
     if (pageResult.error) throw pageResult.error;
@@ -799,6 +813,17 @@ const AdminApi = (() => {
     const { data, error } = await getClient().rpc('admin_update_order_items', {
       p_order_id: id,
       p_items: items,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /* 0.24.0: replace the additional fee rows. No stock moves; the function owns
+     the total/deposit rules and the audit row. */
+  const setOrderFees = async (id, fees) => {
+    const { data, error } = await getClient().rpc('admin_set_order_fees', {
+      p_order_id: id,
+      p_fees: fees,
     });
     if (error) throw error;
     return data ?? null;
@@ -943,7 +968,7 @@ const AdminApi = (() => {
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
-    supportsOrderDetails, supportsOrderScheme, supportsOrderItems,
+    supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
@@ -952,7 +977,7 @@ const AdminApi = (() => {
     createProduct, updateProduct, restoreProduct, deleteProduct,
     supportsProductCatalog, productCatalogKnown, productCatalogMissing, copyProducts, PRODUCT_PAGE_SIZE,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
-    fetchOrders, setOrderStatus, updateOrderDetails, setOrderScheme, updateOrderItems,
+    fetchOrders, setOrderStatus, updateOrderDetails, setOrderScheme, updateOrderItems, setOrderFees,
   };
 })();
 
@@ -1123,6 +1148,15 @@ const AdminUI = (() => {
       'order-items-total', 'order-items-dp', 'order-items-remaining', 'order-items-hint',
       'order-items-error', 'order-items-cancel', 'order-items-save', 'order-items-spinner',
       'order-items-save-label',
+      'order-fees-dialog', 'order-fees-form', 'order-fees-code', 'order-fees-list',
+      'order-fees-empty', 'order-fees-add', 'order-fees-items', 'order-fees-additional',
+      'order-fees-grand', 'order-fees-dp', 'order-fees-remaining', 'order-fees-hint',
+      'order-fees-error', 'order-fees-cancel', 'order-fees-save', 'order-fees-spinner',
+      'order-fees-save-label',
+      'invoice-dialog', 'invoice-code', 'invoice-preview', 'invoice-print',
+      'invoice-print-button', 'invoice-share-button', 'invoice-wa-button',
+      'invoice-close', 'invoice-close-top',
+      'orders-fees-note', 'tpl-order-fees-note',
     ];
 
     ids.forEach((id) => {
@@ -1567,12 +1601,21 @@ const AdminUI = (() => {
       .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank));
     const bankLabels = banks.map(formatBankAccount).filter(Boolean);
 
+    // Additional fees are embedded on the order when 0.24.0 is applied. Before
+    // that the token reads "—" rather than claiming a false Rp 0.
+    const feeRows = Array.isArray(order?.order_fees) ? order.order_fees : null;
+    const feesTotal = feeRows ? sumAdditionalFees(feeRows) : null;
+    const totalAmount = Math.max(0, Math.trunc(Number(order?.total_amount) || 0));
+    const subtotal = Math.max(0, totalAmount - (feesTotal ?? 0));
+
     const message = renderMessageTemplate(
       messageTemplateBody(id, AdminStore.get().messageTemplates),
       {
         nama: firstName,
         kode: code,
         total: formatRupiah(order?.total_amount),
+        subtotal: formatRupiah(subtotal),
+        biaya_tambahan: feeRows ? formatRupiah(feesTotal) : '—',
         dibayar: formatRupiah(order?.dp_amount),
         sisa: formatRupiah(order?.remaining_amount),
         akun_bank: formatBankAccounts(banks),
@@ -1665,6 +1708,14 @@ const AdminUI = (() => {
         : `DP ${formatRupiah(order.dp_amount)}`;
     row.querySelector('[data-remaining]').textContent = `Sisa ${formatRupiah(order.remaining_amount)}`;
 
+    const feeRows = Array.isArray(order.order_fees) ? order.order_fees : [];
+    const feesTotal = sumAdditionalFees(feeRows);
+    const feeLine = row.querySelector('[data-fees]');
+    if (feeLine) {
+      feeLine.textContent = feesTotal > 0 ? `+ Biaya tambahan ${formatRupiah(feesTotal)}` : '';
+      feeLine.classList.toggle('hidden', feesTotal <= 0);
+    }
+
     const select = row.querySelector('[data-status]');
     select.id = `order-status-${order.id}`;
     const current = ORDER_STATUS_LABELS[order.status] ? order.status : 'PENDING_DP';
@@ -1749,6 +1800,13 @@ const AdminUI = (() => {
         'hidden',
         final || order.status === 'SHIPPED' || !AdminApi.supportsOrderItems()
       );
+    }
+
+    // Fees move no stock, so they stay editable through SHIPPED; only a final
+    // order or an un-migrated database hides the button.
+    const feesButton = row.querySelector('[data-edit-fees]');
+    if (feesButton) {
+      feesButton.classList.toggle('hidden', final || !AdminApi.supportsOrderFees());
     }
 
     return row;
@@ -2172,6 +2230,10 @@ const AdminUI = (() => {
     lastOrdersRender = null;
     els.trackingDialog?.close?.();
     els.copyDialog?.close?.();
+    els.orderFeesDialog?.close?.();
+    els.invoiceDialog?.close?.();
+    els.invoicePreview?.replaceChildren();
+    els.invoicePrint?.replaceChildren();
     els.copyList?.replaceChildren();
     showCopyError('');
     setProductsView('active');
@@ -2996,6 +3058,269 @@ const AdminUI = (() => {
     els.orderItemsDialog?.close?.();
   };
 
+  /** 0.24.0 is an RPC, so the note is driven by the probe, not a column read. */
+  const setOrderFeesAvailable = (available) => {
+    setMigrationNote(els.ordersFeesNote, els.tplOrderFeesNote, !available);
+  };
+
+  /* ---------------------------------------------------- order fees dialog */
+  const showOrderFeesError = (message) => {
+    if (!els.orderFeesError) return;
+    els.orderFeesError.textContent = String(message ?? '');
+    els.orderFeesError.classList.toggle('hidden', !message);
+  };
+
+  const setOrderFeesBusy = (busy) => {
+    if (els.orderFeesSave) {
+      els.orderFeesSave.disabled = busy || els.orderFeesSave.dataset.blocked === '1';
+    }
+    if (els.orderFeesCancel) els.orderFeesCancel.disabled = busy;
+    if (els.orderFeesAdd) els.orderFeesAdd.disabled = busy;
+    els.orderFeesList?.querySelectorAll('input, button').forEach((control) => {
+      control.disabled = busy;
+    });
+    els.orderFeesSpinner?.classList.toggle('hidden', !busy);
+    if (els.orderFeesSaveLabel) {
+      els.orderFeesSaveLabel.textContent = busy ? 'Menyimpan…' : 'Simpan biaya';
+    }
+  };
+
+  const feesLineRow = (line, index) => {
+    const row = document.createElement('div');
+    row.className = 'rounded-xl border border-slate-200 p-3';
+    row.dataset.feeRow = String(index);
+
+    const top = document.createElement('div');
+    top.className = 'flex items-center gap-2';
+    const label = document.createElement('input');
+    label.type = 'text';
+    label.maxLength = 60;
+    label.value = String(line.label ?? '');
+    label.placeholder = 'Keterangan (mis. Biaya parkir)';
+    label.className = 'field flex-1';
+    label.dataset.feeLabel = '';
+    label.setAttribute('aria-label', `Keterangan biaya ${index + 1}`);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'rounded-lg px-2 py-1 text-[11px] font-bold text-rose-600 transition hover:bg-rose-50';
+    remove.dataset.removeFee = '';
+    remove.textContent = 'Hapus';
+    top.append(label, remove);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'mt-2 flex items-center gap-2';
+    const prefix = document.createElement('span');
+    prefix.className = 'text-xs font-semibold text-slate-500';
+    prefix.textContent = 'Rp';
+    const amount = document.createElement('input');
+    amount.type = 'number';
+    amount.min = '1';
+    amount.max = '50000000';
+    amount.step = '1';
+    amount.value = String(line.amount ?? '');
+    amount.className = 'field';
+    amount.dataset.feeAmount = '';
+    amount.setAttribute('aria-label', `Nominal biaya ${index + 1}`);
+    bottom.append(prefix, amount);
+
+    row.append(top, bottom);
+    return row;
+  };
+
+  const renderOrderFeesLines = (lines) => {
+    if (!els.orderFeesList) return;
+    els.orderFeesList.replaceChildren(...lines.map(feesLineRow));
+    els.orderFeesEmpty?.classList.toggle('hidden', lines.length > 0);
+  };
+
+  /** Mirrors admin_set_order_fees(): the preview must match the RPC. */
+  const renderOrderFeesTotals = (order, lines) => {
+    const itemsTotal = (Array.isArray(order?.order_items) ? order.order_items : []).reduce(
+      (sum, item) => sum
+        + Math.max(0, Math.trunc(Number(item.quantity) || 0))
+        * (Math.max(0, Math.trunc(Number(item.price_at_purchase) || 0))
+          + Math.max(0, Math.trunc(Number(item.fee_at_purchase) || 0))),
+      0
+    );
+    const feesTotal = sumAdditionalFees(lines);
+    const total = itemsTotal + feesTotal;
+    const pending = order?.status === 'PENDING_DP';
+    const paid = pending ? calcAmountDue(total, order?.payment_scheme) : Number(order?.dp_amount ?? 0);
+    const remaining = total - paid;
+
+    if (els.orderFeesItems) els.orderFeesItems.textContent = formatRupiah(itemsTotal);
+    if (els.orderFeesAdditional) els.orderFeesAdditional.textContent = formatRupiah(feesTotal);
+    if (els.orderFeesGrand) els.orderFeesGrand.textContent = formatRupiah(total);
+    if (els.orderFeesDp) els.orderFeesDp.textContent = formatRupiah(paid);
+    if (els.orderFeesRemaining) els.orderFeesRemaining.textContent = formatRupiah(Math.max(0, remaining));
+    if (els.orderFeesHint) {
+      els.orderFeesHint.textContent = pending
+        ? `Tagihan dihitung ulang dari total baru (${order?.payment_scheme === PAYMENT.FULL ? 'lunas' : 'DP 50%'}).`
+        : remaining < 0
+          ? 'Total baru lebih kecil dari pembayaran yang sudah diterima. Kurangi lagi tidak bisa.'
+          : 'Pembayaran yang sudah diterima tetap; sisa menyesuaikan total baru.';
+      els.orderFeesHint.classList.toggle('text-rose-600', remaining < 0);
+    }
+    if (els.orderFeesSave) {
+      els.orderFeesSave.dataset.blocked = remaining < 0 ? '1' : '';
+      els.orderFeesSave.disabled = els.orderFeesSave.dataset.blocked === '1';
+    }
+  };
+
+  const orderFeesValues = () => {
+    const lines = [];
+    els.orderFeesList?.querySelectorAll('[data-fee-row]').forEach((row) => {
+      lines.push({
+        label: String(row.querySelector('[data-fee-label]')?.value ?? '').trim(),
+        amount: String(row.querySelector('[data-fee-amount]')?.value ?? '').trim(),
+      });
+    });
+    return lines;
+  };
+
+  const openOrderFeesDialog = (order, lines) => {
+    if (!els.orderFeesDialog?.showModal) return false;
+    if (els.orderFeesCode) els.orderFeesCode.textContent = String(order?.order_code ?? '');
+    renderOrderFeesLines(lines);
+    renderOrderFeesTotals(order, lines);
+    showOrderFeesError('');
+    setOrderFeesBusy(false);
+    els.orderFeesDialog.showModal();
+    return true;
+  };
+
+  const closeOrderFeesDialog = () => {
+    els.orderFeesDialog?.close?.();
+  };
+
+  /* --------------------------------------------------------- invoice dialog */
+  const invoiceEl = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  };
+
+  const invoiceRow = (label, value, strong = false) => {
+    const row = invoiceEl('div', strong
+      ? 'flex justify-between border-t border-slate-200 pt-1 font-bold text-slate-900'
+      : 'flex justify-between text-slate-600');
+    row.append(invoiceEl('span', '', label), invoiceEl('span', '', value));
+    return row;
+  };
+
+  /**
+   * The printed sheet and the on-screen preview are the same tree. Built with
+   * createElement/textContent only — an invoice carries customer data, so it
+   * must never pass through innerHTML.
+   */
+  const buildInvoiceNode = (summary) => {
+    const sheet = invoiceEl('article', 'mx-auto w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-5 text-slate-800');
+
+    const header = invoiceEl('div', 'flex items-start justify-between gap-4 border-b border-slate-100 pb-3');
+    const brand = invoiceEl('div');
+    brand.append(
+      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', 'Jastip Lokal'),
+      invoiceEl('p', 'text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600', 'Invoice pesanan')
+    );
+    const meta = invoiceEl('div', 'text-right text-[11px] text-slate-500');
+    meta.append(
+      invoiceEl('p', 'font-mono text-xs font-bold text-slate-800', summary.code || '—'),
+      invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt) : ''),
+      invoiceEl('p', '', summary.tripCity ? `Trip ${summary.tripCity}` : '')
+    );
+    header.append(brand, meta);
+    sheet.append(header);
+
+    if (summary.includeCustomer) {
+      const customer = invoiceEl('div', 'mt-3 rounded-xl bg-slate-50 p-3 text-[11px] leading-snug text-slate-600');
+      if (summary.customerName) customer.append(invoiceEl('p', 'font-bold text-slate-800', summary.customerName));
+      if (summary.customerWa) customer.append(invoiceEl('p', '', `WA ${summary.customerWa}`));
+      if (summary.shippingAddress) customer.append(invoiceEl('p', '', summary.shippingAddress));
+      if (summary.courier) customer.append(invoiceEl('p', '', `Kurir ${summary.courier}`));
+      sheet.append(customer);
+    }
+
+    const table = invoiceEl('table', 'mt-4 w-full border-collapse text-[11px]');
+    const thead = invoiceEl('thead');
+    const headRow = invoiceEl('tr', 'border-b border-slate-200 text-left text-slate-500');
+    ['Produk', 'Qty', 'Harga', 'Jastip', 'Total'].forEach((heading) => {
+      headRow.append(invoiceEl('th', 'py-1.5 pr-2 font-bold', heading));
+    });
+    thead.append(headRow);
+    table.append(thead);
+    const tbody = invoiceEl('tbody');
+    summary.lines.forEach((line) => {
+      const row = invoiceEl('tr', 'border-b border-slate-100 align-top');
+      row.append(
+        invoiceEl('td', 'py-1.5 pr-2 font-semibold text-slate-700', line.name),
+        invoiceEl('td', 'py-1.5 pr-2', String(line.quantity)),
+        invoiceEl('td', 'py-1.5 pr-2 text-right', summary.priced ? formatRupiah(line.price) : '—'),
+        invoiceEl('td', 'py-1.5 pr-2 text-right', summary.priced ? formatRupiah(line.fee) : '—'),
+        invoiceEl('td', 'py-1.5 text-right font-semibold', summary.priced ? formatRupiah(line.lineTotal) : '—')
+      );
+      tbody.append(row);
+    });
+    table.append(tbody);
+    sheet.append(table);
+
+    if (summary.feeLines.length > 0) {
+      const fees = invoiceEl('div', 'mt-3 rounded-xl bg-amber-50 p-3 text-[11px]');
+      fees.append(invoiceEl('p', 'font-bold text-amber-800', 'Biaya tambahan'));
+      summary.feeLines.forEach((fee) => {
+        fees.append(invoiceRow(fee.label, formatRupiah(fee.amount)));
+      });
+      sheet.append(fees);
+    }
+
+    const totals = invoiceEl('div', 'mt-3 space-y-1 text-[11px]');
+    if (summary.priced) {
+      totals.append(invoiceRow('Subtotal produk', formatRupiah(summary.itemsTotal)));
+      totals.append(invoiceRow('Biaya jastip', formatRupiah(summary.jastipTotal)));
+      totals.append(invoiceRow('Biaya tambahan', formatRupiah(summary.feesTotal)));
+    }
+    totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
+    totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
+    totals.append(invoiceRow('Status', summary.statusText));
+    sheet.append(totals);
+
+    sheet.append(invoiceEl(
+      'p',
+      'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
+      'Dokumen ini dibuat dari data pesanan di panel admin Jastip Lokal.'
+    ));
+    return sheet;
+  };
+
+  const renderInvoice = (summary) => {
+    if (els.invoiceCode) els.invoiceCode.textContent = String(summary?.code ?? '');
+    els.invoicePreview?.replaceChildren(buildInvoiceNode(summary));
+    els.invoicePrint?.replaceChildren(buildInvoiceNode(summary));
+  };
+
+  const openInvoiceDialog = (summary) => {
+    if (!els.invoiceDialog?.showModal) return false;
+    renderInvoice(summary);
+    els.invoiceDialog.showModal();
+    return true;
+  };
+
+  const closeInvoiceDialog = () => {
+    els.invoiceDialog?.close?.();
+  };
+
+  const printInvoice = () => {
+    if (!els.invoicePrint || els.invoicePrint.childElementCount === 0) return;
+    const body = document.body;
+    body.classList.add('printing-invoice');
+    const cleanup = () => body.classList.remove('printing-invoice');
+    window.addEventListener('afterprint', cleanup, { once: true });
+    window.print();
+    // Safari does not always fire afterprint when print is cancelled.
+    window.setTimeout(cleanup, 1000);
+  };
+
   /* ------------------------------------------------------------- copy dialog */
   const showCopyError = (message) => {
     if (!els.copyError) return;
@@ -3231,6 +3556,17 @@ const AdminUI = (() => {
     renderOrderItemsTotals,
     setOrderItemsBusy,
     showOrderItemsError,
+    setOrderFeesAvailable,
+    openOrderFeesDialog,
+    closeOrderFeesDialog,
+    renderOrderFeesLines,
+    renderOrderFeesTotals,
+    setOrderFeesBusy,
+    showOrderFeesError,
+    orderFeesValues,
+    openInvoiceDialog,
+    closeInvoiceDialog,
+    printInvoice,
     openCopyDialog,
     closeCopyDialog,
     copyValues,
@@ -3277,6 +3613,8 @@ const AdminApp = (() => {
   const trackingRequest = { orderId: '', control: null };
   const orderEditRequest = { orderId: '' };
   const itemsRequest = { orderId: '', order: null, lines: [], products: [] };
+  const feesRequest = { orderId: '', order: null, lines: [] };
+  const invoiceRequest = { order: null, summary: null };
 
   const orderQueryKey = (query = {}) => [
     query.status ?? 'ALL',
@@ -3480,6 +3818,7 @@ const AdminApp = (() => {
     AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
     AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
+    AdminUI.setOrderFeesAvailable(AdminApi.supportsOrderFees());
     AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
     AdminUI.renderStartTripArchiveCount(activeTotal);
     if (attribution) {
@@ -3886,6 +4225,23 @@ const AdminApp = (() => {
     });
     ordersRevision += 1;
     AdminStore.set({ orders, orderProducts: [...known.values()] });
+  };
+
+  /** Reflects a fee edit in the loaded page. Fees do not touch product names. */
+  const applyFeesLocally = (orderId, result) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          total_amount: result?.total_amount ?? order.total_amount,
+          dp_amount: result?.dp_amount ?? order.dp_amount,
+          remaining_amount: result?.remaining_amount ?? order.remaining_amount,
+          order_fees: Array.isArray(result?.fees) ? result.fees : order.order_fees,
+        }
+        : order
+    ));
+    ordersRevision += 1;
+    AdminStore.set({ orders });
   };
 
   /* ------------------------------------------------------------------ auth */
@@ -5446,6 +5802,139 @@ const AdminApp = (() => {
     }
   };
 
+  const openFeesEditor = (order) => {
+    feesRequest.orderId = order.id;
+    feesRequest.order = order;
+    feesRequest.lines = (Array.isArray(order.order_fees) ? order.order_fees : []).map((fee) => ({
+      label: String(fee.label ?? ''),
+      amount: String(fee.amount ?? ''),
+    }));
+    if (!AdminUI.openOrderFeesDialog(order, feesRequest.lines)) {
+      feesRequest.orderId = '';
+      feesRequest.order = null;
+      feesRequest.lines = [];
+    }
+  };
+
+  const submitOrderFees = async (event) => {
+    event.preventDefault();
+    const orderId = feesRequest.orderId;
+    if (!orderId) return;
+
+    const rawLines = AdminUI.orderFeesValues();
+    if (rawLines.length > 20) {
+      AdminUI.showOrderFeesError('Maksimal 20 biaya tambahan per pesanan.');
+      return;
+    }
+
+    const fees = [];
+    for (const line of rawLines) {
+      const label = String(line.label ?? '').trim();
+      if (label.length < 1 || label.length > 60) {
+        AdminUI.showOrderFeesError('Keterangan biaya harus 1-60 karakter.');
+        return;
+      }
+      const raw = String(line.amount ?? '').trim();
+      if (!/^\d{1,8}$/.test(raw)) {
+        AdminUI.showOrderFeesError('Nominal biaya harus bilangan bulat Rupiah.');
+        return;
+      }
+      const amount = Number(raw);
+      if (!Number.isInteger(amount) || amount < 1 || amount > 50000000) {
+        AdminUI.showOrderFeesError('Nominal biaya harus antara Rp 1 dan Rp 50.000.000.');
+        return;
+      }
+      fees.push({ label, amount });
+    }
+
+    AdminUI.showOrderFeesError('');
+    AdminUI.setOrderFeesBusy(true);
+    try {
+      const result = await AdminApi.setOrderFees(orderId, fees);
+      if (result?.changed === false) {
+        AdminUI.showToast('Biaya tambahan tidak berubah.', 'info');
+      } else {
+        applyFeesLocally(orderId, result);
+        AdminUI.showToast('Biaya tambahan diperbarui.', 'success');
+      }
+      AdminUI.closeOrderFeesDialog();
+      feesRequest.orderId = '';
+      feesRequest.order = null;
+      feesRequest.lines = [];
+    } catch (error) {
+      console.error('[Admin] setOrderFees failed', error);
+      AdminUI.showOrderFeesError(mapDbError(error));
+    } finally {
+      AdminUI.setOrderFeesBusy(false);
+    }
+  };
+
+  const orderProductName = (id) => {
+    const row = (AdminStore.get().orderProducts ?? []).find(
+      (product) => String(product.id) === String(id)
+    );
+    return row?.name ?? 'Produk';
+  };
+
+  const openInvoice = (order) => {
+    const summary = invoiceSummary(order, {
+      items: Array.isArray(order.order_items) ? order.order_items : [],
+      fees: Array.isArray(order.order_fees) ? order.order_fees : [],
+      productName: orderProductName,
+      includeCustomer: true,
+    });
+    invoiceRequest.order = order;
+    invoiceRequest.summary = summary;
+    AdminUI.openInvoiceDialog(summary);
+  };
+
+  const invoiceShareText = () => (
+    invoiceRequest.summary ? invoiceText(invoiceRequest.summary) : ''
+  );
+
+  const shareInvoice = async () => {
+    const summary = invoiceRequest.summary;
+    if (!summary) return;
+    const text = invoiceShareText();
+    const title = `Invoice ${summary.code || 'Jastip Lokal'}`;
+
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title, text });
+        return;
+      } catch (error) {
+        // A cancelled share is not an error; fall through only for real ones.
+        if (error?.name === 'AbortError') return;
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+      AdminUI.showToast('Invoice disalin. Tempel di chat atau catatan.', 'success');
+      return;
+    } catch (error) {
+      console.warn('[Admin] clipboard unavailable', error);
+    }
+
+    const digits = normalizePhoneId(invoiceRequest.order?.customer_wa);
+    if (digits) {
+      window.open(`https://wa.me/${digits}?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+    } else {
+      AdminUI.showToast('Bagikan tidak tersedia. Gunakan Cetak lalu simpan sebagai PDF.', 'error');
+    }
+  };
+
+  const sendInvoiceWhatsApp = () => {
+    const summary = invoiceRequest.summary;
+    const digits = normalizePhoneId(invoiceRequest.order?.customer_wa);
+    if (!summary || !digits) {
+      AdminUI.showToast('Nomor WhatsApp pembeli tidak valid.', 'error');
+      return;
+    }
+    const text = invoiceShareText();
+    window.open(`https://wa.me/${digits}?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+  };
+
   const bindEvents = () => {
     els.loginForm?.addEventListener('submit', handleLogin);
     els.loginForm?.addEventListener('input', () => AdminUI.showLoginError(''));
@@ -5597,6 +6086,24 @@ const AdminApp = (() => {
         return;
       }
 
+      const feesButton = event.target.closest('[data-edit-fees]');
+      if (feesButton) {
+        const orderId = feesButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        openFeesEditor(order);
+        return;
+      }
+
+      const invoiceButton = event.target.closest('[data-invoice]');
+      if (invoiceButton) {
+        const orderId = invoiceButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        openInvoice(order);
+        return;
+      }
+
       const button = event.target.closest('[data-next]');
       if (!button || button.disabled) return;
       const orderId = button.closest('[data-id]')?.dataset.id;
@@ -5723,6 +6230,48 @@ const AdminApp = (() => {
       AdminUI.renderOrderItemsLines(itemsRequest.lines);
       AdminUI.renderOrderItemsAddMenu(itemsRequest.products, itemsRequest.lines);
       AdminUI.renderOrderItemsTotals(itemsRequest.order, itemsRequest.lines);
+    });
+
+    els.orderFeesForm?.addEventListener('submit', submitOrderFees);
+    els.orderFeesCancel?.addEventListener('click', () => AdminUI.closeOrderFeesDialog());
+    els.orderFeesDialog?.addEventListener('cancel', () => {
+      feesRequest.orderId = '';
+      feesRequest.order = null;
+      feesRequest.lines = [];
+    });
+    els.orderFeesAdd?.addEventListener('click', () => {
+      feesRequest.lines = AdminUI.orderFeesValues();
+      if (feesRequest.lines.length >= 20) {
+        AdminUI.showOrderFeesError('Maksimal 20 biaya tambahan per pesanan.');
+        return;
+      }
+      feesRequest.lines.push({ label: '', amount: '' });
+      AdminUI.showOrderFeesError('');
+      AdminUI.renderOrderFeesLines(feesRequest.lines);
+      AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
+    });
+    els.orderFeesList?.addEventListener('input', () => {
+      feesRequest.lines = AdminUI.orderFeesValues();
+      AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
+    });
+    els.orderFeesList?.addEventListener('click', (event) => {
+      const remove = event.target.closest('[data-remove-fee]');
+      if (!remove) return;
+      const index = Number(remove.closest('[data-fee-row]')?.dataset.feeRow);
+      feesRequest.lines = AdminUI.orderFeesValues();
+      if (Number.isInteger(index) && index >= 0) feesRequest.lines.splice(index, 1);
+      AdminUI.renderOrderFeesLines(feesRequest.lines);
+      AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
+    });
+
+    els.invoicePrintButton?.addEventListener('click', () => AdminUI.printInvoice());
+    els.invoiceShareButton?.addEventListener('click', shareInvoice);
+    els.invoiceWaButton?.addEventListener('click', sendInvoiceWhatsApp);
+    els.invoiceClose?.addEventListener('click', () => AdminUI.closeInvoiceDialog());
+    els.invoiceCloseTop?.addEventListener('click', () => AdminUI.closeInvoiceDialog());
+    els.invoiceDialog?.addEventListener('cancel', () => {
+      invoiceRequest.order = null;
+      invoiceRequest.summary = null;
     });
   };
 

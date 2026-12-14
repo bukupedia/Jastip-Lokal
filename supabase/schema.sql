@@ -697,6 +697,24 @@ create table if not exists public.order_items (
 create index if not exists order_items_order_idx   on public.order_items (order_id);
 create index if not exists order_items_product_idx on public.order_items (product_id);
 
+-- 0.24.0 — labelled additional charges on an order (parkir, packing, …).
+-- Rows, not a column: the invoice, the panel and lookup_order all derive the
+-- same total from these. Written only by admin_set_order_fees().
+create table if not exists public.order_fees (
+  id         uuid        primary key default gen_random_uuid(),
+  order_id   uuid        not null references public.orders (id) on delete cascade,
+  label      text        not null,
+  amount     bigint      not null,
+  created_at timestamptz not null default now(),
+  constraint order_fees_label_chk  check (length(btrim(label)) between 1 and 60),
+  constraint order_fees_amount_chk check (amount > 0 and amount <= 50000000)
+);
+
+create index if not exists order_fees_order_idx on public.order_fees (order_id, created_at);
+
+comment on table public.order_fees is
+  'Labelled additional charges on an order. Included in orders.total_amount. Written only by admin_set_order_fees().';
+
 -- Existing deployments: `create table if not exists` never adds columns, so the
 -- column is added explicitly. Backfills `now()` for pre-existing rows.
 alter table public.orders add column if not exists updated_at timestamptz not null default now();
@@ -752,7 +770,7 @@ create table if not exists public.order_edits (
   before      jsonb       not null default '{}'::jsonb,
   after       jsonb       not null default '{}'::jsonb,
   created_at  timestamptz not null default now(),
-  constraint order_edits_kind_chk check (kind in ('DETAILS', 'SCHEME', 'ITEMS'))
+  constraint order_edits_kind_chk check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES'))
 );
 
 create index if not exists order_edits_order_idx on public.order_edits (order_id, created_at desc);
@@ -874,6 +892,7 @@ alter table public.orders        enable row level security;
 alter table public.order_items   enable row level security;
 alter table public.order_events  enable row level security;
 alter table public.order_edits   enable row level security;
+alter table public.order_fees    enable row level security;
 alter table public.trips         enable row level security;
 alter table public.categories    enable row level security;
 alter table public.couriers      enable row level security;
@@ -1095,6 +1114,14 @@ create policy order_edits_admin_read
   to authenticated
   using (public.is_admin());
 
+-- order_fees ------------------------------------------------------------------
+-- Read-only for admins; the fee RPC writes as the table owner.
+drop policy if exists order_fees_admin_read on public.order_fees;
+create policy order_fees_admin_read
+  on public.order_fees for select
+  to authenticated
+  using (public.is_admin());
+
 -- ----------------------------------------------------------------------------
 -- 5. Explicit table privileges. Supabase grants broad access by default, so
 --    we narrow it down and let the policies above be the only gate.
@@ -1106,14 +1133,14 @@ create policy order_edits_admin_read
 -- ----------------------------------------------------------------------------
 revoke all on table public.trip_settings, public.products, public.orders,
                     public.order_items, public.order_events, public.order_edits,
-                    public.trips
+                    public.order_fees, public.trips
   from anon, authenticated;
 
 grant select on table public.trip_settings, public.products to anon, authenticated;
 grant insert, update, delete on table public.trip_settings, public.products to authenticated;
 
 grant select on table public.orders, public.order_items, public.order_events,
-                  public.order_edits
+                  public.order_edits, public.order_fees
   to authenticated;
 -- trips: admin-only, like the roster. anon keeps no privilege at all.
 grant select, insert, update, delete on table public.trips to authenticated;
@@ -1145,6 +1172,31 @@ comment on function public.order_amounts(bigint, text) is
   'DP/FULL amount split in whole Rupiah: 50% rounded up to Rp 100, or 100%. Internal.';
 
 revoke all on function public.order_amounts(bigint, text) from public, anon, authenticated;
+
+create or replace function public.order_totals(p_order_id uuid)
+returns table (items_total bigint, fees_total bigint, total bigint)
+language sql
+stable
+security definer
+set search_path = ''
+as $fn$
+  with items as (
+    select coalesce(sum(oi.quantity * (oi.price_at_purchase + oi.fee_at_purchase)), 0)::bigint as amount
+      from public.order_items oi
+     where oi.order_id = p_order_id
+  ), fees as (
+    select coalesce(sum(f.amount), 0)::bigint as amount
+      from public.order_fees f
+     where f.order_id = p_order_id
+  )
+  select i.amount, f.amount, (i.amount + f.amount)::bigint
+    from items i, fees f;
+$fn$;
+
+comment on function public.order_totals(uuid) is
+  'Item total + additional fees + grand total for one order. Internal.';
+
+revoke all on function public.order_totals(uuid) from public, anon, authenticated;
 
 create or replace function public.normalize_wa(p_raw text)
 returns text
@@ -2120,6 +2172,8 @@ declare
   v_avail        int;
   v_price        bigint;
   v_fee          bigint;
+  v_before_fees  bigint := 0;
+  v_fees_total   bigint := 0;
   v_total        bigint := 0;
   v_dp           bigint := 0;
   v_rem          bigint := 0;
@@ -2227,8 +2281,13 @@ begin
     from public.order_items oi
    where oi.order_id = p_order_id;
 
+  select coalesce(sum(f.amount), 0)::bigint into v_before_fees
+    from public.order_fees f
+   where f.order_id = p_order_id;
+
   v_before := jsonb_build_object(
     'items', v_before_items,
+    'fees_amount', v_before_fees,
     'total_amount', v_order.total_amount,
     'dp_amount', v_order.dp_amount,
     'remaining_amount', v_order.remaining_amount
@@ -2329,10 +2388,9 @@ begin
     );
   end loop;
 
-  select coalesce(sum(quantity * (price_at_purchase + fee_at_purchase)), 0)::bigint
-    into v_total
-    from public.order_items
-   where order_id = p_order_id;
+  -- Items plus the additional fees that were not touched by this edit.
+  select t.fees_total, t.total into v_fees_total, v_total
+    from public.order_totals(p_order_id) t;
 
   if v_total <= 0 then
     raise exception 'Total pesanan tidak valid.'
@@ -2372,6 +2430,7 @@ begin
 
   v_after := jsonb_build_object(
     'items', v_after_items,
+    'fees_amount', v_fees_total,
     'total_amount', v_total,
     'dp_amount', v_dp,
     'remaining_amount', v_rem
@@ -2382,6 +2441,7 @@ begin
 
   return jsonb_build_object(
     'changed', true,
+    'fees_amount', v_fees_total,
     'total_amount', v_total,
     'dp_amount', v_dp,
     'remaining_amount', v_rem,
@@ -2404,6 +2464,223 @@ comment on function public.admin_update_order_items(uuid, jsonb) is
 revoke all on function public.admin_update_order_items(uuid, jsonb)
   from public, anon, authenticated, service_role;
 grant execute on function public.admin_update_order_items(uuid, jsonb) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- admin_set_order_fees(order_id uuid, fees jsonb)
+--
+--    Replaces an order's additional charges with:
+--      [{ "label": "Biaya parkir", "amount": 5000 }, …]   (max 20, amount 1..50 000 000)
+--
+--    An empty array clears every charge. The order row is locked first, so a
+--    fee edit serialises with an item or scheme edit. Quota is never touched.
+--
+--    Money follows the order's state:
+--      * PENDING_DP  -> recompute dp/remaining from the new total;
+--      * DP_PAID …    -> keep the collected deposit, move only the balance, and
+--                        refuse a total below the deposit (that is a refund).
+--
+--    Refused on an archived trip and on a final order. SHIPPED is allowed.
+--    Every change writes one order_edits row of kind FEES.
+--
+--    Returns { changed, fees_amount, fees, total_amount, dp_amount, remaining_amount }.
+--    Error codes: 22023 VALIDATION_ERROR / TOTAL_BELOW_DEPOSIT / ORDER_FINAL /
+--                 TRIP_ARCHIVED, P0002 ORDER_NOT_FOUND, 42501 FORBIDDEN,
+--                 P0001 internal.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_set_order_fees(
+  p_order_id uuid,
+  p_fees     jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  c_max_fees   constant int    := 20;
+  c_max_amount constant bigint := 50000000;
+
+  v_actor       uuid := public.assert_admin();
+  v_order       public.orders;
+  v_elem        jsonb;
+  v_label       text;
+  v_amount      bigint;
+  v_rows        jsonb := '[]'::jsonb;
+  v_before_fees jsonb := '[]'::jsonb;
+  v_after_fees  jsonb := '[]'::jsonb;
+  v_before_sum  bigint := 0;
+  v_items       bigint := 0;
+  v_fees        bigint := 0;
+  v_total       bigint := 0;
+  v_dp          bigint := 0;
+  v_rem         bigint := 0;
+  v_before      jsonb;
+  v_after       jsonb;
+begin
+  if p_fees is null or jsonb_typeof(p_fees) <> 'array' then
+    raise exception 'Data biaya tambahan tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+  if jsonb_array_length(p_fees) > c_max_fees then
+    raise exception 'Maksimal % biaya tambahan per pesanan.', c_max_fees
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.status in ('COMPLETED', 'CANCELLED') then
+    raise exception 'Pesanan yang sudah selesai atau dibatalkan tidak bisa diubah.'
+      using errcode = '22023', hint = 'ORDER_FINAL';
+  end if;
+
+  if v_order.trip_id is not null
+     and exists (
+       select 1 from public.trips t
+        where t.id = v_order.trip_id
+          and t.archived_at is not null
+     ) then
+    raise exception 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.'
+      using errcode = '22023', hint = 'TRIP_ARCHIVED';
+  end if;
+
+  -- Validate every element before writing anything.
+  for v_elem in select value from jsonb_array_elements(p_fees) loop
+    if jsonb_typeof(v_elem) <> 'object' then
+      raise exception 'Format biaya tambahan tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    v_label := btrim(coalesce(v_elem ->> 'label', ''));
+    if length(v_label) < 1 or length(v_label) > 60 then
+      raise exception 'Keterangan biaya harus 1-60 karakter.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    if coalesce(v_elem ->> 'amount', '') !~ '^[0-9]{1,8}$' then
+      raise exception 'Nominal biaya harus bilangan bulat Rupiah.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_amount := (v_elem ->> 'amount')::bigint;
+    if v_amount < 1 or v_amount > c_max_amount then
+      raise exception 'Nominal biaya harus antara 1 dan %.', c_max_amount
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+
+    v_rows := v_rows || jsonb_build_object('label', v_label, 'amount', v_amount);
+  end loop;
+
+  select coalesce(jsonb_agg(jsonb_build_object('label', f.label, 'amount', f.amount)
+                            order by f.created_at, f.id), '[]'::jsonb),
+         coalesce(sum(f.amount), 0)::bigint
+    into v_before_fees, v_before_sum
+    from public.order_fees f
+   where f.order_id = p_order_id;
+
+  v_before := jsonb_build_object(
+    'fees', v_before_fees,
+    'fees_amount', v_before_sum,
+    'total_amount', v_order.total_amount,
+    'dp_amount', v_order.dp_amount,
+    'remaining_amount', v_order.remaining_amount
+  );
+
+  if v_before_fees = v_rows then
+    return jsonb_build_object(
+      'changed', false,
+      'fees_amount', v_before_sum,
+      'fees', v_before_fees,
+      'total_amount', v_order.total_amount,
+      'dp_amount', v_order.dp_amount,
+      'remaining_amount', v_order.remaining_amount
+    );
+  end if;
+
+  delete from public.order_fees where order_id = p_order_id;
+
+  for v_elem in select value from jsonb_array_elements(v_rows) loop
+    insert into public.order_fees (order_id, label, amount)
+    values (p_order_id, v_elem ->> 'label', (v_elem ->> 'amount')::bigint);
+  end loop;
+
+  select t.items_total, t.fees_total, t.total
+    into v_items, v_fees, v_total
+    from public.order_totals(p_order_id) t;
+
+  if v_total <= 0 then
+    raise exception 'Total pesanan tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if v_order.status = 'PENDING_DP' then
+    select a.dp_amount, a.remaining_amount into v_dp, v_rem
+      from public.order_amounts(v_total, v_order.payment_scheme) a;
+  else
+    -- The first payment is history: keep the deposit, move only the balance.
+    v_dp := v_order.dp_amount;
+    v_rem := v_total - v_dp;
+    if v_rem < 0 then
+      raise exception 'Total baru (%) lebih kecil dari DP yang sudah dibayar (%).',
+                      v_total, v_order.dp_amount
+        using errcode = '22023', hint = 'TOTAL_BELOW_DEPOSIT';
+    end if;
+  end if;
+
+  update public.orders
+     set total_amount     = v_total,
+         dp_amount        = v_dp,
+         remaining_amount = v_rem
+   where id = p_order_id;
+
+  select coalesce(jsonb_agg(jsonb_build_object('id', f.id, 'label', f.label, 'amount', f.amount)
+                            order by f.created_at, f.id), '[]'::jsonb)
+    into v_after_fees
+    from public.order_fees f
+   where f.order_id = p_order_id;
+
+  v_after := jsonb_build_object(
+    'fees', v_after_fees,
+    'fees_amount', v_fees,
+    'total_amount', v_total,
+    'dp_amount', v_dp,
+    'remaining_amount', v_rem
+  );
+
+  insert into public.order_edits (order_id, actor, kind, before, after)
+  values (p_order_id, v_actor, 'FEES', v_before, v_after);
+
+  return jsonb_build_object(
+    'changed', true,
+    'fees_amount', v_fees,
+    'fees', v_after_fees,
+    'total_amount', v_total,
+    'dp_amount', v_dp,
+    'remaining_amount', v_rem
+  );
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_set_order_fees failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menyimpan biaya tambahan. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_set_order_fees(uuid, jsonb) is
+  'Replaces an order''s labelled additional fees, keeping the amount invariant and recording an order_edits row. Admins only.';
+
+revoke all on function public.admin_set_order_fees(uuid, jsonb)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_set_order_fees(uuid, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6b. admin_save_trip / admin_start_trip — the Trip tab's write path (0.11.0)
@@ -3093,11 +3370,34 @@ begin
     'created_at',       v_order.created_at,
     'updated_at',       v_order.updated_at,
     'items', coalesce((
-      select jsonb_agg(jsonb_build_object('name', p.name, 'quantity', oi.quantity) order by p.name)
+      select jsonb_agg(jsonb_build_object(
+               'name', p.name,
+               'quantity', oi.quantity,
+               'price', oi.price_at_purchase,
+               'fee', oi.fee_at_purchase
+             ) order by p.name)
         from public.order_items oi
         join public.products p on p.id = oi.product_id
        where oi.order_id = v_order.id
     ), '[]'::jsonb),
+    -- Additional charges and their subtotal. Unit prices above are the buyer's
+    -- own order, so they are not a disclosure; the PII rule below is unchanged.
+    'fees', coalesce((
+      select jsonb_agg(jsonb_build_object('label', f.label, 'amount', f.amount)
+                       order by f.created_at, f.id)
+        from public.order_fees f
+       where f.order_id = v_order.id
+    ), '[]'::jsonb),
+    'fees_amount', (
+      select coalesce(sum(f.amount), 0)::bigint
+        from public.order_fees f
+       where f.order_id = v_order.id
+    ),
+    'items_total', (
+      select coalesce(sum(oi.quantity * (oi.price_at_purchase + oi.fee_at_purchase)), 0)::bigint
+        from public.order_items oi
+       where oi.order_id = v_order.id
+    ),
     -- The admin's number is already public on the storefront; carrying it here
     -- keeps the page to one round trip.
     'admin_whatsapp', (select ts.admin_whatsapp from public.trip_settings ts where ts.id = 1),
@@ -3112,7 +3412,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names/prices, additional fees, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;

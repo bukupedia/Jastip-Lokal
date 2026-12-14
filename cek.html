@@ -64,6 +64,14 @@
     .step[data-state="done"] .dot    { @apply bg-brand-400; }
     .step[data-state="current"] { @apply text-brand-800; }
     .step[data-state="current"] .dot { @apply bg-brand-600 ring-4 ring-brand-100; }
+
+    /* Invoice printing: #invoice-print is the only direct body child shown. */
+    .invoice-print-only { display: none; }
+    @media print {
+      body.printing-invoice > *:not(#invoice-print) { display: none !important; }
+      body.printing-invoice .invoice-print-only { display: block !important; }
+      body.printing-invoice { background: #fff; }
+    }
   </style>
 </head>
 <body class="min-h-screen bg-slate-50 text-slate-800 antialiased">
@@ -183,6 +191,23 @@
             <ul id="result-items" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
           </div>
 
+          <div id="result-fees" class="hidden">
+            <h3 class="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">Biaya tambahan</h3>
+            <ul id="result-fees-list" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button id="result-print" type="button" class="btn-ghost">
+              <i class="fa-solid fa-print text-xs" aria-hidden="true"></i>
+              <span>Cetak / PDF</span>
+            </button>
+            <button id="result-share" type="button" class="btn-ghost">
+              <i class="fa-solid fa-share-nodes text-xs" aria-hidden="true"></i>
+              <span>Bagikan</span>
+            </button>
+          </div>
+          <p id="result-action-note" class="hidden text-center text-xs text-slate-500" role="status"></p>
+
           <div class="space-y-3">
             <p id="result-meta" class="text-xs text-slate-500"></p>
             <a id="result-wa" class="btn-wa w-full" target="_blank" rel="noopener noreferrer" href="#">
@@ -199,12 +224,24 @@
     </section>
 
     <template id="tpl-item">
+      <li class="py-2">
+        <div class="flex items-start justify-between gap-3">
+          <span data-name class="min-w-0 font-medium text-slate-800"></span>
+          <span data-qty class="shrink-0 text-xs font-bold text-slate-500"></span>
+        </div>
+        <p data-detail class="mt-0.5 hidden text-[11px] leading-snug text-slate-500"></p>
+      </li>
+    </template>
+
+    <template id="tpl-fee">
       <li class="flex items-center justify-between gap-3 py-2">
-        <span data-name class="min-w-0 font-medium text-slate-800"></span>
-        <span data-qty class="shrink-0 text-xs font-bold text-slate-500"></span>
+        <span data-fee-label class="min-w-0 font-medium text-slate-800"></span>
+        <span data-fee-amount class="shrink-0 text-xs font-bold text-slate-500"></span>
       </li>
     </template>
   </main>
+
+  <div id="invoice-print" class="invoice-print-only" aria-hidden="true"></div>
 
   <footer class="border-t border-slate-200 bg-white">
     <div class="mx-auto max-w-3xl px-4 py-8 text-center text-xs text-slate-500 sm:px-6">

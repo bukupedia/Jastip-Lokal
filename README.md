@@ -30,9 +30,17 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.18.0-admin-timezone-bank-accounts.sql` (adds
    `trip_settings.admin_timezone` and the `bank_accounts` table),
    `0.19.0-bank-holder-courier-limits.sql` (adds the holder name, default
-   courier and the five-bank / ten-courier guards), and
+   courier and the five-bank / ten-courier guards),
    `0.20.0-trip-timezone-display.sql` (returns the trip zone from
-   `lookup_order()` and uses it for the order-code date).
+   `lookup_order()` and uses it for the order-code date),
+   `0.21.0-fresh-trip-products.sql` (archives the old catalogue when a new trip
+   starts, plus the product copy RPC), `0.22.0-trip-scaling.sql` (server-paged
+   trip list and archive action), `0.23.0-order-edits-audit.sql` (the
+   `order_edits` log), `0.23.1-order-details-edit.sql`,
+   `0.23.2-order-scheme-edit.sql`, `0.23.3-order-items-edit.sql`,
+   `0.24.0-order-fees.sql` (the `order_fees` table and
+   `admin_set_order_fees()`), and `0.25.0-invoice-lookup.sql` (item prices and
+   fee rows on the customer lookup for the printable invoice).
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
@@ -181,6 +189,13 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    so last month's orders cannot be mistaken for this month's. The number on the
    Pesanan tab is every order still waiting for payment, not just the ones on
    screen.
+   Each row also has **Ubah data**, **Ubah produk**, **Biaya tambahan** and
+   **Invoice**. Additional fees (parkir, packing, …) are labelled integer rows
+   that roll into `total_amount`; a fee edit on an unpaid order recomputes the
+   DP, and after the first payment the collected deposit is frozen while only
+   the balance moves. **Invoice** opens a printable sheet (Cetak / PDF), a
+   plain-text share through Web Share or the clipboard, and a WhatsApp send to
+   the buyer.
 4. **Setting** — store-wide fields that must survive a trip change: the admin
    WhatsApp number, the panel timezone, the footer tagline and the *Syarat &
    Ketentuan* text. Blank tagline means no footer line; blank terms means

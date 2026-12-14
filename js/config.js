@@ -10,6 +10,7 @@
  * formatBankAccount, formatBankAccounts,
  * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, tripCode,
  * quotaAvailableForCapacity,
+ * sumAdditionalFees, invoiceSummary, invoiceText,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, CUSTOM_MESSAGE_ID, findMessageTemplate,
@@ -739,6 +740,145 @@ function calcAmountDue(total, scheme) {
 }
 
 /**
+ * Integer Rupiah total of additional-fee rows ({label, amount}). Unknown or
+ * negative values count as zero; money never becomes a float here.
+ * @param {Array<{amount?: number|string}>} [fees]
+ * @returns {number}
+ */
+function sumAdditionalFees(fees) {
+  return (Array.isArray(fees) ? fees : []).reduce((sum, fee) => (
+    sum + Math.max(0, Math.trunc(Number(fee?.amount) || 0))
+  ), 0);
+}
+
+/**
+ * One invoice model for the admin panel and cek.html. Everything is derived
+ * from the line rows, so the printed bill cannot disagree with the order row.
+ * A pre-0.25 lookup payload has no unit prices: `priced` is false and the
+ * totals fall back to the stored order amounts.
+ * @param {object} order
+ * @param {{items?: object[], fees?: object[],
+ *          productName?: (id: string) => string, includeCustomer?: boolean}} [options]
+ * @returns {object}
+ */
+function invoiceSummary(order, options = {}) {
+  const items = Array.isArray(options.items) ? options.items : [];
+  const fees = Array.isArray(options.fees) ? options.fees : [];
+  const productName = typeof options.productName === 'function'
+    ? options.productName
+    : (id) => String(id ?? '');
+  const scheme = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+  const status = String(order?.status ?? '');
+  const priced = items.some((item) => (
+    item && (item.price !== undefined || item.price_at_purchase !== undefined)
+  ));
+
+  let itemsTotal = 0;
+  let jastipTotal = 0;
+  const lines = items.map((item) => {
+    const quantity = Math.max(0, Math.trunc(Number(item.quantity) || 0));
+    const price = Math.max(0, Math.trunc(Number(item.price ?? item.price_at_purchase) || 0));
+    const fee = Math.max(0, Math.trunc(Number(item.fee ?? item.fee_at_purchase) || 0));
+    const name = String(item.name ?? productName(item.product_id) ?? 'Produk');
+    const lineTotal = quantity * (price + fee);
+    itemsTotal += quantity * price;
+    jastipTotal += quantity * fee;
+    return { name, quantity, price, fee, lineTotal, notes: item.notes ?? null };
+  });
+
+  const feeLines = fees.map((fee) => ({
+    label: String(fee?.label ?? '').trim() || 'Biaya tambahan',
+    amount: Math.max(0, Math.trunc(Number(fee?.amount) || 0)),
+  }));
+  const feesTotal = sumAdditionalFees(feeLines);
+  const storedTotal = Math.max(0, Math.trunc(Number(order?.total_amount) || 0));
+  const total = priced ? itemsTotal + jastipTotal + feesTotal : storedTotal;
+  const paid = Math.max(0, Math.trunc(Number(order?.dp_amount) || 0));
+  const remaining = order?.remaining_amount === undefined || order?.remaining_amount === null
+    ? Math.max(0, total - paid)
+    : Math.max(0, Math.trunc(Number(order.remaining_amount) || 0));
+  const showRemaining = hasOutstandingBalance({ status, remaining_amount: remaining });
+  const paidLabel = status === 'PENDING_DP'
+    ? (scheme === PAYMENT.FULL ? 'Tagihan penuh' : 'Tagihan DP')
+    : status === 'CANCELLED'
+      ? (scheme === PAYMENT.FULL ? 'Nilai pembayaran' : 'Nilai DP')
+      : (scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)');
+
+  return {
+    code: String(order?.order_code ?? ''),
+    status,
+    scheme,
+    statusText: statusLabel(status, scheme),
+    schemeText: scheme === PAYMENT.FULL ? 'Pembayaran penuh' : 'DP 50%',
+    createdAt: order?.created_at ?? null,
+    tripCity: String(order?.trip_city ?? '').trim(),
+    customerName: String(order?.customer_name ?? '').trim(),
+    customerWa: String(order?.customer_wa ?? '').trim(),
+    shippingAddress: String(order?.shipping_address ?? '').trim(),
+    courier: String(order?.courier ?? '').trim(),
+    includeCustomer: options.includeCustomer === true,
+    priced,
+    lines,
+    feeLines,
+    itemsTotal,
+    jastipTotal,
+    feesTotal,
+    total,
+    storedTotal,
+    paid,
+    paidLabel,
+    showRemaining,
+    remaining,
+  };
+}
+
+/**
+ * Plain-text invoice for Web Share, the clipboard and WhatsApp. Contains no
+ * markup, so it is safe in a wa.me `text=` parameter.
+ * @param {ReturnType<typeof invoiceSummary>} summary
+ * @returns {string}
+ */
+function invoiceText(summary) {
+  const out = ['INVOICE JASTIP LOKAL', `Kode: ${summary.code || '—'}`];
+  if (summary.createdAt) out.push(`Tanggal: ${formatDateTimeId(summary.createdAt)}`);
+  if (summary.tripCity) out.push(`Trip: ${summary.tripCity}`);
+  if (summary.includeCustomer && summary.customerName) {
+    out.push(`Pemesan: ${summary.customerName}`);
+  }
+  if (summary.courier) out.push(`Kurir: ${summary.courier}`);
+
+  out.push('', 'Produk:');
+  if (summary.lines.length === 0) {
+    out.push('- —');
+  } else {
+    summary.lines.forEach((line) => {
+      if (summary.priced) {
+        out.push(`- ${line.name} ${line.quantity} x ${formatRupiah(line.price + line.fee)} = ${formatRupiah(line.lineTotal)}`);
+      } else {
+        out.push(`- ${line.name} x ${line.quantity}`);
+      }
+    });
+  }
+
+  if (summary.feeLines.length > 0) {
+    out.push('', 'Biaya tambahan:');
+    summary.feeLines.forEach((fee) => out.push(`- ${fee.label}: ${formatRupiah(fee.amount)}`));
+  }
+
+  if (summary.priced) {
+    out.push('', `Subtotal produk: ${formatRupiah(summary.itemsTotal)}`);
+    out.push(`Biaya jastip: ${formatRupiah(summary.jastipTotal)}`);
+    out.push(`Biaya tambahan: ${formatRupiah(summary.feesTotal)}`);
+  }
+  out.push(`Total: ${formatRupiah(summary.total)}`);
+  out.push(`Metode: ${summary.schemeText}`);
+  out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
+  if (summary.showRemaining) out.push(`Sisa: ${formatRupiah(summary.remaining)}`);
+  out.push(`Status: ${summary.statusText}`);
+  return out.join('\n');
+}
+
+/**
  * Order status wording, shared by the admin panel and the "Cek pesanan" page so
  * the two can never describe the same order differently.
  * Must mirror the CHECK constraint on public.orders.status.
@@ -878,6 +1018,8 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'nama', label: 'Nama depan pembeli' },
   { token: 'kode', label: 'Kode pesanan' },
   { token: 'total', label: 'Total tagihan' },
+  { token: 'subtotal', label: 'Subtotal produk + jastip (tanpa biaya tambahan)' },
+  { token: 'biaya_tambahan', label: 'Total biaya tambahan' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
   { token: 'akun_bank', label: 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank' },

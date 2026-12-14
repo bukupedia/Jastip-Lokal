@@ -110,6 +110,27 @@ product as it does today.
   payment the deposit is frozen and a total below it is refused. Archived
   trips, `SHIPPED` and final orders are locked. Apply
   `supabase/migrations/0.23.3-order-items-edit.sql`.
+- **Additional fees on an order.** `public.order_fees` holds labelled integer
+  charges (parkir, packing, …) and `admin_set_order_fees(order_id, fees)`
+  replaces them atomically. The bill is now `Σ qty*(price+fee) + Σ fees`;
+  `order_totals()` is the one definition both the fee and item edits call, so an
+  item edit can no longer drop the fees. `PENDING_DP` recomputes the split,
+  after the first payment the collected DP is frozen and only the balance
+  moves, and a total below the deposit is refused. Final orders and archived
+  trips are locked; `SHIPPED` stays editable because fees move no stock. Each
+  change writes an `order_edits` row of kind `FEES`. Apply
+  `supabase/migrations/0.24.0-order-fees.sql`.
+- **Printable and shareable invoice.** Every order row has **Invoice**:
+  itemised products (qty, price, jastip fee), `Biaya Tambahan` lines, subtotal,
+  grand total, scheme, amount paid, balance and status. **Cetak / PDF** prints a
+  clean sheet; **Bagikan** uses Web Share with a clipboard fallback and a
+  WhatsApp send. `cek.html` gets the same print/share actions for the buyer,
+  built from `invoiceSummary()` / `invoiceText()` in `config.js`.
+- **The customer lookup carries invoice detail.** `lookup_order()` now returns
+  per-item `price` / `fee`, the `fees` rows, `fees_amount` and `items_total`.
+  It still returns no customer name, address or phone. Apply
+  `supabase/migrations/0.25.0-invoice-lookup.sql`; a pre-0.25 function leaves
+  `cek.html` on the stored totals with the price columns hidden.
 
 ### Changed
 

@@ -606,6 +606,74 @@ deposit.
 Apply `0.23.0-order-edits-audit.sql` before the frontend. `0.23.1`, `0.23.2`
 and `0.23.3` each add one RPC and are safe to re-run.
 
+### RPC: additional fees and the invoice (0.24.0/0.25.0)
+
+`public.order_fees` is one row per labelled charge: `order_id`, `label`
+(trimmed 1–60), integer `amount` (1..50 000 000) and `created_at`. It is not a
+column on `orders` because the invoice must itemise each charge and a label is
+part of the record. RLS is enabled; the only policy is `select` for
+`is_admin()`, and no client role holds `insert`/`update`/`delete`. `anon` reads
+nothing. The panel embeds the rows as `order_fees(id, label, amount)` on the
+admin order select, which is why that select has a 0.24.0 retry pair. The retry only works because `PGRST200` ("Could not find a relationship between 'orders' and 'order_fees'") is in `SCHEMA_ERROR_CODES`; without it the pre-0.24 fallback threw the raw PostgREST text and left the orders tab empty.
+
+The bill has one definition, `order_totals(order_id)` (SECURITY DEFINER,
+revoked from every client role):
+
+```
+items_total = Σ quantity * (price_at_purchase + fee_at_purchase)
+fees_total  = Σ order_fees.amount
+total       = items_total + fees_total
+```
+
+`admin_set_order_fees(order_id, fees)` replaces the whole set atomically (an
+empty array clears it), locks the order first, and follows the same money rules
+as the item edit:
+
+- `PENDING_DP` recomputes `dp_amount`/`remaining_amount` through
+  `order_amounts(total, scheme)`.
+- From `DP_PAID` onward the collected `dp_amount` is frozen; only
+  `remaining_amount` moves, and a new total below the deposit is refused with
+  `TOTAL_BELOW_DEPOSIT` (that would be a refund).
+- `COMPLETED`/`CANCELLED` answer `ORDER_FINAL`; an archived trip answers
+  `TRIP_ARCHIVED`. `SHIPPED` is deliberately allowed because fees move no
+  stock. Quota is never touched.
+- Every change writes one `order_edits` row of kind `FEES` with before/after
+  fees and totals; `order_edits_kind_chk` was widened to include `FEES`.
+
+`admin_update_order_items()` was replaced in the same migration because its
+0.23.3 total summed only `order_items`. Shipping that unchanged would have
+erased every fee from `total_amount` on the next product edit. It now calls
+`order_totals()`, so the two money-editing RPCs cannot disagree.
+
+The panel probes `admin_set_order_fees` with a sentinel id and hides the
+**Biaya tambahan** button when the function is missing; the Pesanan tab shows a
+0.24.0 note instead. The dialog's preview mirrors the RPC: unpaid orders use
+`calcAmountDue()`, paid orders keep `dp_amount`, and the save button is blocked
+when the preview total falls below the deposit. The fee button stays visible on
+`SHIPPED` and disappears on terminal orders.
+
+The invoice is one model, `invoiceSummary(order, { items, fees, productName,
+includeCustomer })`, plus `invoiceText(summary)` in `js/config.js`. The admin
+and `cek.html` both build their printable sheet from it with
+`createElement`/`textContent` only. The sheet prints through a body class
+(`printing-invoice`) that hides every direct body child except `#invoice-print`;
+the admin dialog preview is the same tree. **Bagikan** uses `navigator.share`
+when available, then the clipboard, then a `wa.me` send to the buyer. No PII is
+in the cek.html invoice because the lookup payload still has none.
+
+`lookup_order()` in 0.25.0 adds `price`/`fee` per item, the `fees` rows,
+`fees_amount` and `items_total`. It still returns no `customer_name`,
+`shipping_address` or `customer_wa`. A pre-0.25 function returns none of the new
+keys, so `cek.js` sets `priced = false`, hides the price columns and falls back
+to the stored `total_amount`/`remaining_amount`; a pre-0.24 database has no
+`order_fees`, so the panel hides the fee button and the `{{biaya_tambahan}}`
+token renders `—`.
+
+Apply `0.24.0-order-fees.sql` before the frontend if you want fee editing on
+day one, then `0.25.0-invoice-lookup.sql` for the buyer's itemised invoice. Both
+are safe to re-run. The storefront and lookup keep working against an older
+database; only the fee/invoice detail is missing.
+
 ### RPC: stale-order expiry (`release_expired_orders`)
 
 Quota is deducted when an order is *created*, so abandoned `PENDING_DP` carts
@@ -729,8 +797,9 @@ Run these in order, and all of them are safe to re-run:
    `0.21.0-fresh-trip-products.sql`,
    `0.22.0-trip-scaling.sql`, `0.23.0-order-edits-audit.sql`,
    `0.23.1-order-details-edit.sql`, `0.23.2-order-scheme-edit.sql`,
-   `0.23.3-order-items-edit.sql`) — an existing project needs these
-   even though `schema.sql` already contains their objects
+   `0.23.3-order-items-edit.sql`, `0.24.0-order-fees.sql`,
+   `0.25.0-invoice-lookup.sql`) — an existing project needs these even though
+   `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend
@@ -801,6 +870,8 @@ the order list still works meanwhile, because its columns degrade one at a time.
 | orders         | —              | SELECT                     |
 | order_items    | —              | SELECT                     |
 | order_events   | —              | SELECT                     |
+| order_edits    | —              | SELECT (append-only)       |
+| order_fees     | —              | SELECT                     |
 | bank_accounts  | SELECT (ranked)| all                        |
 | admins         | —              | — (owner only)             |
 
@@ -864,6 +935,20 @@ the token, one without the key stores nulls; a 100-character token is clamped to
 64; clearing `terms_text` is allowed; and dropping the 0.17.0 columns to
 simulate a 0.16-era project then applying the migration backfills the text,
 adds the consent columns, and a re-run does not resurrect cleared terms.
+
+0.24.0/0.25.0 were checked on PGlite with the real files: `schema.sql` twice,
+then a 150 000 order, a 5 000 fee (`155 000`, split 77 500/77 500), an identical
+save (`changed: false`), `DP_PAID` then two fees (`162 500`, DP frozen at
+77 500, balance 85 000), an item edit to one unit (`87 500 = 75 000 + 12 500
+fees`), a fee edit on `SHIPPED` (allowed), a fee edit on `COMPLETED`
+(`ORDER_FINAL`), `lookup_order()` returning prices, fee rows and no PII, anon
+refused on `order_fees`, a non-admin seeing zero rows, and `order_edits` holding
+both `FEES` and `ITEMS` before/after snapshots. Re-running 0.24.0 and 0.25.0
+twice more was clean.
+
+`npm test` covers the shared invoice model (items + jastip + fees, FULL vs DP,
+pre-0.25 fallback), the fee-token renderer, the probe/retry shape, and the
+migration guards. It does not call Supabase.
 
 ## Phase 3 — cart, DP calculator, Supabase + WhatsApp checkout
 
@@ -969,7 +1054,8 @@ returns null rather than raising, so a typo — the likeliest event on the page 
 does not show up as a 500 in the PostgREST log next to the errors that matter.
 
 The payload is deliberately smaller than the row: status, scheme, amounts,
-courier, timestamps, item names and the admin's number. No `customer_name`, no
+courier, timestamps, item names, and — since 0.25.0 — each item's unit price and
+jastip fee, the additional-fee rows and their subtotal. No `customer_name`, no
 `shipping_address`, no `customer_wa`. The buyer already knows those; echoing them
 back turns a guessed code into a disclosure. `anon` still has no `SELECT` on
 `orders`, and the function is `SECURITY DEFINER` with `set search_path = ''` like
@@ -982,6 +1068,13 @@ that can fail on its own. `admin_timezone` rides along for the same reason:
 `cek.js` calls `setDisplayTimezone(order.admin_timezone)` before rendering the
 timestamps. A pre-0.20.0 function returns no key, so the page falls back to WIB
 rather than throwing.
+
+The same payload feeds the buyer's **Cetak / PDF** and **Bagikan** actions.
+`cek.js` passes `order.items` and `order.fees` to `invoiceSummary()`; when a
+pre-0.25 function omits prices, `priced` is false, the per-line price columns
+stay hidden and the invoice prints the stored `total_amount`/`remaining_amount`.
+The print sheet is `#invoice-print`, a direct body child that the
+`printing-invoice` class isolates; sharing uses Web Share, then the clipboard.
 
 There is no per-IP rate limit: PostgREST does not offer one, and Supabase's
 edge protection is not a substitute. The barrier is the factor pair — the code
@@ -1190,6 +1283,19 @@ panel was concerned.
   (`applyTrackingLocally`), and reloads when it removed the last row on a
   filtered page. A resi without a URL uses "halaman cek pesanan" as the shipped
   message's link text instead of printing an em dash.
+- The order select has three optional pairs: trip (0.11.0), tracking (0.15.0)
+  and `order_fees(id, label, amount)` (0.24.0). `buildPage(withTrip,
+  withTracking, withFees)` walks back one pair at a time on `42703`/
+  `PGRST204`; `feesColumns` is tri-state like the other two, so a network blip
+  does not hide the fee button on the next load.
+- `applyFeesLocally()` writes `total_amount`, `dp_amount`, `remaining_amount`
+  and `order_fees` from the RPC result and bumps `ordersRevision`;
+  `applyItemsLocally()` does the same for `order_items`. The **Invoice** action
+  reads that store row, so an invoice opened after an edit shows the new lines
+  without a reload.
+- The **Biaya tambahan** button is hidden on `COMPLETED`/`CANCELLED` and when
+  the fee RPC is missing; it stays visible on `SHIPPED`. **Invoice** is always
+  available and never writes.
 
 ### Order status updates
 
