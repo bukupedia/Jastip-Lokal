@@ -44,6 +44,11 @@ Tailwind and Font Awesome via CDN.
   (search, archive toggle, counts) and the archive action calls the RPC. The
   panel's fallback remains for an un-migrated project; the storefront and lookup
   page do not use the new functions.
+- 0.26.0/0.26.1 are **not** applied on staging yet (checked 2026-12-14:
+  `admin_set_order_fee_receipt` answers `PGRST202`, `order_fee_receipts` is
+  absent, the `order-receipts` bucket is absent). Both staging accounts still
+  sign in (`admin-test@example.com` → `is_admin = true`, `user01@example.com` →
+  `false`). Apply both SQL files before testing receipts.
 
 Quick production health probe with only the public anon key (each must be
 `permission denied`, never `200` or a check-constraint error):
@@ -96,6 +101,12 @@ Supabase project.
   never through direct table inserts. Prices and quotas are resolved server-side.
 - `lookup_order()` never returns customer PII — no name, address or phone. It is
   reachable with the anon key, so anything it returns is effectively public.
+- Fee receipts live in the private `order-receipts` Storage bucket. Only the
+  metadata row (`order_fee_receipts`) is in the database; clients never write
+  either directly. `admin_set_order_fee_receipt()` and
+  `admin_clear_order_fee_receipt()` are the only write paths, and
+  `lookup_order()` returns a signed URL only after the code + phone match and
+  only while it is unexpired.
 
 ## Frontend notes (Phase 2)
 
@@ -674,6 +685,70 @@ day one, then `0.25.0-invoice-lookup.sql` for the buyer's itemised invoice. Both
 are safe to re-run. The storefront and lookup keep working against an older
 database; only the fee/invoice detail is missing.
 
+### RPC: fee receipts (0.26.0/0.26.1)
+
+`public.order_fee_receipts` holds **one optional receipt per `order_fees` row**
+(`order_fee_id` is `unique`, FK `on delete cascade`). It stores only metadata:
+`object_path`, `mime_type`, `byte_size`, `signed_url`, `signed_url_expires_at`,
+`uploaded_by`. The file itself is in the private `order-receipts` Storage
+bucket. The constraints are the same as the panel's checks: MIME is one of
+`image/jpeg`, `image/png`, `image/webp`, `application/pdf`; `byte_size` is
+1..5 242 880; the path starts with `orders/` and the URL is `https://`.
+
+RLS is enabled with one `select` policy for `is_admin()`. No client role holds
+`insert`/`update`/`delete`, and `anon` has no grant at all. The private
+`order-receipts` bucket has admin-only `select`/`insert`/`update`/`delete`
+policies, and each policy also pins `name like 'orders/%'`. `lookup_order()`
+returns a fee's receipt only as `{ mime_type, url, expires_at, expired }`, and
+only after `order_code` + `customer_wa` match. The stored URL is returned only
+while `signed_url_expires_at > now()`; otherwise `url` is null and `expired` is
+true. No customer PII is added.
+
+| RPC | Purpose |
+|-----|---------|
+| `admin_set_order_fee_receipt(order_id, fee_id, object_path, mime_type, byte_size, signed_url, expires_at)` | Upserts the one receipt, validates the path/mime/size/URL, writes an `order_edits` row of kind `RECEIPT` |
+| `admin_clear_order_fee_receipt(order_id, fee_id)` | Deletes the metadata and returns `{ object_path }` so the panel can remove the Storage object |
+
+`admin_set_order_fees()` was replaced in 0.26.0. It now **upserts by id**: rows
+present in the payload keep their id (and receipt), rows missing from the
+payload are deleted, and new rows are inserted. A payload with no ids keeps the
+old replace-all behaviour, so a cached 0.24 panel still works; re-saving the
+same label/amount sequence is a no-op, which is what keeps a cached panel from
+wiping receipts without an edit.
+
+The panel's fee dialog owns upload, view, refresh, replace and remove:
+`uploadFeeReceipt()` checks the MIME/size, writes to `order-receipts` and asks
+for a 7-day signed URL; `setOrderFeeReceipt()` stores the metadata. `Lihat`
+opens the stored URL while it is live (disabled with a tooltip after expiry);
+`Perbarui` re-signs for 7 days and writes the new URL back; `Ganti` uploads a
+new object and removes the old one after the save; `Hapus` stages removal, and
+the Storage object is deleted after the fee RPC. A file selected before a list
+rebuild is kept in `feesRequest.lines`, because a file input cannot be
+repopulated. The panel probes `admin_set_order_fee_receipt` and hides the
+receipt card (with a migration note) when the function is missing. `cek.html`
+shows "Lihat bukti" for a live URL and "Bukti kedaluwarsa" when the stored URL
+is expired.
+
+`Info biaya tambahan` is a `fees_info` message template, offered in `Pesan
+lain...` only when `hasAdditionalFees(order)` is true. `{{rincian_biaya}}`
+lists each fee's label and amount and appends `Bukti: <url>` only when
+`feeReceiptUrl()` sees a live `http(s)` URL; expired links are omitted rather
+than sent dead. `MESSAGE_RENDER_MAX` is 8 000 characters, enough for several
+long signed URLs.
+
+Apply `0.26.0-order-fee-receipts.sql` first, then
+`0.26.1-order-receipts-storage.sql` (it needs the table and the Storage schema).
+Both are safe to re-run. A frontend-first deploy is safe: the panel hides the
+receipt card and shows the note, the fee dialog still edits labels/amounts, and
+`cek.html` simply has no receipt links.
+
+Verified on PGlite with the real files: `schema.sql` twice, a DP order, a
+`5 000` fee, a receipt row, a fee edit that preserved the id and receipt, a
+`lookup_order()` that returned the live URL and no PII, `anon` refused on
+`order_fee_receipts`, a clear that returned the object path, a non-admin
+refused with `42501`, an archived trip refused with `TRIP_ARCHIVED`, and
+`0.26.0` / `0.26.1` re-run cleanly against stub Storage tables.
+
 ### RPC: stale-order expiry (`release_expired_orders`)
 
 Quota is deducted when an order is *created*, so abandoned `PENDING_DP` carts
@@ -798,8 +873,9 @@ Run these in order, and all of them are safe to re-run:
    `0.22.0-trip-scaling.sql`, `0.23.0-order-edits-audit.sql`,
    `0.23.1-order-details-edit.sql`, `0.23.2-order-scheme-edit.sql`,
    `0.23.3-order-items-edit.sql`, `0.24.0-order-fees.sql`,
-   `0.25.0-invoice-lookup.sql`) — an existing project needs these even though
-   `schema.sql` already contains their objects
+   `0.25.0-invoice-lookup.sql`, `0.26.0-order-fee-receipts.sql`,
+   `0.26.1-order-receipts-storage.sql`) — an existing project needs these even
+   though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
 4. deploy the frontend

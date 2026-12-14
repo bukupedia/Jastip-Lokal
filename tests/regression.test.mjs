@@ -43,9 +43,13 @@ const appSrc = read('js/app.js');
 const html = read('index.html');
 const adminHtml = read('admin.html');
 
-const configCtx = vm.createContext({ console });
+const configCtx = vm.createContext({
+  console,
+  URL,
+  window: { location: { href: 'https://example.test/' } },
+});
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode };`,
   configCtx
 );
 const {
@@ -54,10 +58,10 @@ const {
   formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint,
   sanitizeFilterTerm, pageBounds, COURIERS, COURIER_DEFAULT,
   ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusTargets,
-  MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, CUSTOM_MESSAGE_ID,
+  MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID,
   renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate,
   messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
-  unknownMessageTokens, hasOutstandingBalance,
+  unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl,
   termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
   isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
   timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
@@ -82,6 +86,8 @@ const migration0232 = read('supabase/migrations/0.23.2-order-scheme-edit.sql');
 const migration0233 = read('supabase/migrations/0.23.3-order-items-edit.sql');
 const migration024 = read('supabase/migrations/0.24.0-order-fees.sql');
 const migration025 = read('supabase/migrations/0.25.0-invoice-lookup.sql');
+const migration026 = read('supabase/migrations/0.26.0-order-fee-receipts.sql');
+const migration0261 = read('supabase/migrations/0.26.1-order-receipts-storage.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -671,13 +677,13 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.25.0 redefined lookup_order (invoice line detail), so that delta — not
-  // the 0.23.0 one it supersedes — is what schema.sql has to agree with.
+  // 0.26.0 redefined lookup_order (receipt links), so that delta — not the
+  // 0.25.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration025,
+    migration026,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.25.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.26.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -754,6 +760,49 @@ check('the shipped template still refuses to quote a missing resi', () => {
   assert.ok(messageTemplateApplies(shipped, makeOrder({ status: 'SHIPPED', tracking_number: 'JNE1' })));
   assert.ok(messageTemplateApplies(shipped, makeOrder({ status: 'SHIPPED', tracking_url: 'https://jne.co.id/x' })));
   assert.ok(!messageTemplateApplies(shipped, makeOrder({ status: 'CANCELLED', tracking_number: 'JNE1' })));
+});
+
+check('info biaya tambahan appears only when the order carries fees', () => {
+  const withFees = makeOrder({ status: 'CANCELLED', order_fees: [{ label: 'Parkir', amount: 5000 }] });
+  assert.deepEqual(optionIds(withFees), ['fees_info', 'custom']);
+  assert.ok(optionIds(makeOrder({ status: 'PENDING_DP', order_fees: [{ label: 'Parkir', amount: 5000 }] })).includes('fees_info'));
+  assert.ok(!optionIds(makeOrder({ status: 'CANCELLED' })).includes('fees_info'));
+  assert.ok(!optionIds(makeOrder({ status: 'DP_PAID', order_fees: [] })).includes('fees_info'));
+  assert.ok(!optionIds(makeOrder({ status: 'DP_PAID', order_fees: [{ label: 'Gratis', amount: 0 }] })).includes('fees_info'));
+  assert.ok(hasAdditionalFees(withFees));
+  assert.ok(!hasAdditionalFees(makeOrder({ status: 'DP_PAID' })));
+});
+
+check('the fee info template and token are registered', () => {
+  const template = findMessageTemplate('fees_info');
+  assert.ok(template, 'fees_info must exist');
+  assert.equal(template.label, 'Info biaya tambahan');
+  assert.match(template.body, /\{\{rincian_biaya\}\}/);
+  assert.ok(MESSAGE_TOKENS.some((entry) => entry.token === 'rincian_biaya'));
+  assert.deepEqual([...unknownMessageTokens(template.body)], [], 'the default body has no unknown tokens');
+  assert.notEqual(messageTemplateFor('CANCELLED'), 'fees_info', 'not picked as the status default');
+});
+
+check('a receipt link is only offered while it is live and http(s)', () => {
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  assert.equal(feeReceiptUrl({ receipt: { url: 'https://example.com/a.jpg', expires_at: future } }), 'https://example.com/a.jpg');
+  assert.equal(feeReceiptUrl({ receipt: { url: 'https://example.com/a.jpg', expires_at: past } }), '');
+  assert.equal(feeReceiptUrl({ receipt: { url: 'https://example.com/a.jpg', expired: true } }), '');
+  assert.equal(feeReceiptUrl({ receipt: { url: 'javascript:alert(1)', expires_at: future } }), '');
+  assert.equal(
+    feeReceiptUrl({ order_fee_receipts: [{ signed_url: 'https://example.com/b.pdf', signed_url_expires_at: future }] }),
+    'https://example.com/b.pdf'
+  );
+  assert.equal(feeReceiptUrl({}), '');
+});
+
+check('the render cap leaves room for several signed receipt URLs', () => {
+  const url = `https://example.supabase.co/storage/v1/object/sign/order-receipts/${'a'.repeat(2000)}`;
+  const rendered = renderMessageTemplate('{{rincian_biaya}}', { rincian_biaya: url });
+  assert.equal(rendered, url);
+  assert.ok(rendered.length > MESSAGE_TEMPLATE_MAX * 2);
+  assert.ok(MESSAGE_RENDER_MAX >= rendered.length);
 });
 
 check('Pesan custom opens a WhatsApp chat with no prefilled text', () => {
@@ -913,7 +962,7 @@ check('the order list sorts in the query, not on the page', () => {
   assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
   // Re-sorting the loaded rows would order 25 of N; the request must do it.
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts) => {');
   assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
@@ -936,7 +985,7 @@ check('the courier filter narrows the query', () => {
   assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts) => {');
   assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
     'the filter must narrow the request, not the rows on screen');
   assert.ok(/const courier = String\(query\.courier \|\| 'ALL'\)/.test(adminSrc), 'read from the query');
@@ -1123,20 +1172,31 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   assert.match(adminSrc, /const ORDER_SELECT_BASE =/);
   assert.match(adminSrc, /const ORDER_SELECT_TRIP = ', trip_id, trip_city'/);
   assert.match(adminSrc, /const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url'/);
-  assert.match(adminSrc, /const ORDER_SELECT_FEES = ', order_fees\(id, label, amount\)'/);
+  assert.match(adminSrc, /const ORDER_SELECT_FEES_BASE = ', order_fees\(id, label, amount\)'/);
+  assert.match(
+    adminSrc,
+    /const ORDER_SELECT_FEES = ', order_fees\(id, label, amount, order_fee_receipts\(/,
+    '0.26.0 receipts are an optional embedded relation'
+  );
   assert.match(
     adminSrc,
     /SCHEMA_ERROR_CODES = \[[^\]]*'PGRST200'/,
     'a missing embedded relationship (order_fees) must retry too'
   );
-  assert.match(adminSrc, /addAttempt\(false, false, false\)/, 'the oldest shape must be an attempt');
   assert.match(
     adminSrc,
-    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(chosen\.withTrip, chosen\.withTracking, chosen\.withFees\)/,
+    /addAttempt\(withTrip, withTracking, withFees, withReceipts\)/,
+    'the attempt builder must carry the receipt pair'
+  );
+  assert.match(adminSrc, /const feeOptions = !canFees/, 'the fallback ladder must include the oldest shape');
+  assert.match(
+    adminSrc,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(chosen\.withTrip, chosen\.withTracking, chosen\.withFees, chosen\.withReceipts\)/,
     'a missing column must retry, not blank the panel'
   );
   assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
   assert.match(adminSrc, /feesColumns = chosen\.withFees/, 'the fee shape is remembered');
+  assert.match(adminSrc, /feeReceiptColumns = chosen\.withReceipts/, 'the receipt shape is remembered');
   assert.match(adminSrc, /attribution: tripAttribution !== false/);
 });
 
@@ -2591,7 +2651,9 @@ check('every order-edit RPC is definer, pinned and admin-only', () => {
     ['admin_update_order_details', migration0231],
     ['admin_set_order_scheme', migration0232],
     ['admin_update_order_items', migration024],
-    ['admin_set_order_fees', migration024],
+    ['admin_set_order_fees', migration026],
+    ['admin_set_order_fee_receipt', migration026],
+    ['admin_clear_order_fee_receipt', migration026],
   ];
   for (const [name, migration] of owners) {
     const marker = `create or replace function public.${name}`;
@@ -2610,7 +2672,7 @@ check('every order-edit RPC is definer, pinned and admin-only', () => {
     );
     assert.match(
       migration,
-      new RegExp(`grant execute on function public\\.${name}\\([^)]*\\) to authenticated`),
+      new RegExp(`grant execute on function public\\.${name}\\([^)]*\\)\\s+to authenticated`),
       `${name}: grant`
     );
   }
@@ -2733,7 +2795,7 @@ check('additional fees are labelled integer rows, not an order column', () => {
 });
 
 check('the fee RPC keeps the money invariant and the audit row', () => {
-  const fn = sqlBlock(migration024, 'create or replace function public.admin_set_order_fees');
+  const fn = sqlBlock(migration026, 'create or replace function public.admin_set_order_fees');
   assert.ok(fn, 'missing admin_set_order_fees');
   assert.match(fn, /v_order\.status in \('COMPLETED', 'CANCELLED'\)/, 'final orders are locked');
   assert.match(fn, /ORDER_FINAL/);
@@ -2904,27 +2966,124 @@ check('cek.html shows fees and can print the invoice', () => {
   assert.doesNotMatch(cekSrc, /insertAdjacentHTML/, 'the lookup still never inserts HTML');
 });
 
-check('the lookup invoice payload adds prices and fees, never PII', () => {
-  const fn = sqlBlock(migration025, 'create or replace function public.lookup_order');
-  for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'"]) {
+check('the lookup invoice payload adds prices, fees and receipts, never PII', () => {
+  const fn = sqlBlock(migration026, 'create or replace function public.lookup_order');
+  for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'"]) {
     assert.ok(fn.includes(key), `missing ${key}`);
   }
   for (const field of ['customer_name', 'shipping_address', 'customer_wa']) {
     assert.ok(!new RegExp(`'${field}'`).test(fn), `the payload must not return ${field}`);
   }
   assert.match(fn, /public\.normalize_wa\(/, 'the factor pair is unchanged');
+  assert.match(fn, /order_fee_receipts/, 'the fee rows carry their receipt');
+  assert.match(fn, /signed_url_expires_at > now\(\)/, 'an expired link is not handed out');
   assert.equal(sqlBlock(schemaSrc, 'create or replace function public.lookup_order'), fn,
     'schema.sql and the delta must agree');
 });
 
-check('the 0.24.0 and 0.25.0 migrations are safe to re-run', () => {
-  for (const [name, src] of [['0.24.0', migration024], ['0.25.0', migration025]]) {
+check('the receipts table is admin-read-only and never leaks to anon', () => {
+  for (const [name, src] of [['schema.sql', schemaSrc], ['0.26.0', migration026]]) {
+    assert.match(src, /create table if not exists public\.order_fee_receipts/, `${name}: table`);
+    assert.match(src, /order_fee_id\s+uuid\s+not null unique/, `${name}: one receipt per fee`);
+    assert.match(src, /on delete cascade/, `${name}: deleting a fee removes its receipt`);
+    assert.match(src, /constraint order_fee_receipts_mime_chk check/, `${name}: MIME allowlist`);
+    assert.match(src, /constraint order_fee_receipts_size_chk check \(byte_size between 1 and 5242880\)/, `${name}: 5 MB cap`);
+    assert.match(src, /alter table public\.order_fee_receipts\s+enable row level security/, `${name}: RLS`);
+    assert.match(src, /create policy order_fee_receipts_admin_read/, `${name}: policy`);
+    assert.match(src, /using \(public\.is_admin\(\)\)/, `${name}: admin gate`);
+    assert.doesNotMatch(src, /create policy order_fee_receipts_(insert|update|delete)/, `${name}: no write policy`);
+    assert.match(src, /revoke all on table[^;]*public\.order_fee_receipts[^;]*from anon, authenticated/, `${name}: no client write`);
+    assert.match(src, /grant select on table[^;]*public\.order_fee_receipts[^;]*to authenticated/, `${name}: admins read`);
+    assert.doesNotMatch(src, /grant[^;]*on table public\.order_fee_receipts[^;]*to [^;]*anon/, `${name}: anon reads nothing`);
+  }
+  assert.match(migration026, /kind in \('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT'\)/);
+  assert.match(schemaSrc, /kind in \('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT'\)/);
+});
+
+check('the fee RPC preserves ids and receipts across an edit', () => {
+  const fn = sqlBlock(migration026, 'create or replace function public.admin_set_order_fees');
+  assert.ok(fn, 'missing the 0.26.0 admin_set_order_fees');
+  assert.match(fn, /v_keep := array_append\(v_keep, v_id\)/, 'kept ids are collected');
+  assert.match(fn, /delete from public\.order_fees f[\s\S]*not \(f\.id = any\(v_keep\)\)/, 'only dropped rows are deleted');
+  assert.match(fn, /update public\.order_fees[\s\S]*where id = v_id/, 'kept rows are updated in place');
+  assert.match(fn, /v_has_ids/, 'a no-id payload keeps the old replace-all behaviour');
+  assert.match(fn, /order_fee_receipts/, 'the return carries receipt metadata');
+  assert.doesNotMatch(fn, /delete from public\.order_fees where order_id = p_order_id;/, 'no blind delete-all');
+  assert.equal(sqlBlock(schemaSrc, 'create or replace function public.admin_set_order_fees'), fn,
+    'schema.sql and the delta must agree');
+});
+
+check('receipt upload/removal is RPC-only, validated and audited', () => {
+  const setFn = sqlBlock(migration026, 'create or replace function public.admin_set_order_fee_receipt');
+  assert.ok(setFn, 'missing admin_set_order_fee_receipt');
+  assert.match(setFn, /public\.assert_admin\(\)/);
+  assert.match(setFn, /FEE_NOT_FOUND/);
+  assert.match(setFn, /v_path not like 'orders\/'/, 'the object path is pinned to the order and fee');
+  assert.match(setFn, /image\/jpeg', 'image\/png', 'image\/webp', 'application\/pdf/);
+  assert.match(setFn, /p_byte_size > 5242880/);
+  assert.match(setFn, /v_url !~ '\^https:\/\//);
+  assert.match(setFn, /on conflict \(order_fee_id\) do update/);
+  assert.match(setFn, /'RECEIPT'/);
+
+  const clearFn = sqlBlock(migration026, 'create or replace function public.admin_clear_order_fee_receipt');
+  assert.ok(clearFn, 'missing admin_clear_order_fee_receipt');
+  assert.match(clearFn, /object_path/, 'the panel needs the path for Storage cleanup');
+  assert.match(clearFn, /'RECEIPT'/);
+  assert.doesNotMatch(adminSrc, /from\('order_fee_receipts'\)\.(insert|update|delete)/, 'no direct receipt writes');
+});
+
+check('the storage bucket is private and admin-only', () => {
+  assert.match(migration0261, /insert into storage\.buckets/);
+  assert.match(migration0261, /'order-receipts'/);
+  assert.match(migration0261, /false,\s*\n?\s*5242880/, 'private bucket with the 5 MB limit');
+  assert.match(migration0261, /array\['image\/jpeg', 'image\/png', 'image\/webp', 'application\/pdf'\]/);
+  assert.match(migration0261, /create policy order_receipts_admin_read[\s\S]*public\.is_admin\(\)/);
+  assert.match(migration0261, /create policy order_receipts_admin_insert[\s\S]*public\.is_admin\(\)/);
+  assert.match(migration0261, /create policy order_receipts_admin_delete[\s\S]*public\.is_admin\(\)/);
+  assert.doesNotMatch(migration0261, /to anon/, 'no anon Storage policy: signed URLs are the buyer path');
+});
+
+check('the admin panel ships receipt controls and the receipt-aware message', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  ['order-fees-receipt-note', 'tpl-order-fees-receipt-note'].forEach((id) => {
+    assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
+  });
+  assert.match(adminSrc, /hasRpc\('admin_set_order_fee_receipt'/);
+  assert.match(adminSrc, /supportsFeeReceipts/);
+  assert.match(adminSrc, /uploadFeeReceipt/);
+  assert.match(adminSrc, /setOrderFeeReceipt/);
+  assert.match(adminSrc, /clearOrderFeeReceipt/);
+  assert.match(adminSrc, /rincian_biaya/, 'the message fills the fee breakdown token');
+  assert.match(adminSrc, /data-fee-receipt-view/);
+  assert.match(adminSrc, /data-fee-receipt-refresh/, 'a stored signed URL can be refreshed');
+  assert.match(adminSrc, /signFeeReceipt/);
+  assert.match(adminSrc, /RECEIPT_MAX_BYTES = 5 \* 1024 \* 1024/);
+  assert.match(adminSrc, /RECEIPT_MIME = Object\.freeze\(\[/);
+  assert.match(adminSrc, /orderFeesValues\(feesRequest\.lines\)/, 'a staged file survives a list rebuild');
+  assert.doesNotMatch(adminSrc, /from\('order_fee_receipts'\)\.(insert|update|delete)/, 'no direct receipt writes');
+});
+
+check('cek.html renders a live receipt link and hides an expired one', () => {
+  const cekHtml = read('cek.html');
+  const cekSrc = read('js/cek.js');
+  assert.match(cekHtml, /data-fee-receipt/);
+  assert.match(cekHtml, /data-fee-receipt-expired/);
+  assert.match(cekSrc, /feeReceiptUrl\(fee\)/);
+  assert.match(cekSrc, /Lihat bukti/);
+  assert.doesNotMatch(cekSrc, /\.innerHTML\s*=/, 'the lookup still never assigns innerHTML');
+});
+
+check('the 0.24.0–0.26.1 migrations are safe to re-run', () => {
+  for (const [name, src] of [['0.24.0', migration024], ['0.25.0', migration025], ['0.26.0', migration026]]) {
     assert.doesNotMatch(src, /drop table/i, `${name} must not drop a table`);
     assert.doesNotMatch(src, /drop function/i, `${name} must not drop a function`);
     assert.match(src, /create or replace function/, `${name}: functions are replaceable`);
   }
   assert.match(migration024, /create table if not exists public\.order_fees/);
-  assert.match(migration024, /drop constraint if exists order_edits_kind_chk/);
+  assert.match(migration026, /create table if not exists public\.order_fee_receipts/);
+  assert.match(migration026, /drop constraint if exists order_edits_kind_chk/);
+  assert.doesNotMatch(migration0261, /drop table/i);
+  assert.match(migration0261, /on conflict \(id\) do update/, 'the bucket upsert is idempotent');
 });
 
 /* ==========================================================================

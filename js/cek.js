@@ -235,6 +235,19 @@ const LookupUI = (() => {
       const row = els.tplFee.content.firstElementChild.cloneNode(true);
       row.querySelector('[data-fee-label]').textContent = String(fee?.label ?? 'Biaya tambahan');
       row.querySelector('[data-fee-amount]').textContent = formatRupiah(fee?.amount);
+
+      const link = row.querySelector('[data-fee-receipt]');
+      const expired = row.querySelector('[data-fee-receipt-expired]');
+      const url = feeReceiptUrl(fee);
+      if (link && url) {
+        link.href = url;
+        link.textContent = String(fee?.receipt?.mime_type ?? '') === 'application/pdf'
+          ? 'Lihat bukti (PDF)'
+          : 'Lihat bukti';
+        link.classList.remove('hidden');
+      } else if (expired && fee?.receipt?.expired === true) {
+        expired.classList.remove('hidden');
+      }
       return row;
     });
     els.resultFeesList.replaceChildren(...rows);

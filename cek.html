@@ -236,7 +236,11 @@
     <template id="tpl-fee">
       <li class="flex items-center justify-between gap-3 py-2">
         <span data-fee-label class="min-w-0 font-medium text-slate-800"></span>
-        <span data-fee-amount class="shrink-0 text-xs font-bold text-slate-500"></span>
+        <span class="shrink-0 text-right">
+          <span data-fee-amount class="block text-xs font-bold text-slate-500"></span>
+          <a data-fee-receipt class="mt-0.5 hidden text-[11px] font-semibold text-brand-700 hover:underline" target="_blank" rel="noopener noreferrer">Lihat bukti</a>
+          <span data-fee-receipt-expired class="mt-0.5 hidden text-[11px] font-medium text-amber-700">Bukti kedaluwarsa</span>
+        </span>
       </li>
     </template>
   </main>
