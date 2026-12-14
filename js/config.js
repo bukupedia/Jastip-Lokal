@@ -16,7 +16,8 @@
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, CUSTOM_MESSAGE_ID, findMessageTemplate,
  * messageTemplateBody, renderMessageTemplate, messageTemplateFor,
  * messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
- * unknownMessageTokens, hasOutstandingBalance,
+ * unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl,
+ * MESSAGE_RENDER_MAX,
  * termsVersion,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
@@ -1020,6 +1021,7 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'total', label: 'Total tagihan' },
   { token: 'subtotal', label: 'Subtotal produk + jastip (tanpa biaya tambahan)' },
   { token: 'biaya_tambahan', label: 'Total biaya tambahan' },
+  { token: 'rincian_biaya', label: 'Rincian biaya tambahan + link bukti' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
   { token: 'akun_bank', label: 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank' },
@@ -1033,6 +1035,13 @@ const MESSAGE_TOKENS = Object.freeze([
 
 /** Longest template the panel accepts; a WhatsApp message has no room for more. */
 const MESSAGE_TEMPLATE_MAX = 800;
+
+/**
+ * Render ceiling. Larger than the template limit because tokens expand, and
+ * `rincian_biaya` can carry several long signed receipt URLs. Truncating there
+ * would cut a URL in half and send the buyer a broken link.
+ */
+const MESSAGE_RENDER_MAX = 8000;
 
 /**
  * Default WhatsApp wording. The admin may override any of these in the panel;
@@ -1081,6 +1090,13 @@ const MESSAGE_TEMPLATES = Object.freeze([
     label: 'Tagih sisa pelunasan',
     statuses: [],
     body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon transfer sisa pembayaran ke {{akun_bank}} lalu kirim buktinya di chat ini ya. Terima kasih!',
+  },
+  {
+    id: 'fees_info',
+    label: 'Info biaya tambahan',
+    // Offered dynamically by messageOptionsForOrder() when the order has fees.
+    statuses: [],
+    body: 'Halo {{nama}}, berikut rincian biaya tambahan pesanan {{kode}}:\n\n{{rincian_biaya}}\n\nSubtotal produk + jastip: {{subtotal}}\nTotal biaya tambahan: {{biaya_tambahan}}\nTotal tagihan: {{total}}\nSudah dibayar: {{dibayar}}\nSisa: {{sisa}}',
   },
   {
     id: 'completed',
@@ -1165,7 +1181,7 @@ const renderMessageTemplate = (body, vars) => {
       const value = values[token];
       return value === null || value === undefined ? '' : String(value);
     })
-    .slice(0, MESSAGE_TEMPLATE_MAX * 2);
+    .slice(0, MESSAGE_RENDER_MAX);
 };
 
 /**
@@ -1178,6 +1194,38 @@ function hasOutstandingBalance(order) {
   const status = String(order?.status ?? '').trim().toUpperCase();
   if (status === 'CANCELLED') return false;
   return Math.max(0, Math.trunc(Number(order?.remaining_amount) || 0)) > 0;
+}
+
+/**
+ * True when the order carries at least one additional fee. The `fees_info`
+ * message is offered only then; a pre-0.24 order has no `order_fees` array.
+ * @param {object} order
+ * @returns {boolean}
+ */
+function hasAdditionalFees(order) {
+  return Array.isArray(order?.order_fees)
+    && order.order_fees.length > 0
+    && sumAdditionalFees(order.order_fees) > 0;
+}
+
+/**
+ * The buyer-facing receipt link for one fee, or '' when there is none, it is
+ * expired, or the URL is not http(s). Handles both shapes: `lookup_order()`
+ * returns `receipt.url`, the admin RPC returns `receipt.signed_url`.
+ * @param {{receipt?: object}} fee
+ * @returns {string}
+ */
+function feeReceiptUrl(fee) {
+  const receipt = fee?.receipt
+    ?? (Array.isArray(fee?.order_fee_receipts) ? fee.order_fee_receipts[0] : null);
+  if (!receipt || receipt.expired === true) return '';
+  const url = String(receipt.url ?? receipt.signed_url ?? '').trim();
+  if (!url) return '';
+  const expiresAt = Date.parse(
+    String(receipt.expires_at ?? receipt.signed_url_expires_at ?? '')
+  );
+  if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return '';
+  return safeImageUrl(url);
 }
 
 /**
@@ -1212,6 +1260,10 @@ function messageTemplateApplies(template, order) {
     case 'shipped':
       // Otherwise it renders "Nomor resi: —. Lacak paketnya di —."
       return !cancelled && Boolean(tracking);
+    case 'fees_info':
+      // Informational, so it stays available on a cancelled order too. It only
+      // has something to say when the order actually carries fees.
+      return hasAdditionalFees(order);
     default:
       return true;
   }
@@ -1236,7 +1288,12 @@ function messageTemplatesForOrder(order) {
  * @returns {object[]}
  */
 function messageOptionsForOrder(order) {
-  return [...messageTemplatesForOrder(order), CUSTOM_MESSAGE_OPTION];
+  const options = messageTemplatesForOrder(order);
+  const fees = findMessageTemplate('fees_info');
+  if (fees && messageTemplateApplies(fees, order) && !options.some((option) => option.id === fees.id)) {
+    options.push(fees);
+  }
+  return [...options, CUSTOM_MESSAGE_OPTION];
 }
 
 /**

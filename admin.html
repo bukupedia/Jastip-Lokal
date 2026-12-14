@@ -942,6 +942,14 @@
     untuk menambah biaya parkir, packing, dan lainnya ke tagihan.
   </template>
 
+  <template id="tpl-order-fees-receipt-note">
+    <i class="fa-solid fa-circle-info mr-1" aria-hidden="true"></i>
+    Bukti biaya belum aktif. Jalankan
+    <code class="rounded bg-amber-50 px-1 py-0.5">0.26.0-order-fee-receipts.sql</code>
+    lalu
+    <code class="rounded bg-amber-50 px-1 py-0.5">0.26.1-order-receipts-storage.sql</code>.
+  </template>
+
   <template id="tpl-trip-scheme-note">
     Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.14.0-default-payment-scheme.sql</code>.
   </template>
@@ -1142,6 +1150,7 @@
         <p id="order-fees-empty" class="hidden rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
           Belum ada biaya tambahan.
         </p>
+        <p id="order-fees-receipt-note" class="hidden text-[11px] font-medium text-amber-700"></p>
         <button id="order-fees-add" type="button" class="btn-ghost w-full">
           <i class="fa-solid fa-plus" aria-hidden="true"></i> Tambah biaya
         </button>

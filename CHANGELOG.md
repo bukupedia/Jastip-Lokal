@@ -7,6 +7,53 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.26.1] — 2026-12-14
+
+### Added
+
+- **Private Storage bucket for fee receipts.**
+  `0.26.1-order-receipts-storage.sql` creates the private `order-receipts`
+  bucket (5 MB, JPEG/PNG/WebP/PDF) and admin-only read/insert/update/delete
+  policies pinned to `orders/%`. Buyers never get a bucket policy; they receive
+  a signed URL through `lookup_order()`.
+
+## [0.26.0] — 2026-12-14
+
+### Added
+
+- **Optional receipt per additional fee.** `order_fee_receipts` stores one
+  receipt per fee row: object path, MIME type, byte size and a signed URL with
+  its expiry. `admin_set_order_fee_receipt()` and
+  `admin_clear_order_fee_receipt()` are the only write paths; `order_edits`
+  records a `RECEIPT` row for each change. The fee dialog gets upload, view,
+  refresh, replace and remove controls, plus a 5 MB / MIME check before upload.
+- **`Info biaya tambahan` message.** The `Pesan lain...` menu offers a
+  receipt-aware recap when the order has fees. `{{rincian_biaya}}` lists each
+  label and amount and appends a live receipt link when the stored URL is still
+  valid; expired links are omitted rather than sent dead.
+- **Buyer receipt links.** `cek.html` shows "Lihat bukti" per fee when
+  `lookup_order()` returns a live signed URL and "Bukti kedaluwarsa" when the
+  stored link has expired. The payload still contains no customer PII.
+
+### Changed
+
+- **`admin_set_order_fees()` upserts by id.** The 0.24.0 function deleted and
+  reinserted every fee row, which would have orphaned each receipt on the next
+  label or amount edit. Existing rows keep their id (and receipt); a payload
+  without ids keeps the old replace-all behaviour for a cached panel.
+- **`lookup_order()` adds each fee's receipt.** The signed URL is returned only
+  after the order code + WhatsApp number match, and only while it is unexpired.
+- The message renderer's cap is raised to 8 000 characters so a recap with
+  several long signed URLs is not cut mid-link.
+
+### Migration
+
+Run `0.26.0-order-fee-receipts.sql`, then
+`0.26.1-order-receipts-storage.sql`, before deploying the frontend. Both are
+safe to re-run. A frontend-first deploy is safe: the panel hides the receipt
+controls and shows the migration note, and `cek.html` simply has no receipt
+links until the columns and functions exist. Existing fee rows keep working.
+
 ## [0.22.0] — 2026-12-10
 
 ### Added

@@ -123,7 +123,7 @@ const AdminApi = (() => {
   // 0.23.x order edits are functions, not columns, so they are probed by calling
   // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
   // answer means the function exists (P0002 for the sentinel).
-  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false };
+  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false, receipts: false };
   // The probe is one signal; the order select is the other. Once the select has
   // answered, trust it over a transient probe failure.
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
@@ -134,6 +134,7 @@ const AdminApi = (() => {
   const supportsOrderScheme = () => orderEditFeatures.scheme;
   const supportsOrderItems = () => orderEditFeatures.items;
   const supportsOrderFees = () => orderEditFeatures.fees;
+  const supportsFeeReceipts = () => orderEditFeatures.receipts;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -154,7 +155,7 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, details, scheme, items, fees] = await Promise.all([
+    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
@@ -163,9 +164,18 @@ const AdminApi = (() => {
       hasRpc('admin_set_order_scheme', { p_order_id: sentinel, p_scheme: 'DP' }),
       hasRpc('admin_update_order_items', { p_order_id: sentinel, p_items: [{ product_id: sentinel, quantity: 1 }] }),
       hasRpc('admin_set_order_fees', { p_order_id: sentinel, p_fees: [] }),
+      hasRpc('admin_set_order_fee_receipt', {
+        p_order_id: sentinel,
+        p_fee_id: sentinel,
+        p_object_path: `orders/${sentinel}/${sentinel}/probe.jpg`,
+        p_mime_type: 'image/jpeg',
+        p_byte_size: 1,
+        p_signed_url: 'https://example.com/probe',
+        p_signed_url_expires_at: '2999-01-01T00:00:00Z',
+      }),
     ]);
     features = { tracking, templates, taxonomy, banks };
-    orderEditFeatures = { details, scheme, items, fees };
+    orderEditFeatures = { details, scheme, items, fees, receipts };
     return { ...features, orderEdits: orderEditFeatures };
   };
 
@@ -623,12 +633,15 @@ const AdminApi = (() => {
   /** 0.15.0 tracking, asked for separately for the same reason. */
   const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url';
   /** 0.24.0 additional fees, embedded as rows so the invoice can itemise them. */
-  const ORDER_SELECT_FEES = ', order_fees(id, label, amount)';
+  const ORDER_SELECT_FEES_BASE = ', order_fees(id, label, amount)';
+  /** 0.26.0 fee receipts, embedded as a one-element relation. */
+  const ORDER_SELECT_FEES = ', order_fees(id, label, amount, order_fee_receipts(id, object_path, mime_type, byte_size, signed_url, signed_url_expires_at))';
 
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
   let trackingColumns = null;
   let feesColumns = null;
+  let feeReceiptColumns = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 25;
@@ -667,11 +680,12 @@ const AdminApi = (() => {
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip, withTracking, withFees) => {
+    const buildPage = (withTrip, withTracking, withFees, withReceipts) => {
+      const feeSelect = !withFees ? '' : withReceipts ? ORDER_SELECT_FEES : ORDER_SELECT_FEES_BASE;
       const columns = ORDER_SELECT_BASE
         + (withTracking ? ORDER_SELECT_TRACKING : '')
         + (withTrip ? ORDER_SELECT_TRIP : '')
-        + (withFees ? ORDER_SELECT_FEES : '');
+        + feeSelect;
       let request = client.from('orders').select(columns, { count: 'exact' });
       if (status !== 'ALL') request = request.eq('status', status);
       if (withTrip && trip !== 'ALL') request = request.eq('trip_id', trip);
@@ -705,26 +719,31 @@ const AdminApi = (() => {
     // shape first, then drop whichever pair the database rejects, so an older
     // project still lists orders instead of blanking the tab.
     const attempts = [];
-    const addAttempt = (withTrip, withTracking, withFees) => {
-      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}`;
+    const addAttempt = (withTrip, withTracking, withFees, withReceipts) => {
+      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}`;
       if (!attempts.some((attempt) => attempt.key === key)) {
-        attempts.push({ key, withTrip, withTracking, withFees });
+        attempts.push({ key, withTrip, withTracking, withFees, withReceipts });
       }
     };
     const canFees = feesColumns !== false;
-    if (tripAttribution !== false) addAttempt(true, trackingColumns !== false, canFees);
-    addAttempt(false, trackingColumns !== false, canFees);
-    if (tripAttribution !== false) addAttempt(true, false, canFees);
-    addAttempt(false, false, canFees);
-    if (canFees) {
-      if (tripAttribution !== false) addAttempt(true, trackingColumns !== false, false);
-      addAttempt(false, trackingColumns !== false, false);
-      if (tripAttribution !== false) addAttempt(true, false, false);
-      addAttempt(false, false, false);
-    }
+    const canReceipts = canFees && feeReceiptColumns !== false;
+    const feeOptions = !canFees
+      ? [[false, false]]
+      : canReceipts
+        ? [[true, true], [true, false]]
+        : [[true, false]];
+    const tripOptions = tripAttribution === false ? [false] : [true, false];
+    const trackingOptions = trackingColumns === false ? [false] : [true, false];
+    tripOptions.forEach((withTrip) => {
+      trackingOptions.forEach((withTracking) => {
+        feeOptions.forEach(([withFees, withReceipts]) => {
+          addAttempt(withTrip, withTracking, withFees, withReceipts);
+        });
+      });
+    });
 
     const [firstPage, pendingResult] = await Promise.all([
-      buildPage(attempts[0].withTrip, attempts[0].withTracking, attempts[0].withFees),
+      buildPage(attempts[0].withTrip, attempts[0].withTracking, attempts[0].withFees, attempts[0].withReceipts),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
@@ -734,13 +753,14 @@ const AdminApi = (() => {
     let chosen = attempts[0];
     for (let index = 1; index < attempts.length && pageResult.error && isMissingSchema(pageResult.error); index += 1) {
       chosen = attempts[index];
-      pageResult = await buildPage(chosen.withTrip, chosen.withTracking, chosen.withFees);
+      pageResult = await buildPage(chosen.withTrip, chosen.withTracking, chosen.withFees, chosen.withReceipts);
     }
 
     if (!pageResult.error) {
       tripAttribution = chosen.withTrip;
       trackingColumns = chosen.withTracking;
       feesColumns = chosen.withFees;
+      feeReceiptColumns = chosen.withReceipts;
     }
 
     if (pageResult.error) throw pageResult.error;
@@ -827,6 +847,104 @@ const AdminApi = (() => {
     });
     if (error) throw error;
     return data ?? null;
+  };
+
+  /* 0.26.0: one optional receipt per additional fee. The file goes to a private
+     bucket; the DB row carries the path, MIME, size and a signed URL. */
+  const RECEIPT_BUCKET = 'order-receipts';
+  const RECEIPT_MAX_BYTES = 5 * 1024 * 1024;
+  const RECEIPT_MIME = Object.freeze(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+  const RECEIPT_URL_TTL_SECONDS = 7 * 24 * 60 * 60;
+  const RECEIPT_EXTENSION = Object.freeze({
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'application/pdf': 'pdf',
+  });
+
+  const uploadFeeReceipt = async (orderId, feeId, file) => {
+    if (!file) throw new Error('Berkas bukti tidak ditemukan.');
+    if (!RECEIPT_MIME.includes(file.type)) {
+      throw new Error('Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.');
+    }
+    if (file.size < 1 || file.size > RECEIPT_MAX_BYTES) {
+      throw new Error('Ukuran berkas bukti maksimal 5 MB.');
+    }
+
+    const client = getClient();
+    const extension = RECEIPT_EXTENSION[file.type] ?? 'bin';
+    const unique = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const objectPath = `orders/${orderId}/${feeId}/${unique}.${extension}`;
+    const { error } = await client.storage.from(RECEIPT_BUCKET).upload(objectPath, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+    if (error) throw error;
+
+    const { data, error: signError } = await client.storage
+      .from(RECEIPT_BUCKET)
+      .createSignedUrl(objectPath, RECEIPT_URL_TTL_SECONDS);
+    if (signError || !data?.signedUrl) {
+      try {
+        await client.storage.from(RECEIPT_BUCKET).remove([objectPath]);
+      } catch {
+        // Best effort: the upload already failed its follow-up step.
+      }
+      throw signError ?? new Error('Tautan bukti gagal dibuat.');
+    }
+
+    return {
+      objectPath,
+      mimeType: file.type,
+      byteSize: file.size,
+      signedUrl: data.signedUrl,
+      expiresAt: new Date(Date.now() + RECEIPT_URL_TTL_SECONDS * 1000).toISOString(),
+    };
+  };
+
+  const setOrderFeeReceipt = async (orderId, feeId, receipt) => {
+    const { data, error } = await getClient().rpc('admin_set_order_fee_receipt', {
+      p_order_id: orderId,
+      p_fee_id: feeId,
+      p_object_path: receipt.objectPath,
+      p_mime_type: receipt.mimeType,
+      p_byte_size: receipt.byteSize,
+      p_signed_url: receipt.signedUrl,
+      p_signed_url_expires_at: receipt.expiresAt,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const clearOrderFeeReceipt = async (orderId, feeId) => {
+    const { data, error } = await getClient().rpc('admin_clear_order_fee_receipt', {
+      p_order_id: orderId,
+      p_fee_id: feeId,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const removeFeeReceiptObject = async (objectPath) => {
+    if (!objectPath) return;
+    try {
+      const { error } = await getClient().storage.from(RECEIPT_BUCKET).remove([objectPath]);
+      if (error) console.warn('[Admin] receipt object remove failed', error);
+    } catch (error) {
+      // The metadata is already gone; an orphan object is not worth failing a save.
+      console.warn('[Admin] receipt object remove failed', error);
+    }
+  };
+
+  const signFeeReceipt = async (objectPath, expiresIn = 300) => {
+    if (!objectPath) return '';
+    const { data, error } = await getClient().storage
+      .from(RECEIPT_BUCKET)
+      .createSignedUrl(objectPath, expiresIn);
+    if (error) throw error;
+    return data?.signedUrl ?? '';
   };
 
   /* ------------------------------------------------------- message templates */
@@ -969,6 +1087,9 @@ const AdminApi = (() => {
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
+    supportsFeeReceipts, uploadFeeReceipt, setOrderFeeReceipt, clearOrderFeeReceipt,
+    removeFeeReceiptObject, signFeeReceipt,
+    RECEIPT_BUCKET, RECEIPT_MAX_BYTES, RECEIPT_MIME, RECEIPT_URL_TTL_SECONDS,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
@@ -1152,11 +1273,11 @@ const AdminUI = (() => {
       'order-fees-empty', 'order-fees-add', 'order-fees-items', 'order-fees-additional',
       'order-fees-grand', 'order-fees-dp', 'order-fees-remaining', 'order-fees-hint',
       'order-fees-error', 'order-fees-cancel', 'order-fees-save', 'order-fees-spinner',
-      'order-fees-save-label',
+      'order-fees-save-label', 'order-fees-receipt-note',
       'invoice-dialog', 'invoice-code', 'invoice-preview', 'invoice-print',
       'invoice-print-button', 'invoice-share-button', 'invoice-wa-button',
       'invoice-close', 'invoice-close-top',
-      'orders-fees-note', 'tpl-order-fees-note',
+      'orders-fees-note', 'tpl-order-fees-note', 'tpl-order-fees-receipt-note',
     ];
 
     ids.forEach((id) => {
@@ -1608,6 +1729,15 @@ const AdminUI = (() => {
     const totalAmount = Math.max(0, Math.trunc(Number(order?.total_amount) || 0));
     const subtotal = Math.max(0, totalAmount - (feesTotal ?? 0));
 
+    // One line per fee; the receipt link is included only when the stored URL
+    // is still valid. The buyer-facing message must never carry a dead link.
+    const feeBreakdown = (feeRows ?? []).map((fee) => {
+      const label = String(fee?.label ?? '').trim() || 'Biaya tambahan';
+      const amount = formatRupiah(fee?.amount);
+      const link = feeReceiptUrl(fee);
+      return link ? `- ${label}: ${amount}\n  Bukti: ${link}` : `- ${label}: ${amount}`;
+    }).join('\n');
+
     const message = renderMessageTemplate(
       messageTemplateBody(id, AdminStore.get().messageTemplates),
       {
@@ -1616,6 +1746,7 @@ const AdminUI = (() => {
         total: formatRupiah(order?.total_amount),
         subtotal: formatRupiah(subtotal),
         biaya_tambahan: feeRows ? formatRupiah(feesTotal) : '—',
+        rincian_biaya: feeRows ? (feeBreakdown || '—') : '—',
         dibayar: formatRupiah(order?.dp_amount),
         sisa: formatRupiah(order?.remaining_amount),
         akun_bank: formatBankAccounts(banks),
@@ -1710,9 +1841,15 @@ const AdminUI = (() => {
 
     const feeRows = Array.isArray(order.order_fees) ? order.order_fees : [];
     const feesTotal = sumAdditionalFees(feeRows);
+    const feeReceipts = feeRows.filter((fee) => (
+      (Array.isArray(fee.order_fee_receipts) && fee.order_fee_receipts.length > 0)
+      || Boolean(fee.receipt)
+    )).length;
     const feeLine = row.querySelector('[data-fees]');
     if (feeLine) {
-      feeLine.textContent = feesTotal > 0 ? `+ Biaya tambahan ${formatRupiah(feesTotal)}` : '';
+      feeLine.textContent = feesTotal > 0
+        ? `+ Biaya tambahan ${formatRupiah(feesTotal)}${feeReceipts > 0 ? ` · ${feeReceipts} bukti` : ''}`
+        : '';
       feeLine.classList.toggle('hidden', feesTotal <= 0);
     }
 
@@ -3063,6 +3200,13 @@ const AdminUI = (() => {
     setMigrationNote(els.ordersFeesNote, els.tplOrderFeesNote, !available);
   };
 
+  /** 0.26.0 receipt controls are hidden until the RPC probe confirms them. */
+  let feeReceiptsAvailable = false;
+  const setFeeReceiptsAvailable = (available) => {
+    feeReceiptsAvailable = Boolean(available);
+    setMigrationNote(els.orderFeesReceiptNote, els.tplOrderFeesReceiptNote, !feeReceiptsAvailable);
+  };
+
   /* ---------------------------------------------------- order fees dialog */
   const showOrderFeesError = (message) => {
     if (!els.orderFeesError) return;
@@ -3085,10 +3229,162 @@ const AdminUI = (() => {
     }
   };
 
+  const RECEIPT_ACCEPT = 'image/jpeg,image/png,image/webp,application/pdf';
+
+  const receiptFileError = (file) => {
+    if (!file) return 'Berkas bukti tidak ditemukan.';
+    if (!AdminApi.RECEIPT_MIME.includes(file.type)) {
+      return 'Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.';
+    }
+    if (file.size < 1 || file.size > AdminApi.RECEIPT_MAX_BYTES) {
+      return 'Ukuran berkas bukti maksimal 5 MB.';
+    }
+    return '';
+  };
+
+  const feeReceiptLabel = (receipt) => {
+    const mime = String(receipt?.mime_type ?? '');
+    const kind = mime === 'application/pdf' ? 'PDF'
+      : mime === 'image/png' ? 'PNG'
+        : mime === 'image/webp' ? 'WebP'
+          : 'JPEG';
+    const size = Math.max(0, Math.trunc(Number(receipt?.byte_size) || 0));
+    const sizeText = size >= 1024 * 1024
+      ? `${(size / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(size / 1024))} KB`;
+    return `${kind} · ${sizeText}`;
+  };
+
+  const feeReceiptCard = (line, row, index) => {
+    if (!feeReceiptsAvailable) return null;
+    const receipt = line?.receipt && typeof line.receipt === 'object' ? line.receipt : null;
+    const wrap = document.createElement('div');
+    wrap.className = 'mt-2 rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2';
+
+    if (receipt) {
+      const info = document.createElement('div');
+      info.className = 'flex items-center justify-between gap-2';
+      const meta = document.createElement('p');
+      meta.className = 'min-w-0 truncate text-[11px] font-medium text-slate-600';
+      const originalMeta = `Bukti: ${feeReceiptLabel(receipt)}`;
+      meta.textContent = line?.file ? `Bukti baru: ${line.file.name}` : originalMeta;
+      const actions = document.createElement('div');
+      actions.className = 'flex shrink-0 items-center gap-1';
+
+      const view = document.createElement('button');
+      view.type = 'button';
+      view.className = 'rounded-lg px-1.5 py-1 text-[10px] font-bold text-brand-700 transition hover:bg-brand-50 disabled:cursor-not-allowed disabled:opacity-50';
+      view.dataset.feeReceiptView = '';
+      view.textContent = 'Lihat';
+      const liveUrl = feeReceiptUrl({ receipt });
+      view.disabled = !liveUrl;
+      view.title = liveUrl ? '' : 'Tautan kedaluwarsa — klik Perbarui.';
+
+      const refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'rounded-lg px-1.5 py-1 text-[10px] font-bold text-slate-600 transition hover:bg-slate-100';
+      refresh.dataset.feeReceiptRefresh = '';
+      refresh.textContent = 'Perbarui';
+
+      const replace = document.createElement('label');
+      replace.className = 'cursor-pointer rounded-lg px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-100';
+      replace.textContent = 'Ganti';
+      const file = document.createElement('input');
+      file.type = 'file';
+      file.className = 'sr-only';
+      file.accept = RECEIPT_ACCEPT;
+      file.dataset.feeFile = '';
+      file.setAttribute('aria-label', `Ganti bukti biaya ${index + 1}`);
+      replace.append(file);
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'rounded-lg px-2 py-1 text-[11px] font-bold text-rose-600 transition hover:bg-rose-50';
+      remove.dataset.feeReceiptRemove = '';
+      remove.textContent = 'Hapus';
+
+      actions.append(view, refresh, replace, remove);
+      info.append(meta, actions);
+
+      const removedNote = document.createElement('p');
+      removedNote.className = 'mt-1 hidden text-[11px] font-medium text-rose-600';
+      removedNote.dataset.feeReceiptRemoved = '';
+      removedNote.textContent = 'Bukti akan dihapus saat disimpan. ';
+      const undo = document.createElement('button');
+      undo.type = 'button';
+      undo.className = 'font-bold underline';
+      undo.textContent = 'Batal';
+      undo.addEventListener('click', () => {
+        row.dataset.removeReceipt = '0';
+        row.dataset.dropFile = '1';
+        meta.textContent = originalMeta;
+        info.classList.remove('hidden');
+        removedNote.classList.add('hidden');
+      });
+      removedNote.append(undo);
+
+      remove.addEventListener('click', () => {
+        row.dataset.removeReceipt = '1';
+        row.dataset.dropFile = '1';
+        file.value = '';
+        meta.textContent = originalMeta;
+        info.classList.add('hidden');
+        removedNote.classList.remove('hidden');
+      });
+      file.addEventListener('change', () => {
+        const selected = file.files?.[0];
+        if (!selected) return;
+        const error = receiptFileError(selected);
+        if (error) {
+          file.value = '';
+          AdminUI.showOrderFeesError(error);
+          return;
+        }
+        AdminUI.showOrderFeesError('');
+        row.dataset.removeReceipt = '0';
+        row.dataset.dropFile = '0';
+        removedNote.classList.add('hidden');
+        meta.textContent = `Bukti baru: ${selected.name}`;
+      });
+
+      wrap.append(info, removedNote);
+    } else {
+      const file = document.createElement('input');
+      file.type = 'file';
+      file.className = 'block w-full text-[11px] text-slate-500 file:mr-2 file:rounded-lg file:border-0 file:bg-slate-200 file:px-2 file:py-1 file:text-[11px] file:font-bold file:text-slate-700';
+      file.accept = RECEIPT_ACCEPT;
+      file.dataset.feeFile = '';
+      file.setAttribute('aria-label', `Unggah bukti biaya ${index + 1}`);
+      const hint = document.createElement('p');
+      hint.className = 'mt-1 text-[10px] text-slate-500';
+      hint.textContent = line?.file
+        ? `Dipilih: ${line.file.name}`
+        : 'Bukti opsional · JPEG/PNG/WebP/PDF · maks 5 MB';
+      file.addEventListener('change', () => {
+        const selected = file.files?.[0];
+        if (!selected) return;
+        const error = receiptFileError(selected);
+        if (error) {
+          file.value = '';
+          AdminUI.showOrderFeesError(error);
+          return;
+        }
+        AdminUI.showOrderFeesError('');
+        hint.textContent = `Dipilih: ${selected.name}`;
+      });
+      wrap.append(file, hint);
+    }
+
+    return wrap;
+  };
+
   const feesLineRow = (line, index) => {
     const row = document.createElement('div');
     row.className = 'rounded-xl border border-slate-200 p-3';
     row.dataset.feeRow = String(index);
+    row.dataset.feeId = String(line.id ?? '');
+    row.dataset.removeReceipt = '0';
+    row.dataset.dropFile = '0';
 
     const top = document.createElement('div');
     top.className = 'flex items-center gap-2';
@@ -3124,6 +3420,8 @@ const AdminUI = (() => {
     bottom.append(prefix, amount);
 
     row.append(top, bottom);
+    const receiptCard = feeReceiptCard(line, row, index);
+    if (receiptCard) row.append(receiptCard);
     return row;
   };
 
@@ -3167,12 +3465,25 @@ const AdminUI = (() => {
     }
   };
 
-  const orderFeesValues = () => {
+  const orderFeesValues = (previousLines = []) => {
     const lines = [];
     els.orderFeesList?.querySelectorAll('[data-fee-row]').forEach((row) => {
+      const id = String(row.dataset.feeId ?? '');
+      const previous = previousLines.find((line) => String(line.id) === id);
+      const removeReceipt = row.dataset.removeReceipt === '1';
+      const dropFile = row.dataset.dropFile === '1';
+      // Rebuilding the list replaces the file input, which cannot be
+      // repopulated. Keep a file staged before the rebuild.
+      const file = (removeReceipt || dropFile)
+        ? null
+        : (row.querySelector('[data-fee-file]')?.files?.[0] ?? previous?.file ?? null);
       lines.push({
+        id,
         label: String(row.querySelector('[data-fee-label]')?.value ?? '').trim(),
         amount: String(row.querySelector('[data-fee-amount]')?.value ?? '').trim(),
+        file,
+        removeReceipt,
+        receipt: previous?.receipt ?? null,
       });
     });
     return lines;
@@ -3557,6 +3868,7 @@ const AdminUI = (() => {
     setOrderItemsBusy,
     showOrderItemsError,
     setOrderFeesAvailable,
+    setFeeReceiptsAvailable,
     openOrderFeesDialog,
     closeOrderFeesDialog,
     renderOrderFeesLines,
@@ -3613,7 +3925,7 @@ const AdminApp = (() => {
   const trackingRequest = { orderId: '', control: null };
   const orderEditRequest = { orderId: '' };
   const itemsRequest = { orderId: '', order: null, lines: [], products: [] };
-  const feesRequest = { orderId: '', order: null, lines: [] };
+  const feesRequest = { orderId: '', order: null, lines: [], removed: [] };
   const invoiceRequest = { order: null, summary: null };
 
   const orderQueryKey = (query = {}) => [
@@ -3682,6 +3994,18 @@ const AdminApp = (() => {
   const mapDbError = (error) => {
     const code = String(error?.code ?? '');
     const message = String(error?.message ?? '');
+    if (/bucket not found/i.test(message)) {
+      return 'Bucket bukti belum dibuat. Jalankan 0.26.1-order-receipts-storage.sql.';
+    }
+    if (/object not found/i.test(message)) {
+      return 'Berkas bukti tidak ditemukan. Unggah ulang bukti.';
+    }
+    if (/payload too large|maximum allowed size|exceeded.*size/i.test(message)) {
+      return 'Ukuran berkas bukti maksimal 5 MB.';
+    }
+    if (/mime type|content type/i.test(message)) {
+      return 'Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.';
+    }
     if (code === '23503') {
       return 'Produk sudah dipakai di pesanan sehingga tidak bisa dihapus. Set kuotanya ke 0 atau biarkan diarsipkan agar tidak tampil di toko.';
     }
@@ -3711,6 +4035,7 @@ const AdminApp = (() => {
     if (error?.hint === 'PRODUCT_NOT_FOUND') return 'Produk tidak ditemukan atau sudah diarsipkan.';
     if (error?.hint === 'OUT_OF_STOCK') return message || 'Stok produk tidak mencukupi.';
     if (error?.hint === 'ORDER_NOT_FOUND') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
+    if (error?.hint === 'FEE_NOT_FOUND') return 'Biaya tambahan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
@@ -3819,6 +4144,7 @@ const AdminApp = (() => {
     AdminUI.renderCourierDefaultOptions();
     AdminUI.setTripAttributionAvailable(attribution);
     AdminUI.setOrderFeesAvailable(AdminApi.supportsOrderFees());
+    AdminUI.setFeeReceiptsAvailable(AdminApi.supportsFeeReceipts());
     AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
     AdminUI.renderStartTripArchiveCount(activeTotal);
     if (attribution) {
@@ -4227,6 +4553,15 @@ const AdminApp = (() => {
     AdminStore.set({ orders, orderProducts: [...known.values()] });
   };
 
+  /** The RPC returns `receipt`; the order select embeds `order_fee_receipts`. */
+  const normalizeFeeRow = (fee) => {
+    const receipt = fee?.receipt
+      ?? (Array.isArray(fee?.order_fee_receipts) ? fee.order_fee_receipts[0] : null);
+    const next = { ...fee, order_fee_receipts: receipt ? [receipt] : [] };
+    delete next.receipt;
+    return next;
+  };
+
   /** Reflects a fee edit in the loaded page. Fees do not touch product names. */
   const applyFeesLocally = (orderId, result) => {
     const orders = AdminStore.get().orders.map((order) => (
@@ -4236,10 +4571,27 @@ const AdminApp = (() => {
           total_amount: result?.total_amount ?? order.total_amount,
           dp_amount: result?.dp_amount ?? order.dp_amount,
           remaining_amount: result?.remaining_amount ?? order.remaining_amount,
-          order_fees: Array.isArray(result?.fees) ? result.fees : order.order_fees,
+          order_fees: Array.isArray(result?.fees)
+            ? result.fees.map(normalizeFeeRow)
+            : order.order_fees,
         }
         : order
     ));
+    ordersRevision += 1;
+    AdminStore.set({ orders });
+  };
+
+  /** Reflects one receipt upload/removal without rebuilding the whole page. */
+  const applyFeeReceiptLocally = (orderId, feeId, receipt) => {
+    const orders = AdminStore.get().orders.map((order) => {
+      if (order.id !== orderId) return order;
+      const fees = (Array.isArray(order.order_fees) ? order.order_fees : []).map((fee) => (
+        String(fee.id) === String(feeId)
+          ? normalizeFeeRow({ ...fee, order_fee_receipts: receipt ? [receipt] : [], receipt: null })
+          : fee
+      ));
+      return { ...order, order_fees: fees };
+    });
     ordersRevision += 1;
     AdminStore.set({ orders });
   };
@@ -5805,14 +6157,23 @@ const AdminApp = (() => {
   const openFeesEditor = (order) => {
     feesRequest.orderId = order.id;
     feesRequest.order = order;
-    feesRequest.lines = (Array.isArray(order.order_fees) ? order.order_fees : []).map((fee) => ({
-      label: String(fee.label ?? ''),
-      amount: String(fee.amount ?? ''),
-    }));
+    feesRequest.removed = [];
+    feesRequest.lines = (Array.isArray(order.order_fees) ? order.order_fees : []).map((fee) => {
+      const receipt = Array.isArray(fee.order_fee_receipts)
+        ? fee.order_fee_receipts[0]
+        : (fee.receipt ?? null);
+      return {
+        id: String(fee.id ?? ''),
+        label: String(fee.label ?? ''),
+        amount: String(fee.amount ?? ''),
+        receipt: receipt ?? null,
+      };
+    });
     if (!AdminUI.openOrderFeesDialog(order, feesRequest.lines)) {
       feesRequest.orderId = '';
       feesRequest.order = null;
       feesRequest.lines = [];
+      feesRequest.removed = [];
     }
   };
 
@@ -5821,7 +6182,7 @@ const AdminApp = (() => {
     const orderId = feesRequest.orderId;
     if (!orderId) return;
 
-    const rawLines = AdminUI.orderFeesValues();
+    const rawLines = AdminUI.orderFeesValues(feesRequest.lines);
     if (rawLines.length > 20) {
       AdminUI.showOrderFeesError('Maksimal 20 biaya tambahan per pesanan.');
       return;
@@ -5844,23 +6205,66 @@ const AdminApp = (() => {
         AdminUI.showOrderFeesError('Nominal biaya harus antara Rp 1 dan Rp 50.000.000.');
         return;
       }
-      fees.push({ label, amount });
+      fees.push({ id: line.id || null, label, amount });
     }
 
     AdminUI.showOrderFeesError('');
     AdminUI.setOrderFeesBusy(true);
     try {
       const result = await AdminApi.setOrderFees(orderId, fees);
-      if (result?.changed === false) {
+      applyFeesLocally(orderId, result);
+
+      const savedFees = Array.isArray(result?.fees) ? result.fees : [];
+      const receiptErrors = [];
+
+      for (let index = 0; index < rawLines.length; index += 1) {
+        const line = rawLines[index];
+        const saved = line.id
+          ? savedFees.find((fee) => String(fee.id) === String(line.id))
+          : savedFees[index];
+        const feeId = String(saved?.id ?? line.id ?? '');
+        if (!feeId) continue;
+
+        const oldReceipt = line.receipt && typeof line.receipt === 'object' ? line.receipt : null;
+
+        try {
+          if (line.file) {
+            const uploaded = await AdminApi.uploadFeeReceipt(orderId, feeId, line.file);
+            const savedReceipt = await AdminApi.setOrderFeeReceipt(orderId, feeId, uploaded);
+            if (savedReceipt?.receipt) applyFeeReceiptLocally(orderId, feeId, savedReceipt.receipt);
+            if (oldReceipt?.object_path && oldReceipt.object_path !== uploaded.objectPath) {
+              await AdminApi.removeFeeReceiptObject(oldReceipt.object_path);
+            }
+          } else if (line.removeReceipt && oldReceipt) {
+            const cleared = await AdminApi.clearOrderFeeReceipt(orderId, feeId);
+            applyFeeReceiptLocally(orderId, feeId, null);
+            if (cleared?.object_path) await AdminApi.removeFeeReceiptObject(cleared.object_path);
+          }
+        } catch (error) {
+          console.error('[Admin] fee receipt failed', error);
+          receiptErrors.push(`${line.label || 'Biaya'}: ${mapDbError(error)}`);
+        }
+      }
+
+      // A removed fee row takes its receipt with it. The FK cascade removed the
+      // metadata; this is the Storage cleanup the database cannot do.
+      for (const objectPath of feesRequest.removed) {
+        await AdminApi.removeFeeReceiptObject(objectPath);
+      }
+
+      if (receiptErrors.length > 0) {
+        AdminUI.showToast(`Biaya tersimpan, tetapi bukti gagal diunggah. ${receiptErrors[0]}`, 'error');
+      } else if (result?.changed === false && rawLines.every((line) => !line.file && !line.removeReceipt)) {
         AdminUI.showToast('Biaya tambahan tidak berubah.', 'info');
       } else {
-        applyFeesLocally(orderId, result);
         AdminUI.showToast('Biaya tambahan diperbarui.', 'success');
       }
+
       AdminUI.closeOrderFeesDialog();
       feesRequest.orderId = '';
       feesRequest.order = null;
       feesRequest.lines = [];
+      feesRequest.removed = [];
     } catch (error) {
       console.error('[Admin] setOrderFees failed', error);
       AdminUI.showOrderFeesError(mapDbError(error));
@@ -6238,9 +6642,10 @@ const AdminApp = (() => {
       feesRequest.orderId = '';
       feesRequest.order = null;
       feesRequest.lines = [];
+      feesRequest.removed = [];
     });
     els.orderFeesAdd?.addEventListener('click', () => {
-      feesRequest.lines = AdminUI.orderFeesValues();
+      feesRequest.lines = AdminUI.orderFeesValues(feesRequest.lines);
       if (feesRequest.lines.length >= 20) {
         AdminUI.showOrderFeesError('Maksimal 20 biaya tambahan per pesanan.');
         return;
@@ -6251,15 +6656,77 @@ const AdminApp = (() => {
       AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
     });
     els.orderFeesList?.addEventListener('input', () => {
-      feesRequest.lines = AdminUI.orderFeesValues();
+      feesRequest.lines = AdminUI.orderFeesValues(feesRequest.lines);
       AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
     });
-    els.orderFeesList?.addEventListener('click', (event) => {
+    els.orderFeesList?.addEventListener('click', async (event) => {
+      const view = event.target.closest('[data-fee-receipt-view]');
+      if (view) {
+        event.preventDefault();
+        const row = view.closest('[data-fee-row]');
+        const feeId = String(row?.dataset.feeId ?? '');
+        const line = feesRequest.lines.find((item) => String(item.id) === feeId);
+        const url = feeReceiptUrl({ receipt: line?.receipt });
+        if (!url) {
+          AdminUI.showOrderFeesError('Tautan bukti kedaluwarsa. Klik Perbarui.');
+          return;
+        }
+        window.open(url, '_blank', 'noopener');
+        return;
+      }
+
+      const refresh = event.target.closest('[data-fee-receipt-refresh]');
+      if (refresh) {
+        event.preventDefault();
+        const row = refresh.closest('[data-fee-row]');
+        const feeId = String(row?.dataset.feeId ?? '');
+        const line = feesRequest.lines.find((item) => String(item.id) === feeId);
+        const receipt = line?.receipt;
+        if (!feeId || !receipt?.object_path || !feesRequest.orderId) return;
+        try {
+          const ttl = AdminApi.RECEIPT_URL_TTL_SECONDS;
+          const url = await AdminApi.signFeeReceipt(receipt.object_path, ttl);
+          if (!url) throw new Error('Tautan bukti tidak terbentuk.');
+          const saved = await AdminApi.setOrderFeeReceipt(feesRequest.orderId, feeId, {
+            objectPath: receipt.object_path,
+            mimeType: receipt.mime_type,
+            byteSize: receipt.byte_size,
+            signedUrl: url,
+            expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
+          });
+          if (saved?.receipt) {
+            line.receipt = saved.receipt;
+            applyFeeReceiptLocally(feesRequest.orderId, feeId, saved.receipt);
+            const viewButton = row?.querySelector('[data-fee-receipt-view]');
+            if (viewButton) {
+              viewButton.disabled = false;
+              viewButton.title = '';
+            }
+            const label = refresh.textContent;
+            refresh.textContent = 'Diperbarui';
+            refresh.disabled = true;
+            setTimeout(() => {
+              refresh.textContent = label;
+              refresh.disabled = false;
+            }, 2000);
+          }
+        } catch (error) {
+          console.error('[Admin] refresh fee receipt failed', error);
+          AdminUI.showOrderFeesError(mapDbError(error));
+        }
+        return;
+      }
+
       const remove = event.target.closest('[data-remove-fee]');
       if (!remove) return;
       const index = Number(remove.closest('[data-fee-row]')?.dataset.feeRow);
-      feesRequest.lines = AdminUI.orderFeesValues();
-      if (Number.isInteger(index) && index >= 0) feesRequest.lines.splice(index, 1);
+      feesRequest.lines = AdminUI.orderFeesValues(feesRequest.lines);
+      if (Number.isInteger(index) && index >= 0) {
+        const removedLine = feesRequest.lines[index];
+        const objectPath = removedLine?.receipt?.object_path;
+        if (objectPath) feesRequest.removed.push(objectPath);
+        feesRequest.lines.splice(index, 1);
+      }
       AdminUI.renderOrderFeesLines(feesRequest.lines);
       AdminUI.renderOrderFeesTotals(feesRequest.order, feesRequest.lines);
     });
