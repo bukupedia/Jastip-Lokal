@@ -7,6 +7,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [0.26.3] — 2026-12-14
+
+### Fixed
+
+- **An expired receipt's `Lihat` button stays disabled.** Opening the fee
+  dialog calls `setOrderFeesBusy(false)`, which re-enabled every control in the
+  list and overrode the expired state. The button now carries a `data-blocked`
+  flag that the busy toggle respects.
+
 ## [0.26.2] — 2026-12-14
 
 ### Fixed

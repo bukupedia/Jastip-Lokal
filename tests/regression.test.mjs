@@ -3063,6 +3063,8 @@ check('the admin panel ships receipt controls and the receipt-aware message', ()
   assert.match(adminSrc, /rincian_biaya/, 'the message fills the fee breakdown token');
   assert.match(adminSrc, /data-fee-receipt-view/);
   assert.match(adminSrc, /data-fee-receipt-refresh/, 'a stored signed URL can be refreshed');
+  assert.match(adminSrc, /view\.dataset\.blocked = liveUrl \? '' : '1'/, 'an expired Lihat stays blocked');
+  assert.match(adminSrc, /control\.disabled = busy \|\| control\.dataset\.blocked === '1'/, 'the busy toggle must not re-enable a blocked receipt control');
   assert.match(adminSrc, /signFeeReceipt/);
   assert.match(adminSrc, /RECEIPT_MAX_BYTES = 5 \* 1024 \* 1024/);
   assert.match(adminSrc, /RECEIPT_MIME = Object\.freeze\(\[/);

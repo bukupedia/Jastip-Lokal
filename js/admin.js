@@ -3242,7 +3242,7 @@ const AdminUI = (() => {
     if (els.orderFeesCancel) els.orderFeesCancel.disabled = busy;
     if (els.orderFeesAdd) els.orderFeesAdd.disabled = busy;
     els.orderFeesList?.querySelectorAll('input, button').forEach((control) => {
-      control.disabled = busy;
+      control.disabled = busy || control.dataset.blocked === '1';
     });
     els.orderFeesSpinner?.classList.toggle('hidden', !busy);
     if (els.orderFeesSaveLabel) {
@@ -3298,6 +3298,7 @@ const AdminUI = (() => {
       view.dataset.feeReceiptView = '';
       view.textContent = 'Lihat';
       const liveUrl = feeReceiptUrl({ receipt });
+      view.dataset.blocked = liveUrl ? '' : '1';
       view.disabled = !liveUrl;
       view.title = liveUrl ? '' : 'Tautan kedaluwarsa — klik Perbarui.';
 
@@ -6722,6 +6723,7 @@ const AdminApp = (() => {
             applyFeeReceiptLocally(feesRequest.orderId, feeId, saved.receipt);
             const viewButton = row?.querySelector('[data-fee-receipt-view]');
             if (viewButton) {
+              viewButton.dataset.blocked = '';
               viewButton.disabled = false;
               viewButton.title = '';
             }
