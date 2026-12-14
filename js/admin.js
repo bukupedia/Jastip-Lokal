@@ -2456,7 +2456,6 @@ const AdminUI = (() => {
     }
     showProductError('');
     showOrdersError('');
-    showLoginError('');
     selectTab('trip');
   };
 
@@ -4705,6 +4704,7 @@ const AdminApp = (() => {
     ordersRevision = 0;
     AdminStore.reset();
     AdminUI.clearSensitive();
+    AdminUI.showLoginError('');
     AdminUI.showPhase('auth');
     AdminUI.showToast('Kamu sudah keluar dari panel.', 'info');
   };

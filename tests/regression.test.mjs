@@ -2129,6 +2129,9 @@ check('sign-out wipes bank PII and the render stamps', () => {
   assert.match(clear, /categoryList\.dataset\.stamp = ''/);
   assert.match(clear, /courierList\.dataset\.stamp = ''/);
   assert.match(clear, /templatesList\.dataset\.stamp = ''/);
+  assert.doesNotMatch(clear, /showLoginError/, 'a rejected non-admin must keep its explanation');
+  const logout = blockAt(adminSrc, 'const handleLogout = async () => {');
+  assert.match(logout, /showLoginError\(''\)/, 'an explicit sign-out clears the old login error');
 });
 
 section('terms and checkout consent');
