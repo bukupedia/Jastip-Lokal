@@ -794,6 +794,11 @@ check('a receipt link is only offered while it is live and http(s)', () => {
     feeReceiptUrl({ order_fee_receipts: [{ signed_url: 'https://example.com/b.pdf', signed_url_expires_at: future }] }),
     'https://example.com/b.pdf'
   );
+  // PostgREST embeds a one-to-one receipt as an object, not a one-element array.
+  assert.equal(
+    feeReceiptUrl({ order_fee_receipts: { signed_url: 'https://example.com/c.pdf', signed_url_expires_at: future } }),
+    'https://example.com/c.pdf'
+  );
   assert.equal(feeReceiptUrl({}), '');
 });
 
@@ -1197,6 +1202,8 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
   assert.match(adminSrc, /feesColumns = chosen\.withFees/, 'the fee shape is remembered');
   assert.match(adminSrc, /feeReceiptColumns = chosen\.withReceipts/, 'the receipt shape is remembered');
+  assert.match(adminSrc, /order_fee_receipts: receipt \? \[receipt\] : \[\]/, 'the one-to-one embed is normalised to an array');
+  assert.match(adminSrc, /\.map\(normalizeOrderFees\)/, 'the order page normalises receipt embeds on read');
   assert.match(adminSrc, /attribution: tripAttribution !== false/);
 });
 
