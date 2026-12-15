@@ -1148,7 +1148,7 @@ const CUSTOM_MESSAGE_OPTION = Object.freeze({ id: CUSTOM_MESSAGE_ID, label: 'Pes
 const ORDER_MESSAGE_TEMPLATE_IDS = Object.freeze({
   PENDING_DP: Object.freeze(['payment_reminder']),
   DP_PAID: Object.freeze([]),
-  PURCHASED: Object.freeze(['remaining_balance']),
+  PURCHASED: Object.freeze(['purchased', 'remaining_balance']),
   DISIAPKAN: Object.freeze(['remaining_balance']),
   SHIPPED: Object.freeze(['remaining_balance']),
   COMPLETED: Object.freeze(['remaining_balance']),

@@ -23,7 +23,8 @@ Versions track the build phases: the minor number moves when a phase lands, and
   customer PII.
 - **`Barang sudah dibeli` message points at the receipt page.** The default
   `purchased` template now carries `{{link_cek}}`, so the buyer can open the
-  lookup page and see the uploaded receipts.
+  lookup page and see the uploaded receipts. The template is now offered in the
+  row's `Pesan lain…` menu while the order is `Barang Dibeli`.
 - **Produk filters and sort (0.28.0).** The Produk tab now filters on the server
   by category and stock (`Tersedia` / `Habis`) and searches the product name or
   store, with a debounced input. Sort choices cover newest/oldest, remaining quota,
