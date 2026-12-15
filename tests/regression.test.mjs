@@ -1821,6 +1821,9 @@ check('manual couriers are explained at checkout and need no fake receipt', () =
   assert.match(appSrc, /els\.coCourierHint\.textContent = hint/);
   assert.match(appSrc, /UI\.renderCourierHint\(\)/, 'a change repaints the hint');
   assert.match(appSrc, /renderCourierHint\(\);/, 'fillCouriers() paints it after selecting');
+  const resetCheckout = appSrc.match(/const resetCheckoutForm = \(\) => \{[\s\S]*?\n  \};/)?.[0] ?? '';
+  assert.match(resetCheckout, /renderCourierHint\(\)/,
+    'resetting the form must clear a stale hint');
 
   assert.ok(new JSDOM(adminHtml).window.document.getElementById('tracking-manual-hint'));
   assert.match(adminSrc, /const manualLabel = manualCourierTrackingLabel\(order\?\.courier\)/);
