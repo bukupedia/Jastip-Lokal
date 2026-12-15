@@ -928,10 +928,10 @@ const AdminApi = (() => {
   const uploadReceiptObject = async (orderId, folder, file) => {
     if (!file) throw new Error('Berkas bukti tidak ditemukan.');
     if (!RECEIPT_MIME.includes(file.type)) {
-      throw new Error('Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.');
+      throw new Error('Tipe berkas harus JPEG, PNG, WebP, atau PDF.');
     }
     if (file.size < 1 || file.size > RECEIPT_MAX_BYTES) {
-      throw new Error('Ukuran berkas bukti maksimal 5 MB.');
+      throw new Error('Ukuran berkas maksimal 5 MB.');
     }
 
     const client = getClient();
@@ -3825,7 +3825,7 @@ const AdminUI = (() => {
     sheet.append(invoiceEl(
       'p',
       'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
-      'Dokumen ini dibuat dari data pesanan di panel admin Jastip Lokal.'
+      'Dokumen ini dibuat dari data pesanan di panel admin.'
     ));
     return sheet;
   };
@@ -4328,15 +4328,15 @@ const AdminApp = (() => {
       return 'Berkas bukti tidak ditemukan. Unggah ulang bukti.';
     }
     if (/payload too large|maximum allowed size|exceeded.*size/i.test(message)) {
-      return 'Ukuran berkas bukti maksimal 5 MB.';
+      return 'Ukuran berkas maksimal 5 MB.';
     }
     if (/mime type|content type/i.test(message)) {
-      return 'Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.';
+      return 'Tipe berkas harus JPEG, PNG, WebP, atau PDF.';
     }
     if (code === '23503') {
       return 'Produk sudah dipakai di pesanan sehingga tidak bisa dihapus. Set kuotanya ke 0 atau biarkan diarsipkan agar tidak tampil di toko.';
     }
-    if (code === '23505') return 'Nama itu sudah ada. Pakai nama lain.';
+    if (code === '23505') return 'Nama sudah ada. Gunakan nama lain.';
     if (code === '23514') return 'Data ditolak aturan database. Periksa kembali isian (harga/kuota tidak boleh negatif).';
     if (code === '42501' || /permission denied|row-level security/i.test(message)) {
       return 'Akses ditolak. Sesi admin mungkin sudah berakhir — masuk ulang.';
@@ -4352,13 +4352,13 @@ const AdminApp = (() => {
     if (error?.hint === 'BANK_LIMIT_REACHED') return 'Maksimal 5 rekening bank. Hapus salah satu dulu.';
     if (error?.hint === 'BANK_ACTIVE') return 'Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.';
     if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
-    if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir itu tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
+    if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
     if (error?.hint === 'ORDER_FINAL') return 'Pesanan yang sudah selesai atau dibatalkan tidak bisa diubah.';
     if (error?.hint === 'SCHEME_LOCKED') return 'Metode pembayaran terkunci setelah pembayaran pertama.';
     if (error?.hint === 'TRIP_ARCHIVED') return 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.';
     if (error?.hint === 'ORDER_LOCKED') return 'Pesanan yang sudah dikirim tidak bisa diubah produknya.';
     if (error?.hint === 'TOTAL_BELOW_DEPOSIT') return 'Total baru lebih kecil dari DP yang sudah dibayar.';
-    if (error?.hint === 'PRODUCT_OTHER_TRIP') return 'Produk itu bukan bagian dari trip pesanan ini.';
+    if (error?.hint === 'PRODUCT_OTHER_TRIP') return 'Produk bukan bagian dari trip pesanan ini.';
     if (error?.hint === 'PRODUCT_NOT_FOUND') return 'Produk tidak ditemukan atau sudah diarsipkan.';
     if (error?.hint === 'OUT_OF_STOCK') return message || 'Stok produk tidak mencukupi.';
     if (error?.hint === 'ORDER_NOT_FOUND') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
@@ -5269,7 +5269,7 @@ const AdminApp = (() => {
     } catch (error) {
       console.error('[Admin] saveDefaultCourier failed', error);
       AdminUI.showCourierDefaultError(error?.code === '23503'
-        ? 'Kurir itu belum ada di tabel kurir. Tambahkan dulu di tab Kurir, lalu pilih lagi.'
+        ? 'Kurir belum ada di tabel kurir. Tambahkan dulu di tab Kurir, lalu pilih lagi.'
         : mapDbError(error));
       AdminUI.renderCourierDefaultOptions();
     } finally {
@@ -5814,7 +5814,7 @@ const AdminApp = (() => {
     if (status === 'SHIPPED' && !tracking) {
       const order = AdminStore.get().orders.find((item) => item.id === orderId);
       if (!AdminApi.supportsTracking()) {
-        AdminUI.showToast('Fitur resi belum ada. Jalankan migration 0.15.0 dulu.', 'error');
+        AdminUI.showToast('Fitur resi belum tersedia. Jalankan migration 0.15.0 dulu.', 'error');
         return false;
       }
       trackingRequest.orderId = orderId;
