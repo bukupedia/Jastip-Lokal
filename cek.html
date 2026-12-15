@@ -196,6 +196,11 @@
             <ul id="result-fees-list" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
           </div>
 
+          <div id="result-purchases" class="hidden">
+            <h3 class="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">Bukti belanja</h3>
+            <ul id="result-purchases-list" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
+          </div>
+
           <div class="grid grid-cols-2 gap-2">
             <button id="result-print" type="button" class="btn-ghost">
               <i class="fa-solid fa-print text-xs" aria-hidden="true"></i>
@@ -240,6 +245,16 @@
           <span data-fee-amount class="block text-xs font-bold text-slate-500"></span>
           <a data-fee-receipt class="mt-0.5 hidden text-[11px] font-semibold text-brand-700 hover:underline" target="_blank" rel="noopener noreferrer">Lihat bukti</a>
           <span data-fee-receipt-expired class="mt-0.5 hidden text-[11px] font-medium text-amber-700">Bukti kedaluwarsa</span>
+        </span>
+      </li>
+    </template>
+
+    <template id="tpl-purchase">
+      <li class="flex items-center justify-between gap-3 py-2">
+        <span data-purchase-label class="min-w-0 font-medium text-slate-800"></span>
+        <span class="shrink-0 text-right">
+          <a data-purchase-link class="hidden text-[11px] font-semibold text-brand-700 hover:underline" target="_blank" rel="noopener noreferrer">Lihat bukti</a>
+          <span data-purchase-expired class="hidden text-[11px] font-medium text-amber-700">Bukti kedaluwarsa</span>
         </span>
       </li>
     </template>

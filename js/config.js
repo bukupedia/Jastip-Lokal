@@ -1,7 +1,9 @@
 /* ============================================================================
  * js/config.js — configuration + shared, side-effect-free helpers
  * Loaded before js/app.js. Exposes globals: CONFIG, CATEGORIES, COURIERS,
- * COURIER_DEFAULT,
+ * COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY,
+ * MANUAL_COURIER_HINTS, MANUAL_COURIER_TRACKING,
+ * isManualCourier, courierHint, manualCourierTrackingLabel,
  * isConfigReady, escapeHTML, formatRupiah, formatDurationId, formatDateTimeId,
  * formatRelativeDays, formatCountdown, formatTripCountdown, zonedDayIndex,
  * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
@@ -66,6 +68,21 @@ const CATEGORIES = Object.freeze([
  * list, and this array is only what an un-migrated project renders. Kept
  * alphabetical.
  */
+const COURIER_MANUAL_PICKUP = 'Tanpa kurir (Ambil sendiri)';
+const COURIER_MANUAL_DELIVERY = 'Tanpa kurir (Diantar langsung)';
+
+/** Buyer-facing helper under the checkout courier select. */
+const MANUAL_COURIER_HINTS = Object.freeze({
+  [COURIER_MANUAL_PICKUP]: 'Ambil sendiri: koordinasi waktu dan lokasi dengan admin lewat WhatsApp. Ongkos kirim tidak ada.',
+  [COURIER_MANUAL_DELIVERY]: 'Diantar langsung: admin mengantar ke alamat yang sudah dikenal. Ongkos kirim, jika ada, disepakati lewat WhatsApp.',
+});
+
+/** What the tracking dialog pre-fills so "Dikirim" needs no courier receipt. */
+const MANUAL_COURIER_TRACKING = Object.freeze({
+  [COURIER_MANUAL_PICKUP]: 'Ambil sendiri',
+  [COURIER_MANUAL_DELIVERY]: 'Diantar langsung',
+});
+
 const COURIERS = Object.freeze([
   { value: 'GoSend', label: 'GoSend' },
   { value: 'Grab Express', label: 'Grab Express' },
@@ -73,10 +90,16 @@ const COURIERS = Object.freeze([
   { value: 'JNE', label: 'JNE' },
   { value: 'Lalamove', label: 'Lalamove' },
   { value: 'Paxel', label: 'Paxel' },
+  { value: COURIER_MANUAL_PICKUP, label: COURIER_MANUAL_PICKUP },
+  { value: COURIER_MANUAL_DELIVERY, label: COURIER_MANUAL_DELIVERY },
 ]);
 
 /** Checkout starts here; buyers can still pick any of the above. */
 const COURIER_DEFAULT = 'GoSend';
+
+const isManualCourier = (value) => Boolean(MANUAL_COURIER_HINTS[String(value ?? '')]);
+const courierHint = (value) => MANUAL_COURIER_HINTS[String(value ?? '')] ?? '';
+const manualCourierTrackingLabel = (value) => MANUAL_COURIER_TRACKING[String(value ?? '')] ?? '';
 
 /**
  * Buyers get exactly two payment options. These values must match
@@ -966,7 +989,7 @@ function statusHint(status, scheme) {
         ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan.'
         : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan, sisa pelunasan dibayar setelah barang tiba.';
     case 'PURCHASED':
-      return 'Barang sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.';
+      return 'Barang sudah dibeli. Cek pesanan dan bukti belanja di halaman cek pesanan. Kami kabari lagi saat paket mulai disiapkan.';
     case 'DISIAPKAN':
       return 'Pesanan sedang kami siapkan untuk diserahkan ke kurir.';
     case 'SHIPPED':
@@ -1071,7 +1094,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'purchased',
     label: 'Barang sudah dibeli',
     statuses: ['PURCHASED'],
-    body: 'Halo {{nama}}, barang untuk pesanan {{kode}} sudah dibeli. Kami kabari lagi saat paket mulai disiapkan.',
+    body: 'Halo {{nama}}, barang untuk pesanan {{kode}} sudah dibeli. Cek pesanan dan bukti belanja di {{link_cek}}. Kami kabari lagi saat paket mulai disiapkan.',
   },
   {
     id: 'preparing',
@@ -1263,9 +1286,14 @@ function messageTemplateApplies(template, order) {
       // Otherwise it renders "Nomor resi: —. Lacak paketnya di —."
       return !cancelled && Boolean(tracking);
     case 'fees_info':
-      // Informational, so it stays available on a cancelled order too. It only
-      // has something to say when the order actually carries fees.
-      return hasAdditionalFees(order);
+      // A fee recap only has a purpose while the order is live or still owes
+      // money. A cancelled order owes nothing, and a finished order is a closed
+      // record once its balance is zero — the invoice on cek.html still shows
+      // the fees and receipts in both cases.
+      if (!hasAdditionalFees(order)) return false;
+      if (status === 'CANCELLED') return false;
+      if (status === 'COMPLETED') return hasOutstandingBalance(order);
+      return true;
     default:
       return true;
   }

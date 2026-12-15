@@ -7,6 +7,47 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions track the build phases: the minor number moves when a phase lands, and
 `0.x` means the site is not yet deployed against a production Supabase project.
 
+## [Unreleased]
+
+### Added
+
+- **Purchase receipts (`bukti/struk belanja`) on `Barang Dibeli`.**
+  `0.27.0-order-purchase-receipts.sql` adds `order_purchase_receipts` (max 10
+  per order) and the `admin_add_order_purchase_receipt()`,
+  `admin_refresh_order_purchase_receipt()` and
+  `admin_clear_order_purchase_receipt()` RPCs. Files go to the same private
+  `order-receipts` bucket under `orders/<id>/purchases/`; only the metadata and a
+  signed URL are stored. The admin panel adds a **Bukti belanja** dialog from
+  `Barang Dibeli` onward with upload, view, refresh and remove. `cek.html` shows
+  the live links (or "Bukti kedaluwarsa") and `lookup_order()` still returns no
+  customer PII.
+- **`Barang sudah dibeli` message points at the receipt page.** The default
+  `purchased` template now carries `{{link_cek}}`, so the buyer can open the
+  lookup page and see the uploaded receipts.
+- **Produk filters and sort (0.28.0).** The Produk tab now filters on the server
+  by category and stock (`Tersedia` / `Habis`) and searches the product name or
+  store, with a debounced input. Sort choices cover newest/oldest, remaining quota,
+  price and jastip fee, each ending with an `id` tiebreak so paging is stable.
+  A stale response is discarded when the query changes mid-flight, and an empty
+  filtered page says "Tidak ada produk yang cocok dengan filter." instead of
+  claiming the catalogue is empty.
+- **Manual courier options (0.29.0).** `Tanpa kurir (Ambil sendiri)` and
+  `Tanpa kurir (Diantar langsung)` are ordinary `couriers` rows, added by
+  `0.29.0-manual-couriers.sql` and by `schema.sql` (guarded so a full
+  ten-courier list is skipped, not fatal). Checkout explains the selected option
+  under the menu, and the admin tracking dialog pre-fills "Ambil sendiri" /
+  "Diantar langsung" in the resi field so the `SHIPPED` guard passes without a
+  fake tracking number. The migration appends a "6. Kurir tanpa kurir" section
+  to `terms_text` only when the text is non-blank and does not already mention
+  the pickup option; cleared terms stay cleared.
+
+### Changed
+
+- **`Info biaya tambahan` follows the order's remaining work.** The template is
+  no longer offered on `Dibatalkan`, and on `Selesai` it only appears while a
+  balance is still owed. A finished, fully paid order has nothing left to
+  remind the buyer about.
+
 ## [0.26.4] — 2026-12-14
 
 ### Fixed

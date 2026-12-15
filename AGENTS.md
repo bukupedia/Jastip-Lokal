@@ -316,6 +316,60 @@ when the RPC has answered before. `setMigrationNote()` clones the warning from
 `tpl-trips-note` only on a confirmed miss and clears the `<p>` otherwise, so a
 supported database never carries the warning text in the DOM.
 
+### Produk filters and sort (0.28.0)
+
+The Produk tab filters and sorts **on the server**, so the controls describe the
+whole catalogue rather than the 25 rows on screen. `fetchProducts()` composes an `or()` over
+`name.ilike` and `store_location.ilike` (through `sanitizeFilterTerm()`, which
+strips the commas and wildcards PostgREST's `or()` mini-language would
+misread), `eq('category', …)`, `gt('quota_available', 0)` for `Tersedia` and
+`eq('quota_available', 0)` for `Habis`. `PRODUCT_SORTS` maps each choice to `[column, ascending]` pairs and
+always ends with `['id', true]`, because equal prices or quotas would otherwise
+page non-deterministically.
+
+The query lives in `AdminStore.productsQuery` (`search`, `category`,
+`availability`, `sort`) and is mirrored into the controls by
+`renderProductQuery()`. A filter change resets `productsPage` to 1 and re-reads;
+the search input is debounced 300 ms. `productsRequestId` discards a response
+that arrives after the query moved, so a slow page cannot paint over a newer
+one. `productsTotal` is the server count for the filtered tab, which is what the
+Prev/Next bounds and "Halaman N dari M" use. The Aktif/Arsip badges remain
+global counts (`countProducts()`), not filtered ones.
+
+An empty filtered page says "Tidak ada produk yang cocok dengan filter."; the
+"Belum ada produk" copy is reserved for a genuinely empty tab. The filter menus
+are rebuilt by `renderProductFilterOptions()` after a category rename/add, so the
+select never offers a category the catalogue no longer has.
+
+### Manual couriers (0.29.0)
+
+`Tanpa kurir (Ambil sendiri)` and `Tanpa kurir (Diantar langsung)` are ordinary
+rows in `public.couriers`, so the checkout menu, the Kurir tab, the order filter
+and the message templates need no new column. `0.29.0-manual-couriers.sql`
+inserts them, skipping either one when the list is already at the ten-courier
+limit; `schema.sql` seeds them too, with the same guard, so a re-run on a full
+list does not hit `COURIER_LIMIT_REACHED`. The names are 29 and 33 characters,
+inside `couriers_name_len_chk` (1–40) and `submit_jastip_order()`'s 2–60 check.
+
+`config.js` is the single source for the behaviour:
+`COURIER_MANUAL_PICKUP`, `COURIER_MANUAL_DELIVERY`, `isManualCourier()`,
+`courierHint()` and `manualCourierTrackingLabel()`. Checkout shows
+`#co-courier-hint` under the select with the matching sentence, repainted on
+every change and after `fillCouriers()`. The hint is display only; the stored
+value stays the exact courier name.
+
+`apply_order_status()` still refuses `SHIPPED` without a tracking number or URL.
+For these two couriers the admin tracking dialog pre-fills `Ambil sendiri` /
+`Diantar langsung` into the resi field and shows `#tracking-manual-hint`
+explaining why. That keeps the server invariant without inventing a fake
+expedition receipt; the admin can still replace the text with a note.
+
+The buyer-facing rules live in `terms_text` under "6. Kurir tanpa kurir". The
+migration appends that section only when the text is non-blank and does not
+already contain `Tanpa kurir (Ambil sendiri)`, and skips an append that would
+exceed 5000 characters. A blank `terms_text` is the admin's "no terms" choice
+and is never resurrected. `schema.sql` carries the same section in its seed.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
@@ -777,6 +831,57 @@ the link. `Hapus` cleared the metadata and left zero Storage objects. `user01`
 saw "Akun ini tidak terdaftar sebagai admin." and the fee/receipt RPCs answered
 `42501`; cancelling the test order restored its quota.
 
+### RPC: purchase receipts (`bukti/struk belanja`) (0.27.0)
+
+`public.order_purchase_receipts` holds up to 10 receipts per order (`order_id`
+FK `on delete cascade`). Files live in the same private `order-receipts` bucket
+under `orders/<order_id>/purchases/`; the row stores the path, MIME, size and a
+signed URL. RLS is enabled with one `select` policy for `is_admin()`; no client
+role holds `insert`/`update`/`delete`, and `anon` has no grant.
+
+| RPC | Purpose |
+|-----|---------|
+| `admin_add_order_purchase_receipt(order_id, path, mime, size, url, expires_at)` | validates the path (`orders/<id>/purchases/%`), MIME, 5 MB cap and live URL; refuses a cancelled order (`ORDER_CANCELLED`) and the 11th receipt (`RECEIPT_LIMIT_REACHED`); writes a `PURCHASE_RECEIPT` audit row |
+| `admin_refresh_order_purchase_receipt(order_id, receipt_id, url, expires_at)` | re-signs the URL without touching the object |
+| `admin_clear_order_purchase_receipt(order_id, receipt_id)` | deletes the metadata and returns `{ object_path }` for Storage cleanup |
+
+Receipts are optional and never move stock, so adding one is allowed on any
+non-cancelled order (including `COMPLETED`); the panel only offers the button
+from `PURCHASED` onward. `lookup_order()` returns `purchase_receipts` with
+`{ id, mime_type, url, expires_at, expired }` only after code + phone match and
+only while the URL is live. Still no customer PII.
+
+The panel probes `admin_add_order_purchase_receipt` with a sentinel id and hides
+the **Bukti belanja** button (with a 0.27.0 note) when it is missing. The dialog
+uploads immediately on file selection, keeps at most 10, and reuses
+`uploadReceiptObject()`/`feeReceiptUrl()`; `Hapus` is a two-step inline confirm.
+`cek.html` renders the same live/expired rule as fee receipts. The default
+`purchased` message now carries `{{link_cek}}`, so the buyer reaches the
+receipts through the lookup page rather than a short-lived direct link.
+
+Apply `0.27.0-order-purchase-receipts.sql` before the frontend. A frontend-first
+deploy is safe: the probe hides the button and shows the note, and the
+storefront/lookup keep working because a pre-0.27 `lookup_order()` simply has no
+`purchase_receipts` key.
+
+Verified on PGlite with the real files: `schema.sql` twice, an anon order, ten
+receipts, an 11th refused, a path outside the order refused, refresh, clear with
+the object path, audit rows, `anon` refused on the table, `lookup_order()`
+returning nine live links and no PII, a cancelled order refused, and the 0.27.0
+migration re-run twice. Staging has **not** applied 0.27.0 yet (the RPC answers
+`PGRST202`), so the panel shows its note until the SQL runs.
+
+0.28.0 is frontend-only: the product filters and sort ride on columns that have
+existed since 0.21.0, so there is no SQL to apply.
+
+0.29.0 is the manual couriers. A frontend-first deploy is safe: `COURIERS` in
+`config.js` already carries both options, so an empty `couriers` table offers
+them immediately, and a non-empty table simply keeps its old list until the
+migration inserts them. The tracking prefill is client-side and works either
+way. Apply `0.29.0-manual-couriers.sql` before the frontend if you want the
+options on a catalogue that already has custom couriers and the terms section
+appended.
+
 ### RPC: stale-order expiry (`release_expired_orders`)
 
 Quota is deducted when an order is *created*, so abandoned `PENDING_DP` carts
@@ -902,7 +1007,9 @@ Run these in order, and all of them are safe to re-run:
    `0.23.1-order-details-edit.sql`, `0.23.2-order-scheme-edit.sql`,
    `0.23.3-order-items-edit.sql`, `0.24.0-order-fees.sql`,
    `0.25.0-invoice-lookup.sql`, `0.26.0-order-fee-receipts.sql`,
-   `0.26.1-order-receipts-storage.sql`) — an existing project needs these even
+   `0.26.1-order-receipts-storage.sql`,
+   `0.27.0-order-purchase-receipts.sql`,
+   `0.29.0-manual-couriers.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
@@ -976,6 +1083,7 @@ the order list still works meanwhile, because its columns degrade one at a time.
 | order_events   | —              | SELECT                     |
 | order_edits    | —              | SELECT (append-only)       |
 | order_fees     | —              | SELECT                     |
+| order_purchase_receipts | —     | SELECT                     |
 | bank_accounts  | SELECT (ranked)| all                        |
 | admins         | —              | — (owner only)             |
 

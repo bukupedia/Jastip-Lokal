@@ -401,8 +401,9 @@
 
         <div>
           <label for="co-courier" class="mb-1 block text-xs font-bold text-slate-700">Kurir pengiriman</label>
-          <select id="co-courier" name="courier" required
+          <select id="co-courier" name="courier" required aria-describedby="co-courier-hint"
                   class="w-full appearance-none rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm shadow-sm transition focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/25"></select>
+          <p id="co-courier-hint" class="mt-1 hidden text-[11px] leading-relaxed text-slate-500"></p>
         </div>
 
         <div id="checkout-terms" class="hidden rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
