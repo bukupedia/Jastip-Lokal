@@ -1502,7 +1502,7 @@ const App = (() => {
       return { ok: false, message: 'Pilih kurir pengiriman.', focus: 'co-courier' };
     }
     if (termsText && !termsAccepted) {
-      return { ok: false, message: 'Centang persetujuan Syarat & Ketentuan dulu.', focus: 'co-terms' };
+      return { ok: false, message: 'Harap centang persetujuan Syarat & Ketentuan. Pastikan sudah membacanya.', focus: 'co-terms' };
     }
 
     return {
