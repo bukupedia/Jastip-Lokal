@@ -1174,7 +1174,7 @@ const UI = (() => {
     if (els.successDeadline) {
       els.successDeadline.classList.toggle('hidden', windowMinutes <= 0);
       if (els.successDeadlineText && windowMinutes > 0) {
-        const verb = order.scheme === PAYMENT.FULL ? 'Selesaikan pembayaran' : 'Membayar DP';
+        const verb = order.scheme === PAYMENT.FULL ? 'Selesaikan pembayaran' : 'Bayar DP';
         els.successDeadlineText.textContent =
           `${verb} dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stok dilepas.`;
       }
