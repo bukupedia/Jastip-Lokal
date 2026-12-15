@@ -1018,8 +1018,8 @@ const UI = (() => {
     const city = String(trip?.destination_city ?? '').trim();
     const isFull = order.scheme === PAYMENT.FULL;
     const header = city
-      ? `Halo Admin Jastip Lokal (${city}), saya sudah membuat pesanan dan ingin konfirmasi pembayaran.`
-      : 'Halo Admin Jastip Lokal, saya sudah membuat pesanan dan ingin konfirmasi pembayaran.';
+      ? `Halo Admin Jastip (${city}), saya sudah membuat pesanan dan ingin konfirmasi pembayaran.`
+      : 'Halo Admin, saya sudah membuat pesanan dan ingin konfirmasi pembayaran.';
 
     const rows = order.items.map((item, index) => {
       const parts = [
@@ -1174,9 +1174,9 @@ const UI = (() => {
     if (els.successDeadline) {
       els.successDeadline.classList.toggle('hidden', windowMinutes <= 0);
       if (els.successDeadlineText && windowMinutes > 0) {
-        const verb = order.scheme === PAYMENT.FULL ? 'Menyelesaikan pembayaran' : 'Membayar DP';
+        const verb = order.scheme === PAYMENT.FULL ? 'Selesaikan pembayaran' : 'Membayar DP';
         els.successDeadlineText.textContent =
-          `${verb} dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stoknya dilepas.`;
+          `${verb} dalam ${formatDurationId(windowMinutes)} atau pesanan otomatis dibatalkan dan stok dilepas.`;
       }
     }
 
@@ -1459,7 +1459,7 @@ const App = (() => {
     PRODUCT_NOT_FOUND: 'Salah satu produk sudah tidak tersedia. Keranjang sudah diperbarui.',
     OUT_OF_STOCK: 'Stok salah satu produk tidak lagi mencukupi. Kuota sudah diperbarui, sesuaikan jumlahnya.',
     ORDER_CODE_FAILED: 'Gagal membuat kode pesanan. Coba lagi.',
-    INTERNAL_ERROR: 'Terjadi kesalahan di server. Coba lagi beberapa saat lagi.',
+    INTERNAL_ERROR: 'Terjadi kesalahan di server. Coba beberapa saat lagi.',
   };
 
   const currentStep = () => {
@@ -1477,7 +1477,7 @@ const App = (() => {
     if (error?.name === 'TypeError' || /fetch|network/i.test(String(error?.message ?? ''))) {
       return 'Koneksi ke server gagal. Periksa internetmu lalu coba lagi.';
     }
-    return 'Pesanan gagal dibuat. Coba lagi beberapa saat lagi.';
+    return 'Pesanan gagal dibuat. Coba beberapa saat lagi.';
   };
 
   /** Mirrors the RPC constraints so the customer gets feedback before the round trip. */
