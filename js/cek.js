@@ -363,7 +363,7 @@ const LookupUI = (() => {
     sheet.append(invoiceEl(
       'p',
       'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
-      'Dokumen ini dibuat dari data pesanan di Jastip Lokal.'
+      'Komplain kerusakan/kekurangan barang wajib menyertakan video unboxing tanpa jeda sejak paket masih tersegel.'
     ));
     return sheet;
   };
