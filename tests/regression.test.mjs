@@ -726,7 +726,9 @@ check('the message picker follows the status menu', () => {
     ['payment_reminder', 'custom']);
   assert.deepEqual(optionIds(makeOrder({ status: 'DP_PAID', payment_scheme: 'DP' })), ['custom']);
   assert.deepEqual(optionIds(makeOrder({ status: 'DP_PAID', payment_scheme: 'FULL' })), ['custom']);
-  for (const status of ['PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED']) {
+  assert.deepEqual(optionIds(makeOrder({ status: 'PURCHASED' })),
+    ['purchased', 'remaining_balance', 'custom']);
+  for (const status of ['DISIAPKAN', 'SHIPPED', 'COMPLETED']) {
     assert.deepEqual(optionIds(makeOrder({ status })), ['remaining_balance', 'custom'], status);
   }
   assert.deepEqual(optionIds(makeOrder({ status: 'CANCELLED' })), ['custom']);
