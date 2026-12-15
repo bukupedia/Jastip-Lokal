@@ -992,6 +992,7 @@ const UI = (() => {
   const resetCheckoutForm = () => {
     els.cartStepCheckout?.reset();
     if (els.coCourier) delete els.coCourier.dataset.userChosen;
+    renderCourierHint();
     clearCheckoutError();
     setCheckoutPending(false);
   };

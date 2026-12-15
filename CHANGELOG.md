@@ -49,6 +49,13 @@ Versions track the build phases: the minor number moves when a phase lands, and
   balance is still owed. A finished, fully paid order has nothing left to
   remind the buyer about.
 
+### Fixed
+
+- **A reset checkout no longer keeps the previous courier hint.** After an order
+  using a `Tanpa kurir` option, `resetCheckoutForm()` restored the select to the
+  default courier but left the manual-pickup hint under it. The reset now
+  repaints the hint, so a GoSend checkout cannot show "Ambil sendiri" advice.
+
 ## [0.26.4] — 2026-12-14
 
 ### Fixed
