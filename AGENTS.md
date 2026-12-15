@@ -355,8 +355,10 @@ inside `couriers_name_len_chk` (1–40) and `submit_jastip_order()`'s 2–60 che
 `COURIER_MANUAL_PICKUP`, `COURIER_MANUAL_DELIVERY`, `isManualCourier()`,
 `courierHint()` and `manualCourierTrackingLabel()`. Checkout shows
 `#co-courier-hint` under the select with the matching sentence, repainted on
-every change and after `fillCouriers()`. The hint is display only; the stored
-value stays the exact courier name.
+every change, after `fillCouriers()` and after `resetCheckoutForm()`. The reset
+call matters: without it, a new checkout after a manual-pickup order showed
+`GoSend` but kept the "Ambil sendiri" advice. The hint is display only; the
+stored value stays the exact courier name.
 
 `apply_order_status()` still refuses `SHIPPED` without a tracking number or URL.
 For these two couriers the admin tracking dialog pre-fills `Ambil sendiri` /
@@ -831,6 +833,23 @@ the link. `Hapus` cleared the metadata and left zero Storage objects. `user01`
 saw "Akun ini tidak terdaftar sebagai admin." and the fee/receipt RPCs answered
 `42501`; cancelling the test order restored its quota.
 
+### `Info biaya tambahan` follows the order's remaining work (0.26.5)
+
+`fees_info` is offered in `Pesan lain…` only while it still has a job. A
+`CANCELLED` order owes nothing, so the recap is hidden even when the order has
+fees. A `COMPLETED` order keeps it only while `remaining_amount > 0`; a finished,
+fully paid order is a closed record, and the invoice on `cek.html` still shows
+the fees and receipts. Every active status (`PENDING_DP` through `SHIPPED`)
+keeps it whenever the order has at least one non-zero fee. The rule lives in
+`messageTemplateApplies()`'s `fees_info` case and is covered by
+`tests/regression.test.mjs`.
+
+Verified live on 2026-12-15: `JL261214-560C66` (`CANCELLED` with a Rp 5 000 fee)
+offered only `Pesan custom`; `JL261211-FF76B5` (`COMPLETED` with a Rp 15 000 fee
+and Rp 71 500 remaining) offered `Info biaya tambahan`; `JL261213-0AB3D1`
+(`COMPLETED` without fees) did not. A `COMPLETED` order with fees and a zero
+balance is the remaining unit-tested branch.
+
 ### RPC: purchase receipts (`bukti/struk belanja`) (0.27.0)
 
 `public.order_purchase_receipts` holds up to 10 receipts per order (`order_id`
@@ -868,11 +887,20 @@ Verified on PGlite with the real files: `schema.sql` twice, an anon order, ten
 receipts, an 11th refused, a path outside the order refused, refresh, clear with
 the object path, audit rows, `anon` refused on the table, `lookup_order()`
 returning nine live links and no PII, a cancelled order refused, and the 0.27.0
-migration re-run twice. Staging has **not** applied 0.27.0 yet (the RPC answers
-`PGRST202`), so the panel shows its note until the SQL runs.
+migration re-run twice.
+
+Staging applied 0.27.0 on 2026-12-15. A live PNG upload to
+`orders/<id>/purchases/e2e-*.png` answered 200, the signed URL was stored and
+added through `admin_add_order_purchase_receipt()` (`changed: true`, one row),
+and `cek.html` rendered the live link. The panel shows **Bukti belanja** from
+`Barang Dibeli` onward, and the default `purchased` message carries `{{link_cek}}`
+so the buyer reaches the receipt through the lookup page.
 
 0.28.0 is frontend-only: the product filters and sort ride on columns that have
-existed since 0.21.0, so there is no SQL to apply.
+existed since 0.21.0, so there is no SQL to apply. Verified live on 2026-12-15:
+category `Kuliner` plus `Harga: murah → mahal` listed Keripik (Rp 32 000) before
+Brownies (Rp 65 000), and adding `Habis` showed "Tidak ada produk yang cocok
+dengan filter." with Reset.
 
 0.29.0 is the manual couriers. A frontend-first deploy is safe: `COURIERS` in
 `config.js` already carries both options, so an empty `couriers` table offers
@@ -881,6 +909,12 @@ migration inserts them. The tracking prefill is client-side and works either
 way. Apply `0.29.0-manual-couriers.sql` before the frontend if you want the
 options on a catalogue that already has custom couriers and the terms section
 appended.
+
+Verified live on 2026-12-15: the staging `couriers` list has 8/10 rows including
+both manual options, checkout explains the selected one, and the "6. Kurir tanpa
+kurir" section is in `terms_text`. A real order (`JL261215-212035`) was placed
+with `Tanpa kurir (Ambil sendiri)`, then cancelled; its quota returned. The
+cancelled order is the only residue of that test.
 
 ### RPC: stale-order expiry (`release_expired_orders`)
 
