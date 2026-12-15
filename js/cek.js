@@ -98,6 +98,7 @@ const LookupUI = (() => {
       'result-items', 'result-meta', 'result-wa', 'lookup-again',
       'result-tracking', 'result-tracking-number', 'result-tracking-link',
       'result-fees', 'result-fees-list', 'result-print', 'result-share',
+      'result-purchases', 'result-purchases-list',
       'result-action-note', 'invoice-print',
     ];
     ids.forEach((id) => {
@@ -106,6 +107,7 @@ const LookupUI = (() => {
     });
     els.tplItem = document.getElementById('tpl-item');
     els.tplFee = document.getElementById('tpl-fee');
+    els.tplPurchase = document.getElementById('tpl-purchase');
   };
 
   const setBusy = (busy) => {
@@ -253,6 +255,35 @@ const LookupUI = (() => {
     els.resultFeesList.replaceChildren(...rows);
   };
 
+  const renderPurchaseReceipts = (receipts) => {
+    if (!els.resultPurchases || !els.resultPurchasesList) return;
+    const list = Array.isArray(receipts) ? receipts : [];
+    els.resultPurchases.classList.toggle('hidden', list.length === 0);
+    if (list.length === 0 || !els.tplPurchase) {
+      els.resultPurchasesList.replaceChildren();
+      return;
+    }
+    const rows = list.map((receipt, index) => {
+      const row = els.tplPurchase.content.firstElementChild.cloneNode(true);
+      row.querySelector('[data-purchase-label]').textContent = `Bukti belanja ${index + 1}`;
+
+      const link = row.querySelector('[data-purchase-link]');
+      const expired = row.querySelector('[data-purchase-expired]');
+      const url = feeReceiptUrl({ receipt });
+      if (link && url) {
+        link.href = url;
+        link.textContent = String(receipt?.mime_type ?? '') === 'application/pdf'
+          ? 'Lihat bukti (PDF)'
+          : 'Lihat bukti';
+        link.classList.remove('hidden');
+      } else if (expired && receipt?.expired === true) {
+        expired.classList.remove('hidden');
+      }
+      return row;
+    });
+    els.resultPurchasesList.replaceChildren(...rows);
+  };
+
   const invoiceEl = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -382,6 +413,7 @@ const LookupUI = (() => {
     renderTracking(order);
     renderItems(order?.items);
     renderFees(order?.fees);
+    renderPurchaseReceipts(order?.purchase_receipts);
     setActionNote('');
 
     if (els.resultMeta) {

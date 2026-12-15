@@ -123,7 +123,7 @@ const AdminApi = (() => {
   // 0.23.x order edits are functions, not columns, so they are probed by calling
   // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
   // answer means the function exists (P0002 for the sentinel).
-  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false, receipts: false };
+  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false, receipts: false, purchaseReceipts: false };
   // The probe is one signal; the order select is the other. Once the select has
   // answered, trust it over a transient probe failure.
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
@@ -135,6 +135,7 @@ const AdminApi = (() => {
   const supportsOrderItems = () => orderEditFeatures.items;
   const supportsOrderFees = () => orderEditFeatures.fees;
   const supportsFeeReceipts = () => orderEditFeatures.receipts;
+  const supportsPurchaseReceipts = () => orderEditFeatures.purchaseReceipts;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -155,7 +156,7 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts] = await Promise.all([
+    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts, purchaseReceipts] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
@@ -173,9 +174,17 @@ const AdminApi = (() => {
         p_signed_url: 'https://example.com/probe',
         p_signed_url_expires_at: '2999-01-01T00:00:00Z',
       }),
+      hasRpc('admin_add_order_purchase_receipt', {
+        p_order_id: sentinel,
+        p_object_path: `orders/${sentinel}/purchases/probe.jpg`,
+        p_mime_type: 'image/jpeg',
+        p_byte_size: 1,
+        p_signed_url: 'https://example.com/probe',
+        p_signed_url_expires_at: '2999-01-01T00:00:00Z',
+      }),
     ]);
     features = { tracking, templates, taxonomy, banks };
-    orderEditFeatures = { details, scheme, items, fees, receipts };
+    orderEditFeatures = { details, scheme, items, fees, receipts, purchaseReceipts };
     return { ...features, orderEdits: orderEditFeatures };
   };
 
@@ -470,6 +479,21 @@ const AdminApi = (() => {
 
   const PRODUCT_PAGE_SIZE = 25;
 
+  // Sort choices end with `id`, so equal keys page deterministically.
+  const PRODUCT_SORTS = Object.freeze([
+    { id: 'NEWEST', label: 'Terbaru', orders: [['created_at', false], ['id', true]] },
+    { id: 'OLDEST', label: 'Terlama', orders: [['created_at', true], ['id', true]] },
+    { id: 'QUOTA_ASC', label: 'Kuota tersisa: sedikit → banyak', orders: [['quota_available', true], ['id', true]] },
+    { id: 'QUOTA_DESC', label: 'Kuota tersisa: banyak → sedikit', orders: [['quota_available', false], ['id', true]] },
+    { id: 'PRICE_ASC', label: 'Harga: murah → mahal', orders: [['price', true], ['id', true]] },
+    { id: 'PRICE_DESC', label: 'Harga: mahal → murah', orders: [['price', false], ['id', true]] },
+    { id: 'FEE_ASC', label: 'Jastip fee: kecil → besar', orders: [['jastip_fee', true], ['id', true]] },
+    { id: 'FEE_DESC', label: 'Jastip fee: besar → kecil', orders: [['jastip_fee', false], ['id', true]] },
+  ]);
+  const PRODUCT_SORT_DEFAULT = 'NEWEST';
+  const findProductSort = (value) => PRODUCT_SORTS.find((item) => item.id === value) ?? null;
+  const normalizeProductSort = (value) => findProductSort(value)?.id ?? PRODUCT_SORT_DEFAULT;
+
   /** null = not probed yet; true/false = the archive columns answered or are missing. */
   let productCatalogCapability = null;
   const supportsProductCatalog = () => productCatalogCapability === true;
@@ -483,8 +507,18 @@ const AdminApi = (() => {
    * 140" and the Prev/Next bounds are real.
    * @returns {Promise<{rows: object[], total: number}>}
    */
-  const fetchProducts = async ({ archived = false, limit = PRODUCT_PAGE_SIZE, offset = 0 } = {}) => {
+  const fetchProducts = async ({
+    archived = false,
+    limit = PRODUCT_PAGE_SIZE,
+    offset = 0,
+    search = '',
+    category = 'ALL',
+    availability = 'ALL',
+    sort = PRODUCT_SORT_DEFAULT,
+  } = {}) => {
     const client = getClient();
+    const term = sanitizeFilterTerm(search);
+    const sortSpec = findProductSort(sort) ?? findProductSort(PRODUCT_SORT_DEFAULT);
     const read = (columns, withArchive) => {
       let request = client.from('products').select(columns, { count: 'exact' });
       if (withArchive) {
@@ -492,9 +526,18 @@ const AdminApi = (() => {
           ? request.not('archived_at', 'is', null)
           : request.is('archived_at', null);
       }
+      if (term) {
+        request = request.or(`name.ilike.%${term}%,store_location.ilike.%${term}%`);
+      }
+      if (category && category !== 'ALL') request = request.eq('category', category);
+      if (availability === 'AVAILABLE') request = request.gt('quota_available', 0);
+      else if (availability === 'EMPTY') request = request.eq('quota_available', 0);
       const from = Math.max(0, Math.trunc(Number(offset) || 0));
       const size = Math.max(1, Math.trunc(Number(limit) || PRODUCT_PAGE_SIZE));
-      return request.order('created_at', { ascending: false }).range(from, from + size - 1);
+      sortSpec.orders.forEach(([column, ascending]) => {
+        request = request.order(column, { ascending });
+      });
+      return request.range(from, from + size - 1);
     };
 
     const columns = productCatalogCapability === false ? PRODUCT_COLUMNS_BASE : PRODUCT_COLUMNS;
@@ -882,7 +925,7 @@ const AdminApi = (() => {
     'application/pdf': 'pdf',
   });
 
-  const uploadFeeReceipt = async (orderId, feeId, file) => {
+  const uploadReceiptObject = async (orderId, folder, file) => {
     if (!file) throw new Error('Berkas bukti tidak ditemukan.');
     if (!RECEIPT_MIME.includes(file.type)) {
       throw new Error('Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.');
@@ -896,7 +939,7 @@ const AdminApi = (() => {
     const unique = typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const objectPath = `orders/${orderId}/${feeId}/${unique}.${extension}`;
+    const objectPath = `orders/${orderId}/${folder}/${unique}.${extension}`;
     const { error } = await client.storage.from(RECEIPT_BUCKET).upload(objectPath, file, {
       contentType: file.type,
       upsert: false,
@@ -923,6 +966,8 @@ const AdminApi = (() => {
       expiresAt: new Date(Date.now() + RECEIPT_URL_TTL_SECONDS * 1000).toISOString(),
     };
   };
+
+  const uploadFeeReceipt = (orderId, feeId, file) => uploadReceiptObject(orderId, feeId, file);
 
   const setOrderFeeReceipt = async (orderId, feeId, receipt) => {
     const { data, error } = await getClient().rpc('admin_set_order_fee_receipt', {
@@ -959,6 +1004,77 @@ const AdminApi = (() => {
   };
 
   const signFeeReceipt = async (objectPath, expiresIn = 300) => {
+    if (!objectPath) return '';
+    const { data, error } = await getClient().storage
+      .from(RECEIPT_BUCKET)
+      .createSignedUrl(objectPath, expiresIn);
+    if (error) throw error;
+    return data?.signedUrl ?? '';
+  };
+
+  /* 0.27.0: purchase receipts (bukti/struk belanja), up to 10 per order. The
+     file goes to the same private bucket under orders/<id>/purchases/. */
+  const PURCHASE_RECEIPT_LIMIT = 10;
+  const PURCHASE_RECEIPT_COLUMNS =
+    'id, order_id, object_path, mime_type, byte_size, signed_url, signed_url_expires_at, created_at';
+
+  const uploadPurchaseReceipt = (orderId, file) => uploadReceiptObject(orderId, 'purchases', file);
+
+  const fetchPurchaseReceipts = async (orderId) => {
+    const { data, error } = await getClient()
+      .from('order_purchase_receipts')
+      .select(PURCHASE_RECEIPT_COLUMNS)
+      .eq('order_id', orderId)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    return Array.isArray(data) ? data : [];
+  };
+
+  const addOrderPurchaseReceipt = async (orderId, receipt) => {
+    const { data, error } = await getClient().rpc('admin_add_order_purchase_receipt', {
+      p_order_id: orderId,
+      p_object_path: receipt.objectPath,
+      p_mime_type: receipt.mimeType,
+      p_byte_size: receipt.byteSize,
+      p_signed_url: receipt.signedUrl,
+      p_signed_url_expires_at: receipt.expiresAt,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const refreshOrderPurchaseReceipt = async (orderId, receiptId, signedUrl, expiresAt) => {
+    const { data, error } = await getClient().rpc('admin_refresh_order_purchase_receipt', {
+      p_order_id: orderId,
+      p_receipt_id: receiptId,
+      p_signed_url: signedUrl,
+      p_signed_url_expires_at: expiresAt,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const clearOrderPurchaseReceipt = async (orderId, receiptId) => {
+    const { data, error } = await getClient().rpc('admin_clear_order_purchase_receipt', {
+      p_order_id: orderId,
+      p_receipt_id: receiptId,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const removePurchaseReceiptObject = async (objectPath) => {
+    if (!objectPath) return;
+    try {
+      const { error } = await getClient().storage.from(RECEIPT_BUCKET).remove([objectPath]);
+      if (error) console.warn('[Admin] purchase receipt object remove failed', error);
+    } catch (error) {
+      // The metadata is already gone; an orphan object is not worth failing a save.
+      console.warn('[Admin] purchase receipt object remove failed', error);
+    }
+  };
+
+  const signPurchaseReceipt = async (objectPath, expiresIn = 300) => {
     if (!objectPath) return '';
     const { data, error } = await getClient().storage
       .from(RECEIPT_BUCKET)
@@ -1109,6 +1225,9 @@ const AdminApi = (() => {
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
     supportsFeeReceipts, uploadFeeReceipt, setOrderFeeReceipt, clearOrderFeeReceipt,
     removeFeeReceiptObject, signFeeReceipt,
+    supportsPurchaseReceipts, uploadPurchaseReceipt, fetchPurchaseReceipts,
+    addOrderPurchaseReceipt, refreshOrderPurchaseReceipt, clearOrderPurchaseReceipt,
+    removePurchaseReceiptObject, signPurchaseReceipt, PURCHASE_RECEIPT_LIMIT,
     RECEIPT_BUCKET, RECEIPT_MAX_BYTES, RECEIPT_MIME, RECEIPT_URL_TTL_SECONDS,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
@@ -1117,6 +1236,7 @@ const AdminApi = (() => {
     fetchProducts, countProducts, fetchProductsByIds, fetchProductsByTrip,
     createProduct, updateProduct, restoreProduct, deleteProduct,
     supportsProductCatalog, productCatalogKnown, productCatalogMissing, copyProducts, PRODUCT_PAGE_SIZE,
+    PRODUCT_SORTS, PRODUCT_SORT_DEFAULT, normalizeProductSort, findProductSort,
     ORDER_PAGE_SIZE, ORDER_SORTS, ORDER_SORT_DEFAULT, normalizeOrderSort, findOrderSort,
     fetchOrders, setOrderStatus, updateOrderDetails, setOrderScheme, updateOrderItems, setOrderFees,
   };
@@ -1139,6 +1259,7 @@ const AdminStore = (() => {
     products: [],       // the current active/archived page (0.22.0)
     productsView: 'active', // 'active' | 'archived' (0.21.0)
     productsPage: 1,
+    productsQuery: { search: '', category: 'ALL', availability: 'ALL', sort: 'NEWEST' },
     productsTotal: 0,
     productsActiveTotal: 0,
     productsArchivedTotal: 0,
@@ -1190,6 +1311,7 @@ const AdminStore = (() => {
       products: [],
       productsView: 'active',
       productsPage: 1,
+      productsQuery: { search: '', category: 'ALL', availability: 'ALL', sort: 'NEWEST' },
       productsTotal: 0,
       productsActiveTotal: 0,
       productsArchivedTotal: 0,
@@ -1245,6 +1367,8 @@ const AdminUI = (() => {
       'products-view-active-count', 'products-view-archived-count',
       'products-copy-open', 'products-catalog-note',
       'products-page-info', 'products-prev', 'products-next',
+      'products-search', 'products-category', 'products-availability',
+      'products-sort', 'products-filter-clear',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
       'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-trip-search',
       'orders-kurir', 'orders-sort',
@@ -1278,7 +1402,7 @@ const AdminUI = (() => {
       'copy-dialog', 'copy-form', 'copy-trip', 'copy-trip-search', 'copy-all', 'copy-list', 'copy-empty',
       'copy-error', 'copy-cancel', 'copy-submit', 'copy-spinner', 'copy-submit-label',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
-      'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
+      'tracking-manual-hint', 'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
       'tracking-spinner', 'tracking-save-label',
       'order-edit-dialog', 'order-edit-form', 'order-edit-code', 'order-edit-wa',
       'order-edit-address', 'order-edit-courier', 'order-edit-error',
@@ -1294,10 +1418,14 @@ const AdminUI = (() => {
       'order-fees-grand', 'order-fees-dp', 'order-fees-remaining', 'order-fees-hint',
       'order-fees-error', 'order-fees-cancel', 'order-fees-save', 'order-fees-spinner',
       'order-fees-save-label', 'order-fees-receipt-note',
+      'order-purchase-dialog', 'order-purchase-code', 'order-purchase-list',
+      'order-purchase-empty', 'order-purchase-note', 'order-purchase-add-label',
+      'order-purchase-file', 'order-purchase-error', 'order-purchase-close',
       'invoice-dialog', 'invoice-code', 'invoice-preview', 'invoice-print',
       'invoice-print-button', 'invoice-share-button', 'invoice-wa-button',
       'invoice-close', 'invoice-close-top',
       'orders-fees-note', 'tpl-order-fees-note', 'tpl-order-fees-receipt-note',
+      'orders-purchase-note', 'tpl-order-purchase-note',
     ];
 
     ids.forEach((id) => {
@@ -1503,6 +1631,56 @@ const AdminUI = (() => {
     if (list.some((item) => item.value === current)) els.productCategory.value = current;
   };
 
+  /** Fills the Produk filter menus; the current choices survive a lookup change. */
+  const renderProductFilterOptions = () => {
+    if (els.productsCategory) {
+      const current = els.productsCategory.value || 'ALL';
+      const options = [{ value: 'ALL', label: 'Semua kategori' }, ...categoryList()];
+      els.productsCategory.replaceChildren(
+        ...options.map((item) => {
+          const option = document.createElement('option');
+          option.value = item.value;
+          option.textContent = item.label;
+          return option;
+        })
+      );
+      els.productsCategory.value = options.some((item) => item.value === current) ? current : 'ALL';
+    }
+    if (els.productsSort) {
+      const current = els.productsSort.value || AdminApi.PRODUCT_SORT_DEFAULT;
+      els.productsSort.replaceChildren(
+        ...AdminApi.PRODUCT_SORTS.map((item) => {
+          const option = document.createElement('option');
+          option.value = item.id;
+          option.textContent = item.label;
+          return option;
+        })
+      );
+      els.productsSort.value = AdminApi.normalizeProductSort(current);
+    }
+  };
+
+  /** Mirrors the product query into the controls, so they show what is on screen. */
+  const renderProductQuery = (query = {}) => {
+    const search = String(query.search ?? '');
+    const category = String(query.category || 'ALL');
+    const availability = String(query.availability || 'ALL');
+    const sort = AdminApi.normalizeProductSort(query.sort);
+    if (els.productsSearch && document.activeElement !== els.productsSearch) {
+      els.productsSearch.value = search;
+    }
+    if (els.productsCategory) els.productsCategory.value = category;
+    if (els.productsAvailability) els.productsAvailability.value = availability;
+    if (els.productsSort) els.productsSort.value = sort;
+    els.productsFilterClear?.classList.toggle(
+      'hidden',
+      !search.trim()
+        && category === 'ALL'
+        && availability === 'ALL'
+        && sort === AdminApi.PRODUCT_SORT_DEFAULT
+    );
+  };
+
   const editingId = () => editingKey;
 
   /** A row written before 0.12.0 has no allowance; its remainder is the best stand-in. */
@@ -1612,7 +1790,7 @@ const AdminUI = (() => {
 
   const renderProducts = (products, {
     view = 'active', trips = [], total = 0, activeTotal = 0, archivedTotal = 0,
-    page = 1, pageSize = 25,
+    page = 1, pageSize = 25, query = {},
   } = {}) => {
     const all = Array.isArray(products) ? products : [];
     const showArchived = view === 'archived';
@@ -1620,6 +1798,9 @@ const AdminUI = (() => {
     const activeCount = Number.isFinite(Number(activeTotal)) ? Number(activeTotal) : all.length;
     const archivedCount = Number.isFinite(Number(archivedTotal)) ? Number(archivedTotal) : 0;
     const totalCount = Number.isFinite(Number(total)) ? Number(total) : list.length;
+    const filtered = Boolean(String(query.search ?? '').trim())
+      || (query.category && query.category !== 'ALL')
+      || (query.availability && query.availability !== 'ALL');
 
     if (els.productsViewActiveCount) {
       els.productsViewActiveCount.textContent = activeCount ? `(${activeCount})` : '';
@@ -1631,9 +1812,11 @@ const AdminUI = (() => {
     els.productsViewArchived?.setAttribute('aria-selected', String(showArchived));
 
     if (els.productsEmpty) {
-      els.productsEmpty.textContent = showArchived
-        ? 'Belum ada produk di arsip.'
-        : 'Belum ada produk. Tambahkan produk pertama di form atas.';
+      els.productsEmpty.textContent = filtered
+        ? 'Tidak ada produk yang cocok dengan filter.'
+        : showArchived
+          ? 'Belum ada produk di arsip.'
+          : 'Belum ada produk. Tambahkan produk pertama di form atas.';
       els.productsEmpty.classList.toggle('hidden', totalCount > 0);
     }
     if (els.productsCount) {
@@ -1965,6 +2148,18 @@ const AdminUI = (() => {
     const feesButton = row.querySelector('[data-edit-fees]');
     if (feesButton) {
       feesButton.classList.toggle('hidden', final || !AdminApi.supportsOrderFees());
+    }
+
+    // Purchase receipts are documentation, so they appear from Barang Dibeli
+    // onward (and stay viewable on a finished order). A cancelled order has
+    // nothing to document, and the RPC refuses it anyway.
+    const purchaseButton = row.querySelector('[data-purchase-receipts]');
+    if (purchaseButton) {
+      const purchaseStatuses = ['PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED'];
+      purchaseButton.classList.toggle(
+        'hidden',
+        !AdminApi.supportsPurchaseReceipts() || !purchaseStatuses.includes(order.status)
+      );
     }
 
     return row;
@@ -2947,7 +3142,17 @@ const AdminUI = (() => {
   const openTrackingDialog = (order) => {
     if (!els.trackingDialog?.showModal) return false;
     if (els.trackingOrderCode) els.trackingOrderCode.textContent = String(order?.order_code ?? '');
-    if (els.trackingNumber) els.trackingNumber.value = String(order?.tracking_number ?? '');
+    // "Tanpa kurir" orders have no receipt; prefill a label so the SHIPPED
+    // guard (resi or URL) passes without inventing a fake tracking number.
+    const manualLabel = manualCourierTrackingLabel(order?.courier);
+    const storedNumber = String(order?.tracking_number ?? '');
+    if (els.trackingNumber) els.trackingNumber.value = storedNumber || manualLabel;
+    if (els.trackingManualHint) {
+      els.trackingManualHint.textContent = manualLabel
+        ? `Pesanan tanpa kurir: kolom ini diisi "${manualLabel}" supaya status Dikirim bisa disimpan. Ganti bila perlu.`
+        : '';
+      els.trackingManualHint.classList.toggle('hidden', !manualLabel);
+    }
     if (els.trackingUrl) els.trackingUrl.value = String(order?.tracking_url ?? '');
     showTrackingError('');
     setTrackingBusy(false);
@@ -3631,6 +3836,89 @@ const AdminUI = (() => {
     els.invoicePrint?.replaceChildren(buildInvoiceNode(summary));
   };
 
+  /* ---------------------------------------------- purchase receipts dialog */
+  /** 0.27.0 purchase receipts: hidden until the RPC probe confirms them. */
+  let purchaseReceiptsAvailable = false;
+  const setPurchaseReceiptsAvailable = (available) => {
+    purchaseReceiptsAvailable = Boolean(available);
+    setMigrationNote(els.ordersPurchaseNote, els.tplOrderPurchaseNote, !purchaseReceiptsAvailable);
+  };
+
+  const showPurchaseError = (message) => {
+    if (!els.orderPurchaseError) return;
+    els.orderPurchaseError.textContent = String(message ?? '');
+    els.orderPurchaseError.classList.toggle('hidden', !message);
+  };
+
+  const setPurchaseBusy = (busy) => {
+    if (els.orderPurchaseFile) els.orderPurchaseFile.disabled = busy;
+    if (els.orderPurchaseAddLabel) {
+      els.orderPurchaseAddLabel.classList.toggle('pointer-events-none', busy);
+      els.orderPurchaseAddLabel.classList.toggle('opacity-50', busy);
+    }
+    els.orderPurchaseList?.querySelectorAll('button').forEach((control) => {
+      control.disabled = busy || control.dataset.blocked === '1';
+    });
+  };
+
+  const purchaseReceiptButton = (label, className, dataKey) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `rounded-lg px-2 py-1 text-[11px] font-bold transition hover:bg-white ${className}`;
+    button.textContent = label;
+    button.dataset[dataKey] = '';
+    return button;
+  };
+
+  const buildPurchaseReceiptRow = (receipt, index) => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2';
+    row.dataset.purchaseId = String(receipt?.id ?? '');
+
+    const meta = document.createElement('p');
+    meta.className = 'min-w-0 truncate text-[11px] font-medium text-slate-600';
+    meta.textContent = `Bukti ${index + 1}: ${feeReceiptLabel(receipt)}`;
+
+    const actions = document.createElement('div');
+    actions.className = 'flex shrink-0 items-center gap-1';
+
+    const view = purchaseReceiptButton('Lihat', 'text-brand-700', 'purchaseView');
+    const liveUrl = feeReceiptUrl({ receipt });
+    view.dataset.blocked = liveUrl ? '' : '1';
+    view.disabled = !liveUrl;
+    view.title = liveUrl ? '' : 'Tautan kedaluwarsa — klik Perbarui.';
+
+    const refresh = purchaseReceiptButton('Perbarui', 'text-slate-600', 'purchaseRefresh');
+    const remove = purchaseReceiptButton('Hapus', 'text-rose-600', 'purchaseRemove');
+
+    actions.append(view, refresh, remove);
+    row.append(meta, actions);
+    return row;
+  };
+
+  const renderPurchaseReceipts = (receipts) => {
+    const list = Array.isArray(receipts) ? receipts : [];
+    els.orderPurchaseEmpty?.classList.toggle('hidden', list.length > 0);
+    if (els.orderPurchaseList) {
+      els.orderPurchaseList.replaceChildren(
+        ...list.map((receipt, index) => buildPurchaseReceiptRow(receipt, index))
+      );
+    }
+    const atLimit = list.length >= AdminApi.PURCHASE_RECEIPT_LIMIT;
+    if (els.orderPurchaseAddLabel) els.orderPurchaseAddLabel.classList.toggle('hidden', atLimit);
+  };
+
+  const openPurchaseDialog = (order) => {
+    if (!els.orderPurchaseDialog?.showModal) return false;
+    if (els.orderPurchaseCode) els.orderPurchaseCode.textContent = String(order?.order_code ?? '');
+    showPurchaseError('');
+    renderPurchaseReceipts([]);
+    els.orderPurchaseDialog.showModal();
+    return true;
+  };
+
+  const closePurchaseDialog = () => els.orderPurchaseDialog?.close?.();
+
   const openInvoiceDialog = (summary) => {
     if (!els.invoiceDialog?.showModal) return false;
     renderInvoice(summary);
@@ -3841,6 +4129,8 @@ const AdminUI = (() => {
     categoryList,
     courierList,
     renderCategoryOptions,
+    renderProductFilterOptions,
+    renderProductQuery,
     renderProductForm,
     showProductError,
     setProductBusy,
@@ -3890,6 +4180,12 @@ const AdminUI = (() => {
     showOrderItemsError,
     setOrderFeesAvailable,
     setFeeReceiptsAvailable,
+    setPurchaseReceiptsAvailable,
+    openPurchaseDialog,
+    closePurchaseDialog,
+    renderPurchaseReceipts,
+    setPurchaseBusy,
+    showPurchaseError,
     openOrderFeesDialog,
     closeOrderFeesDialog,
     renderOrderFeesLines,
@@ -3947,6 +4243,7 @@ const AdminApp = (() => {
   const orderEditRequest = { orderId: '' };
   const itemsRequest = { orderId: '', order: null, lines: [], products: [] };
   const feesRequest = { orderId: '', order: null, lines: [], removed: [] };
+  const purchaseRequest = { orderId: '', order: null, receipts: [] };
   const invoiceRequest = { order: null, summary: null };
 
   const orderQueryKey = (query = {}) => [
@@ -3956,6 +4253,13 @@ const AdminApp = (() => {
     query.courier ?? 'ALL',
     query.sort ?? '',
     query.page ?? 1,
+  ].join('\u0001');
+
+  const productQueryKey = (query = {}) => [
+    query.search ?? '',
+    query.category ?? 'ALL',
+    query.availability ?? 'ALL',
+    AdminApi.normalizeProductSort(query.sort),
   ].join('\u0001');
 
   /* ------------------------------------------------------------ rendering */
@@ -3970,7 +4274,9 @@ const AdminApp = (() => {
       archivedTotal: state.productsArchivedTotal,
       page: state.productsPage,
       pageSize: AdminApi.PRODUCT_PAGE_SIZE,
+      query: state.productsQuery,
     });
+    AdminUI.renderProductQuery(state.productsQuery);
     AdminUI.renderStartTripArchiveCount(state.productsActiveTotal);
     AdminUI.renderTripsList(state.trips, {
       total: state.tripsTotal,
@@ -4072,6 +4378,8 @@ const AdminApp = (() => {
     const view = AdminStore.get().productsView;
     const productPage = Math.max(1, AdminStore.get().productsPage);
     const tripsQuery = AdminStore.get().tripsQuery;
+    const productsQuery = AdminStore.get().productsQuery ?? {};
+    const loadedProductKey = [view, productPage, productQueryKey(productsQuery)].join('\u0001');
     const productOffset = (productPage - 1) * AdminApi.PRODUCT_PAGE_SIZE;
     const tripOffset = (Math.max(1, tripsQuery.page) - 1) * AdminApi.TRIP_PAGE_SIZE;
 
@@ -4080,7 +4388,7 @@ const AdminApp = (() => {
     const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
-      AdminApi.fetchProducts({ archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
+      AdminApi.fetchProducts({ ...productsQuery, archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
       AdminApi.countProducts(),
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
       AdminApi.fetchTrips({ search: tripsQuery.search, limit: AdminApi.TRIP_PAGE_SIZE, offset: tripOffset, includeArchived: tripsQuery.includeArchived }),
@@ -4131,9 +4439,17 @@ const AdminApp = (() => {
     if (!session || AdminStore.get().session !== session) return;
 
     // A filter changed while the first read was running: its rows belong to a
-    // query the controls no longer show, so leave the order state to that load.
+    // query the controls no longer show, so leave that slice to the newer load.
     const orderState = orderQueryKey(AdminStore.get().ordersQuery) === loadedQueryKey
       ? { orders: orders.rows, ordersTotal: orders.total, ordersPending: orders.pending, orderProducts: orders.orderProducts ?? [] }
+      : {};
+    const currentProductKey = [
+      AdminStore.get().productsView,
+      Math.max(1, AdminStore.get().productsPage),
+      productQueryKey(AdminStore.get().productsQuery),
+    ].join('\u0001');
+    const productState = currentProductKey === loadedProductKey
+      ? { products: products.rows, productsTotal: products.total, productTrips }
       : {};
 
     AdminStore.set({
@@ -4143,11 +4459,9 @@ const AdminApp = (() => {
       tripsTotal: attribution ? trips.total : 0,
       tripScalingSupported: Boolean(trips.scaling || tripOptions.scaling),
       tripOptions: attribution ? tripOptions.rows : [],
-      products: products.rows,
-      productsTotal: products.total,
       productsActiveTotal: activeTotal,
       productsArchivedTotal: archivedTotal,
-      productTrips,
+      ...productState,
       ...orderState,
       bankAccounts,
       loaded: true,
@@ -4166,6 +4480,7 @@ const AdminApp = (() => {
     AdminUI.setTripAttributionAvailable(attribution);
     AdminUI.setOrderFeesAvailable(AdminApi.supportsOrderFees());
     AdminUI.setFeeReceiptsAvailable(AdminApi.supportsFeeReceipts());
+    AdminUI.setPurchaseReceiptsAvailable(AdminApi.supportsPurchaseReceipts());
     AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());
     AdminUI.renderStartTripArchiveCount(activeTotal);
     if (attribution) {
@@ -4712,6 +5027,7 @@ const AdminApp = (() => {
   const boot = async () => {
     AdminUI.cacheElements();
     AdminUI.renderCategoryOptions();
+    AdminUI.renderProductFilterOptions();
     AdminUI.renderOrderFilterOptions();
     AdminUI.renderCourierFilterOptions();
     AdminUI.renderOrderSortOptions();
@@ -5035,6 +5351,7 @@ const AdminApp = (() => {
       AdminStore.set({
         productsView: 'active',
         productsPage: 1,
+        productsQuery: { search: '', category: 'ALL', availability: 'ALL', sort: 'NEWEST' },
         tripsQuery: { search: '', includeArchived: false, page: 1 },
       });
       await refreshTrips();
@@ -5408,28 +5725,41 @@ const AdminApp = (() => {
   /* ---------------------------------------------------------------- orders */
   /* Quota is compensated inside the RPC; re-read it so the product tab stops
      showing the pre-cancel numbers. Failures are non-fatal. */
+  let productsRequestId = 0;
   const loadProducts = async () => {
     const session = AdminStore.get().session;
     if (!session) return;
     const view = AdminStore.get().productsView;
     const page = Math.max(1, AdminStore.get().productsPage);
+    const query = AdminStore.get().productsQuery;
+    const requestId = ++productsRequestId;
     const offset = (page - 1) * AdminApi.PRODUCT_PAGE_SIZE;
     try {
       const [products, counts] = await Promise.all([
-        AdminApi.fetchProducts({ archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset }),
+        AdminApi.fetchProducts({
+          archived: view === 'archived',
+          limit: AdminApi.PRODUCT_PAGE_SIZE,
+          offset,
+          search: query.search,
+          category: query.category,
+          availability: query.availability,
+          sort: query.sort,
+        }),
         AdminApi.countProducts(),
       ]);
-      if (AdminStore.get().session !== session) return;
-      // A page can fall off the end after a delete or a view change.
-      if (products.rows.length === 0 && products.total > 0 && page > 1) {
-        const last = Math.ceil(products.total / AdminApi.PRODUCT_PAGE_SIZE);
-        AdminStore.set({ productsPage: last });
-        return loadProducts();
+      if (requestId !== productsRequestId || AdminStore.get().session !== session) return;
+      // A page can fall off the end after a delete or a filter change.
+      if (products.rows.length === 0 && page > 1) {
+        const last = Math.max(1, Math.ceil(products.total / AdminApi.PRODUCT_PAGE_SIZE));
+        if (last !== page) {
+          AdminStore.set({ productsPage: last });
+          return loadProducts();
+        }
       }
       const productTrips = products.rows.length
         ? await AdminApi.fetchTripsByIds(products.rows.map((product) => product.trip_id)).catch(() => [])
         : [];
-      if (AdminStore.get().session !== session) return;
+      if (requestId !== productsRequestId || AdminStore.get().session !== session) return;
       AdminStore.set({
         products: products.rows,
         productsTotal: products.total,
@@ -5457,6 +5787,23 @@ const AdminApp = (() => {
   };
 
   const refreshProductQuotas = () => loadProducts();
+
+  /** Reads the Produk controls, mirrors them back and re-reads page 1. */
+  const applyProductFilters = () => {
+    const search = String(els.productsSearch?.value ?? '').trim();
+    const category = String(els.productsCategory?.value || 'ALL');
+    const availability = String(els.productsAvailability?.value || 'ALL');
+    const sort = AdminApi.normalizeProductSort(els.productsSort?.value);
+    AdminUI.renderProductQuery({ search, category, availability, sort });
+    if (AdminStore.get().editingId) cancelEditProduct();
+    AdminStore.set({
+      productsQuery: { search, category, availability, sort },
+      productsPage: 1,
+    });
+    loadProducts();
+  };
+
+  const queueProductSearch = debounce(applyProductFilters, 300);
 
   /** @returns {Promise<boolean>} true when the database accepted the change. */
   const applyStatus = async (orderId, status, control, tracking = null) => {
@@ -5791,6 +6138,7 @@ const AdminApp = (() => {
     });
     AdminUI.renderCourierDefaultOptions();
     AdminUI.renderCategoryOptions();
+    AdminUI.renderProductFilterOptions();
     AdminUI.renderCourierFilterOptions();
     // A rename cascades into orders.courier; the old filter value no longer
     // matches anything. Fall back to "Semua kurir" and reload instead of
@@ -6201,6 +6549,108 @@ const AdminApp = (() => {
     }
   };
 
+  const openPurchaseEditor = async (order) => {
+    purchaseRequest.orderId = order.id;
+    purchaseRequest.order = order;
+    purchaseRequest.receipts = [];
+    if (!AdminUI.openPurchaseDialog(order)) {
+      purchaseRequest.orderId = '';
+      purchaseRequest.order = null;
+      return;
+    }
+    AdminUI.setPurchaseBusy(true);
+    try {
+      purchaseRequest.receipts = await AdminApi.fetchPurchaseReceipts(order.id);
+      AdminUI.renderPurchaseReceipts(purchaseRequest.receipts);
+    } catch (error) {
+      AdminUI.showPurchaseError(mapDbError(error));
+    } finally {
+      AdminUI.setPurchaseBusy(false);
+    }
+  };
+
+  const uploadPurchaseReceipt = async (file) => {
+    const orderId = purchaseRequest.orderId;
+    if (!orderId || !file) return;
+    if (purchaseRequest.receipts.length >= AdminApi.PURCHASE_RECEIPT_LIMIT) {
+      AdminUI.showPurchaseError(`Maksimal ${AdminApi.PURCHASE_RECEIPT_LIMIT} bukti belanja per pesanan.`);
+      return;
+    }
+    AdminUI.showPurchaseError('');
+    AdminUI.setPurchaseBusy(true);
+    let uploaded = null;
+    try {
+      uploaded = await AdminApi.uploadPurchaseReceipt(orderId, file);
+      const saved = await AdminApi.addOrderPurchaseReceipt(orderId, uploaded);
+      if (saved?.receipt) purchaseRequest.receipts.push(saved.receipt);
+      AdminUI.renderPurchaseReceipts(purchaseRequest.receipts);
+    } catch (error) {
+      // A failed RPC after a successful upload would leave an orphan object.
+      if (uploaded?.objectPath) await AdminApi.removePurchaseReceiptObject(uploaded.objectPath);
+      AdminUI.showPurchaseError(mapDbError(error));
+    } finally {
+      AdminUI.setPurchaseBusy(false);
+      if (els.orderPurchaseFile) els.orderPurchaseFile.value = '';
+    }
+  };
+
+  const findPurchaseReceipt = (receiptId) =>
+    purchaseRequest.receipts.find((receipt) => String(receipt.id) === String(receiptId)) ?? null;
+
+  const removePurchaseReceipt = async (receiptId, button) => {
+    const receipt = findPurchaseReceipt(receiptId);
+    if (!receipt) return;
+    if (button.dataset.confirm !== '1') {
+      button.dataset.confirm = '1';
+      button.textContent = 'Yakin?';
+      setTimeout(() => {
+        if (button.isConnected) {
+          button.dataset.confirm = '';
+          button.textContent = 'Hapus';
+        }
+      }, 4000);
+      return;
+    }
+    AdminUI.setPurchaseBusy(true);
+    try {
+      const cleared = await AdminApi.clearOrderPurchaseReceipt(purchaseRequest.orderId, receiptId);
+      await AdminApi.removePurchaseReceiptObject(cleared?.object_path ?? receipt.object_path);
+      purchaseRequest.receipts = purchaseRequest.receipts.filter((item) => String(item.id) !== String(receiptId));
+      AdminUI.renderPurchaseReceipts(purchaseRequest.receipts);
+    } catch (error) {
+      AdminUI.showPurchaseError(mapDbError(error));
+    } finally {
+      AdminUI.setPurchaseBusy(false);
+    }
+  };
+
+  const refreshPurchaseReceipt = async (receiptId) => {
+    const receipt = findPurchaseReceipt(receiptId);
+    if (!receipt?.object_path) return;
+    AdminUI.setPurchaseBusy(true);
+    try {
+      const signedUrl = await AdminApi.signPurchaseReceipt(
+        receipt.object_path,
+        AdminApi.RECEIPT_URL_TTL_SECONDS
+      );
+      if (!signedUrl) throw new Error('Tautan bukti gagal dibuat.');
+      const expiresAt = new Date(Date.now() + AdminApi.RECEIPT_URL_TTL_SECONDS * 1000).toISOString();
+      const saved = await AdminApi.refreshOrderPurchaseReceipt(
+        purchaseRequest.orderId, receiptId, signedUrl, expiresAt
+      );
+      if (saved?.receipt) {
+        purchaseRequest.receipts = purchaseRequest.receipts.map((item) =>
+          String(item.id) === String(receiptId) ? { ...item, ...saved.receipt } : item
+        );
+      }
+      AdminUI.renderPurchaseReceipts(purchaseRequest.receipts);
+    } catch (error) {
+      AdminUI.showPurchaseError(mapDbError(error));
+    } finally {
+      AdminUI.setPurchaseBusy(false);
+    }
+  };
+
   const submitOrderFees = async (event) => {
     event.preventDefault();
     const orderId = feesRequest.orderId;
@@ -6414,6 +6864,25 @@ const AdminApp = (() => {
     els.productsViewActive?.addEventListener('click', () => handleProductsView('active'));
     els.productsViewArchived?.addEventListener('click', () => handleProductsView('archived'));
     els.productsCopyOpen?.addEventListener('click', () => openCopy());
+    els.productsCategory?.addEventListener('change', applyProductFilters);
+    els.productsAvailability?.addEventListener('change', applyProductFilters);
+    els.productsSort?.addEventListener('change', applyProductFilters);
+    els.productsSearch?.addEventListener('input', queueProductSearch);
+    els.productsSearch?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      queueProductSearch.cancel();
+      applyProductFilters();
+    });
+    els.productsFilterClear?.addEventListener('click', () => {
+      queueProductSearch.cancel();
+      if (els.productsSearch) els.productsSearch.value = '';
+      if (els.productsCategory) els.productsCategory.value = 'ALL';
+      if (els.productsAvailability) els.productsAvailability.value = 'ALL';
+      if (els.productsSort) els.productsSort.value = AdminApi.PRODUCT_SORT_DEFAULT;
+      applyProductFilters();
+      els.productsSearch?.focus();
+    });
     els.copyForm?.addEventListener('submit', handleCopySubmit);
     els.copyCancel?.addEventListener('click', () => AdminUI.closeCopyDialog());
     els.copyTrip?.addEventListener('change', handleCopyTripChange);
@@ -6520,6 +6989,15 @@ const AdminApp = (() => {
         const order = AdminStore.get().orders.find((item) => item.id === orderId);
         if (!order) return;
         openFeesEditor(order);
+        return;
+      }
+
+      const purchaseButton = event.target.closest('[data-purchase-receipts]');
+      if (purchaseButton) {
+        const orderId = purchaseButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        openPurchaseEditor(order);
         return;
       }
 
@@ -6667,6 +7145,45 @@ const AdminApp = (() => {
       feesRequest.order = null;
       feesRequest.lines = [];
       feesRequest.removed = [];
+    });
+
+    els.orderPurchaseFile?.addEventListener('change', () => {
+      const file = els.orderPurchaseFile.files?.[0] ?? null;
+      if (file) uploadPurchaseReceipt(file);
+    });
+    els.orderPurchaseClose?.addEventListener('click', () => AdminUI.closePurchaseDialog());
+    els.orderPurchaseDialog?.addEventListener('close', () => {
+      purchaseRequest.orderId = '';
+      purchaseRequest.order = null;
+      purchaseRequest.receipts = [];
+    });
+    els.orderPurchaseList?.addEventListener('click', async (event) => {
+      const view = event.target.closest('[data-purchase-view]');
+      if (view) {
+        event.preventDefault();
+        const receiptId = view.closest('[data-purchase-id]')?.dataset.purchaseId;
+        const receipt = findPurchaseReceipt(receiptId);
+        const url = feeReceiptUrl({ receipt });
+        if (!url) {
+          AdminUI.showPurchaseError('Tautan bukti kedaluwarsa. Klik Perbarui.');
+          return;
+        }
+        window.open(url, '_blank', 'noopener');
+        return;
+      }
+
+      const refresh = event.target.closest('[data-purchase-refresh]');
+      if (refresh) {
+        event.preventDefault();
+        await refreshPurchaseReceipt(refresh.closest('[data-purchase-id]')?.dataset.purchaseId);
+        return;
+      }
+
+      const remove = event.target.closest('[data-purchase-remove]');
+      if (remove) {
+        event.preventDefault();
+        await removePurchaseReceipt(remove.closest('[data-purchase-id]')?.dataset.purchaseId, remove);
+      }
     });
     els.orderFeesAdd?.addEventListener('click', () => {
       feesRequest.lines = AdminUI.orderFeesValues(feesRequest.lines);

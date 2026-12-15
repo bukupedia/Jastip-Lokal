@@ -39,8 +39,14 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `order_edits` log), `0.23.1-order-details-edit.sql`,
    `0.23.2-order-scheme-edit.sql`, `0.23.3-order-items-edit.sql`,
    `0.24.0-order-fees.sql` (the `order_fees` table and
-   `admin_set_order_fees()`), and `0.25.0-invoice-lookup.sql` (item prices and
-   fee rows on the customer lookup for the printable invoice).
+   `admin_set_order_fees()`), `0.25.0-invoice-lookup.sql` (item prices and
+   fee rows on the customer lookup for the printable invoice),
+   `0.26.0-order-fee-receipts.sql` (one optional receipt per fee),
+   `0.26.1-order-receipts-storage.sql` (the private `order-receipts` bucket),
+   `0.27.0-order-purchase-receipts.sql` (purchase receipts for
+   `Barang Dibeli`), and `0.29.0-manual-couriers.sql` (the two
+   `Tanpa kurir` options and their terms section). `0.28.0` is frontend-only:
+   the Produk tab filters and sort need no SQL.
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.

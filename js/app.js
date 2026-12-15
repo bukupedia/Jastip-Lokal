@@ -564,7 +564,7 @@ const UI = (() => {
       'cart-checkout-note', 'cart-clear',
       'co-total', 'co-due', 'co-remaining', 'pay-dp', 'pay-full', 'pay-dp-amount',
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
-      'co-courier', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
+      'co-courier', 'co-courier-hint', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
       'terms-dialog-body', 'terms-close', 'terms-accept',
       'checkout-banks', 'checkout-bank-list',
       'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
@@ -806,6 +806,14 @@ const UI = (() => {
     return target;
   };
 
+  /** Explains the two "Tanpa kurir" options; hidden for every courier. */
+  const renderCourierHint = () => {
+    if (!els.coCourierHint) return;
+    const hint = courierHint(els.coCourier?.value);
+    els.coCourierHint.textContent = hint;
+    els.coCourierHint.classList.toggle('hidden', !hint);
+  };
+
   /**
    * Re-filled after load() so the database list replaces the built-in one. The
    * buyer's current choice is kept when it still exists, otherwise the default
@@ -834,6 +842,7 @@ const UI = (() => {
     if (previous && list.some((courier) => courier.value === previous)) {
       els.coCourier.value = previous;
     }
+    renderCourierHint();
   };
 
   const buildCartLine = (line) => {
@@ -1288,6 +1297,7 @@ const UI = (() => {
     renderCart,
     setCartStep,
     fillCouriers,
+    renderCourierHint,
     renderCheckoutSummary,
     renderBankAccounts,
     setCheckoutPending,
@@ -1753,6 +1763,7 @@ const App = (() => {
 
     els.coCourier?.addEventListener('change', () => {
       els.coCourier.dataset.userChosen = '1';
+      UI.renderCourierHint();
     });
 
     els.checkoutBankList?.addEventListener('click', (event) => {

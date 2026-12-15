@@ -71,7 +71,12 @@ Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui atur
 
 5. Lain-lain
 - Ketentuan ini dapat diperbarui admin. Versi yang berlaku adalah yang tampil saat kamu checkout.
-- Dengan menyetujui ketentuan ini, kamu setuju dihubungi admin lewat WhatsApp untuk konfirmasi pesanan.$terms$,
+- Dengan menyetujui ketentuan ini, kamu setuju dihubungi admin lewat WhatsApp untuk konfirmasi pesanan.
+
+6. Kurir tanpa kurir
+- Tanpa kurir (Ambil sendiri): pesanan diambil langsung di lokasi yang disepakati dengan admin. Tidak ada ongkos kirim.
+- Tanpa kurir (Diantar langsung): admin mengantar pesanan langsung ke alamat yang sudah dikenal. Ongkos kirim, jika ada, disepakati lewat WhatsApp.
+- Pilih opsi ini hanya jika kamu sudah berkoordinasi dengan admin. Status "Dikirim" untuk opsi ini berarti pesanan siap diambil atau sedang diantar, bukan pengiriman lewat ekspedisi.$terms$,
   constraint trip_settings_singleton_chk check (id = 1),
   constraint trip_settings_templates_chk check (jsonb_typeof(message_templates) = 'object'),
   constraint trip_settings_default_scheme_chk check (default_payment_scheme in ('DP', 'FULL')),
@@ -418,6 +423,24 @@ on conflict (name) do nothing;
 insert into public.couriers (name) values
   ('GoSend'), ('Grab Express'), ('J&T'), ('JNE'), ('Lalamove'), ('Paxel')
 on conflict (name) do nothing;
+
+-- 0.29.0: manual delivery options. Guarded so a project already at the ten-courier
+-- limit can still re-run schema.sql without hitting COURIER_LIMIT_REACHED.
+do $manual_couriers$
+declare
+  v_name text;
+begin
+  foreach v_name in array array[
+    'Tanpa kurir (Ambil sendiri)',
+    'Tanpa kurir (Diantar langsung)'
+  ] loop
+    if not exists (select 1 from public.couriers where name = v_name)
+       and (select count(*) from public.couriers) < 10 then
+      insert into public.couriers (name) values (v_name);
+    end if;
+  end loop;
+end
+$manual_couriers$;
 
 -- ----------------------------------------------------------------------------
 -- 2. products — catalogue managed by the admin
@@ -3509,6 +3532,18 @@ begin
         left join public.order_fee_receipts r on r.order_fee_id = f.id
        where f.order_id = v_order.id
     ), '[]'::jsonb),
+    -- Purchase receipts (bukti/struk belanja), same live-link rule.
+    'purchase_receipts', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'id', pr.id,
+               'mime_type', pr.mime_type,
+               'url', case when pr.signed_url_expires_at > now() then pr.signed_url else null end,
+               'expires_at', pr.signed_url_expires_at,
+               'expired', pr.signed_url_expires_at <= now()
+             ) order by pr.created_at, pr.id)
+        from public.order_purchase_receipts pr
+       where pr.order_id = v_order.id
+    ), '[]'::jsonb),
     'fees_amount', (
       select coalesce(sum(f.amount), 0)::bigint
         from public.order_fees f
@@ -3533,7 +3568,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names/prices, additional fees with their optional receipt links, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names/prices, additional fees and purchase receipts with their optional live links, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;
@@ -3902,6 +3937,384 @@ comment on function public.admin_clear_order_fee_receipt(uuid, uuid) is
 revoke all on function public.admin_clear_order_fee_receipt(uuid, uuid)
   from public, anon, authenticated, service_role;
 grant execute on function public.admin_clear_order_fee_receipt(uuid, uuid) to authenticated;
+
+-- ============================================================================
+--  0.27.0 — purchase receipts (bukti/struk belanja) on Barang Dibeli
+--
+--  An order may carry up to 10 purchase receipts. The files live in the
+--  private `order-receipts` Storage bucket (0.26.1) under
+--  `orders/<order_id>/purchases/<uuid>.<ext>`; only the metadata is stored.
+--  Buyer access stays behind lookup_order() and a live signed URL.
+-- ============================================================================
+
+create table if not exists public.order_purchase_receipts (
+  id                    uuid        primary key default gen_random_uuid(),
+  order_id              uuid        not null
+                          references public.orders (id) on delete cascade,
+  object_path           text        not null unique,
+  mime_type             text        not null,
+  byte_size             integer     not null,
+  signed_url            text        not null,
+  signed_url_expires_at timestamptz not null,
+  uploaded_by           uuid,
+  created_at            timestamptz not null default now(),
+  updated_at            timestamptz not null default now(),
+  constraint order_purchase_receipts_mime_chk check (
+    mime_type in ('image/jpeg', 'image/png', 'image/webp', 'application/pdf')),
+  constraint order_purchase_receipts_size_chk check (byte_size between 1 and 5242880),
+  constraint order_purchase_receipts_path_chk check (
+    length(object_path) between 1 and 512 and object_path like 'orders/%'),
+  constraint order_purchase_receipts_url_chk check (
+    length(signed_url) between 8 and 4096 and signed_url ~ '^https://')
+);
+
+create index if not exists order_purchase_receipts_order_idx
+  on public.order_purchase_receipts (order_id, created_at);
+
+comment on table public.order_purchase_receipts is
+  'Optional purchase receipts (bukti/struk belanja) for an order, up to 10. Files live in the private order-receipts bucket; rows carry the path, MIME, size and a buyer signed URL. Written only by admin_add_order_purchase_receipt()/admin_clear_order_purchase_receipt().';
+
+alter table public.order_purchase_receipts enable row level security;
+
+drop policy if exists order_purchase_receipts_admin_read on public.order_purchase_receipts;
+create policy order_purchase_receipts_admin_read
+  on public.order_purchase_receipts for select
+  to authenticated
+  using (public.is_admin());
+
+revoke all on table public.order_purchase_receipts from anon, authenticated;
+grant select on table public.order_purchase_receipts to authenticated;
+
+alter table public.order_edits drop constraint if exists order_edits_kind_chk;
+alter table public.order_edits add constraint order_edits_kind_chk
+  check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT'));
+
+create or replace function public.admin_add_order_purchase_receipt(
+  p_order_id              uuid,
+  p_object_path           text,
+  p_mime_type             text,
+  p_byte_size             integer,
+  p_signed_url            text,
+  p_signed_url_expires_at timestamptz
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  c_max_receipts constant int := 10;
+
+  v_actor    uuid := public.assert_admin();
+  v_order    public.orders;
+  v_path     text;
+  v_mime     text;
+  v_url      text;
+  v_count    int;
+  v_receipt  public.order_purchase_receipts;
+  v_after    jsonb;
+begin
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.status = 'CANCELLED' then
+    raise exception 'Pesanan yang dibatalkan tidak bisa diberi bukti belanja.'
+      using errcode = '22023', hint = 'ORDER_CANCELLED';
+  end if;
+
+  if v_order.trip_id is not null
+     and exists (
+       select 1 from public.trips t
+        where t.id = v_order.trip_id
+          and t.archived_at is not null
+     ) then
+    raise exception 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.'
+      using errcode = '22023', hint = 'TRIP_ARCHIVED';
+  end if;
+
+  v_path := btrim(coalesce(p_object_path, ''));
+  if length(v_path) < 1
+     or length(v_path) > 512
+     or v_path not like 'orders/' || p_order_id::text || '/purchases/%' then
+    raise exception 'Lokasi berkas bukti belanja tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_mime := lower(btrim(coalesce(p_mime_type, '')));
+  if v_mime not in ('image/jpeg', 'image/png', 'image/webp', 'application/pdf') then
+    raise exception 'Tipe berkas bukti harus JPEG, PNG, WebP, atau PDF.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if p_byte_size is null or p_byte_size < 1 or p_byte_size > 5242880 then
+    raise exception 'Ukuran berkas bukti maksimal 5 MB.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_url := btrim(coalesce(p_signed_url, ''));
+  if length(v_url) < 8 or length(v_url) > 4096 or v_url !~ '^https://' then
+    raise exception 'Link bukti tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if p_signed_url_expires_at is null or p_signed_url_expires_at <= now() then
+    raise exception 'Masa berlaku link bukti tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select count(*) into v_count
+    from public.order_purchase_receipts r
+   where r.order_id = p_order_id;
+
+  if v_count >= c_max_receipts then
+    raise exception 'Maksimal % bukti belanja per pesanan.', c_max_receipts
+      using errcode = '22023', hint = 'RECEIPT_LIMIT_REACHED';
+  end if;
+
+  insert into public.order_purchase_receipts (
+    order_id, object_path, mime_type, byte_size,
+    signed_url, signed_url_expires_at, uploaded_by
+  )
+  values (
+    p_order_id, v_path, v_mime, p_byte_size,
+    v_url, p_signed_url_expires_at, v_actor
+  )
+  returning * into v_receipt;
+
+  v_after := jsonb_build_object(
+    'receipt', jsonb_build_object(
+      'id', v_receipt.id,
+      'object_path', v_receipt.object_path,
+      'mime_type', v_receipt.mime_type,
+      'byte_size', v_receipt.byte_size,
+      'signed_url', v_receipt.signed_url,
+      'signed_url_expires_at', v_receipt.signed_url_expires_at
+    )
+  );
+
+  insert into public.order_edits (order_id, actor, kind, before, after)
+  values (p_order_id, v_actor, 'PURCHASE_RECEIPT', jsonb_build_object('receipt', null), v_after);
+
+  return jsonb_build_object(
+    'changed', true,
+    'count', v_count + 1,
+    'receipt', v_after -> 'receipt'
+  );
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_add_order_purchase_receipt failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menyimpan bukti belanja. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_add_order_purchase_receipt(uuid, text, text, integer, text, timestamptz) is
+  'Attaches one optional purchase receipt (max 10 per order) and records an order_edits PURCHASE_RECEIPT row. Admins only.';
+
+revoke all on function public.admin_add_order_purchase_receipt(uuid, text, text, integer, text, timestamptz)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_add_order_purchase_receipt(uuid, text, text, integer, text, timestamptz)
+  to authenticated;
+
+create or replace function public.admin_refresh_order_purchase_receipt(
+  p_order_id              uuid,
+  p_receipt_id            uuid,
+  p_signed_url            text,
+  p_signed_url_expires_at timestamptz
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_actor   uuid := public.assert_admin();
+  v_order   public.orders;
+  v_receipt public.order_purchase_receipts;
+  v_url     text;
+  v_before  jsonb;
+  v_after   jsonb;
+begin
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.trip_id is not null
+     and exists (
+       select 1 from public.trips t
+        where t.id = v_order.trip_id
+          and t.archived_at is not null
+     ) then
+    raise exception 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.'
+      using errcode = '22023', hint = 'TRIP_ARCHIVED';
+  end if;
+
+  select * into v_receipt
+    from public.order_purchase_receipts r
+   where r.id = p_receipt_id
+     and r.order_id = p_order_id;
+
+  if not found then
+    raise exception 'Bukti belanja tidak ditemukan pada pesanan ini.'
+      using errcode = 'P0002', hint = 'RECEIPT_NOT_FOUND';
+  end if;
+
+  v_url := btrim(coalesce(p_signed_url, ''));
+  if length(v_url) < 8 or length(v_url) > 4096 or v_url !~ '^https://' then
+    raise exception 'Link bukti tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if p_signed_url_expires_at is null or p_signed_url_expires_at <= now() then
+    raise exception 'Masa berlaku link bukti tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_before := jsonb_build_object(
+    'signed_url', v_receipt.signed_url,
+    'signed_url_expires_at', v_receipt.signed_url_expires_at
+  );
+
+  update public.order_purchase_receipts
+     set signed_url = v_url,
+         signed_url_expires_at = p_signed_url_expires_at,
+         updated_at = now()
+   where id = p_receipt_id;
+
+  v_after := jsonb_build_object(
+    'signed_url', v_url,
+    'signed_url_expires_at', p_signed_url_expires_at
+  );
+
+  insert into public.order_edits (order_id, actor, kind, before, after)
+  values (p_order_id, v_actor, 'PURCHASE_RECEIPT', v_before, v_after);
+
+  return jsonb_build_object(
+    'changed', true,
+    'receipt', jsonb_build_object(
+      'id', v_receipt.id,
+      'object_path', v_receipt.object_path,
+      'mime_type', v_receipt.mime_type,
+      'byte_size', v_receipt.byte_size,
+      'signed_url', v_url,
+      'signed_url_expires_at', p_signed_url_expires_at
+    )
+  );
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_refresh_order_purchase_receipt failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal memperbarui link bukti belanja. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_refresh_order_purchase_receipt(uuid, uuid, text, timestamptz) is
+  'Re-signs one purchase receipt''s buyer URL without touching the object or metadata. Admins only.';
+
+revoke all on function public.admin_refresh_order_purchase_receipt(uuid, uuid, text, timestamptz)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_refresh_order_purchase_receipt(uuid, uuid, text, timestamptz)
+  to authenticated;
+
+create or replace function public.admin_clear_order_purchase_receipt(
+  p_order_id   uuid,
+  p_receipt_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_actor   uuid := public.assert_admin();
+  v_order   public.orders;
+  v_receipt public.order_purchase_receipts;
+begin
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.trip_id is not null
+     and exists (
+       select 1 from public.trips t
+        where t.id = v_order.trip_id
+          and t.archived_at is not null
+     ) then
+    raise exception 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.'
+      using errcode = '22023', hint = 'TRIP_ARCHIVED';
+  end if;
+
+  select * into v_receipt
+    from public.order_purchase_receipts r
+   where r.id = p_receipt_id
+     and r.order_id = p_order_id;
+
+  if not found then
+    return jsonb_build_object('changed', false, 'object_path', null);
+  end if;
+
+  delete from public.order_purchase_receipts where id = p_receipt_id;
+
+  insert into public.order_edits (order_id, actor, kind, before, after)
+  values (
+    p_order_id,
+    v_actor,
+    'PURCHASE_RECEIPT',
+    jsonb_build_object(
+      'receipt', jsonb_build_object(
+        'object_path', v_receipt.object_path,
+        'mime_type', v_receipt.mime_type,
+        'byte_size', v_receipt.byte_size
+      )
+    ),
+    jsonb_build_object('receipt', null)
+  );
+
+  return jsonb_build_object('changed', true, 'object_path', v_receipt.object_path);
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_clear_order_purchase_receipt failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menghapus bukti belanja. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_clear_order_purchase_receipt(uuid, uuid) is
+  'Removes one purchase receipt metadata row, returning the object path for Storage cleanup. Admins only.';
+
+revoke all on function public.admin_clear_order_purchase_receipt(uuid, uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_clear_order_purchase_receipt(uuid, uuid) to authenticated;
+
+
 
 commit;
 
