@@ -995,7 +995,7 @@ function statusHint(status, scheme) {
     case 'SHIPPED':
       return 'Paket sedang dalam perjalanan ke alamatmu.';
     case 'COMPLETED':
-      return 'Pesanan selesai. Terima kasih sudah titip beli di Jastip Lokal!';
+      return 'Pesanan selesai. Terima kasih sudah menggunakan layanan kami! Sampai jumpa di trip lainnya!';
     case 'CANCELLED':
       return 'Pesanan ini dibatalkan. Hubungi admin lewat WhatsApp kalau kamu merasa ini keliru.';
     default:
