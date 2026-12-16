@@ -21,6 +21,9 @@
  * unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl,
  * MESSAGE_RENDER_MAX,
  * termsVersion,
+ * THEMES, DEFAULT_THEME, BRANDING_LIMITS, DEFAULT_BRANDING, normalizeTheme,
+ * sanitizeFaClass, normalizeBranding, buildBrandTitle, applyTheme, faviconHref,
+ * applyBranding,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -707,6 +710,339 @@ function renderFooterTagline(value) {
   const text = String(value ?? '').trim();
   el.textContent = text;
   el.classList.toggle('hidden', !text);
+}
+
+/* ----------------------------------------------------------------------------
+ * Branding & theme
+ *   One admin-editable bundle (trip_settings.branding jsonb) drives the site
+ *   name, title template, meta tags, header brand, banner label, footer brand,
+ *   logo/favicon and colour preset. normalizeBranding() is the single source of
+ *   truth for shapes and limits — the admin validates with it before saving and
+ *   the storefront sanitises with it on read.
+ *
+ *   Colours are Tailwind `brand` stops. The pages map `brand-N` to
+ *   `rgb(var(--brand-N) / <alpha-value>)`, so a preset is applied by setting ten
+ *   CSS variables; that keeps opacity utilities (`bg-brand-700/90`) working.
+ * ------------------------------------------------------------------------- */
+
+const THEMES = Object.freeze({
+  teal: {
+    label: 'Teal (default)',
+    colors: {
+      50: '#eef7f6', 100: '#d6ecea', 200: '#b0dad7', 300: '#7fc0bc',
+      400: '#4f9f9b', 500: '#2f827f', 600: '#226866', 700: '#1d5352',
+      800: '#1a4342', 900: '#173938',
+    },
+  },
+  terracotta: {
+    label: 'Terracotta (hangat, kuliner)',
+    colors: {
+      50: '#fdf5f0', 100: '#fae7da', 200: '#f4cbb2', 300: '#eca786',
+      400: '#e07f56', 500: '#c2542b', 600: '#a8431f', 700: '#8a3517',
+      800: '#712b15', 900: '#5c2413',
+    },
+  },
+  amber: {
+    label: 'Amber (energik, event)',
+    colors: {
+      50: '#fef6e6', 100: '#fbe4ab', 200: '#f7c96b', 300: '#f0a52e',
+      400: '#d97a00', 500: '#b06300', 600: '#965200', 700: '#7d4400',
+      800: '#663700', 900: '#522c00',
+    },
+  },
+  navy: {
+    label: 'Navy (klasik, tepercaya)',
+    colors: {
+      50: '#f2f5fb', 100: '#e2e9f6', 200: '#c3d2ec', 300: '#9bb4dd',
+      400: '#6d90ca', 500: '#4a70b3', 600: '#38589a', 700: '#2d477c',
+      800: '#263a63', 900: '#1f2f50',
+    },
+  },
+});
+
+const DEFAULT_THEME = 'teal';
+
+const BRANDING_LIMITS = Object.freeze({
+  site_name: 60,
+  header_subtitle: 40,
+  title_template: 120,
+  meta_description: 300,
+  meta_keywords: 300,
+  banner_label: 60,
+  footer_brand: 60,
+});
+
+const DEFAULT_BRANDING = Object.freeze({
+  site_name: 'Jastip Lokal Indonesia',
+  header_subtitle: 'Indonesia',
+  title_template: 'Jastip {city} — {site}',
+  meta_description:
+    'Jastip Lokal Indonesia — titip beli oleh-oleh, kuliner, fashion, dan kerajinan ' +
+    'langsung dari lokasi tujuan. Pilih DP 50% atau bayar lunas.',
+  meta_keywords: 'jastip, jastip lokal, titip beli, oleh-oleh, kuliner, fashion, kerajinan',
+  header_icon: 'fa-solid fa-bag-shopping',
+  logo_url: '',
+  banner_icon: 'fa-solid fa-plane-departure',
+  banner_label: 'Jastip Spesial',
+  footer_brand: 'Jastip Lokal Indonesia',
+  theme: DEFAULT_THEME,
+});
+
+/**
+ * @param {unknown} value a preset key
+ * @returns {string} a known preset key, defaulting to DEFAULT_THEME
+ */
+function normalizeTheme(value) {
+  const key = String(value ?? '').trim();
+  return Object.prototype.hasOwnProperty.call(THEMES, key) ? key : DEFAULT_THEME;
+}
+
+/**
+ * Restricts an admin-entered Font Awesome class list to a style + one icon.
+ * Returns '' when the value is not a plausible icon class, so a junk value
+ * never reaches `classList`/`className`.
+ * @param {unknown} value e.g. "fa-solid fa-plane-departure"
+ * @returns {string} normalised class list, or ''
+ */
+function sanitizeFaClass(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/\s+/).filter(Boolean);
+  if (!parts.length || parts.length > 3) return '';
+  const styles = new Set(['fa-solid', 'fa-regular', 'fa-brands', 'fa-light', 'fa-thin', 'fa-duotone']);
+  let style = '';
+  let icon = '';
+  for (const part of parts) {
+    if (!/^fa-[a-z0-9-]{1,40}$/.test(part)) return '';
+    if (styles.has(part)) {
+      if (style) return '';
+      style = part;
+    } else {
+      if (icon) return '';
+      icon = part;
+    }
+  }
+  if (!icon) return '';
+  return `${style || 'fa-solid'} ${icon}`;
+}
+
+/** "#1d5352" -> "29 83 82" for `rgb(var(--brand-N) / <alpha-value>)`. */
+function hexToRgbTriplet(hex) {
+  const raw = String(hex ?? '').trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(raw)) return '';
+  return `${parseInt(raw.slice(0, 2), 16)} ${parseInt(raw.slice(2, 4), 16)} ${parseInt(raw.slice(4, 6), 16)}`;
+}
+
+/**
+ * Coerces whatever is stored in trip_settings.branding into a complete,
+ * bounded object. Structural fields (site name, icons, title) fall back to
+ * defaults when blank; optional fields (logo, meta, footer brand) honour an
+ * explicit blank so the admin can clear them.
+ * @param {unknown} raw
+ * @returns {object}
+ */
+function normalizeBranding(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(src, key);
+  const text = (key, max) => String(src[key] ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+  const structural = (key, max, fallback) => text(key, max) || fallback;
+  const optional = (key, max, fallback) => (has(key) ? text(key, max) : fallback);
+
+  return {
+    site_name: structural('site_name', BRANDING_LIMITS.site_name, DEFAULT_BRANDING.site_name),
+    header_subtitle: structural('header_subtitle', BRANDING_LIMITS.header_subtitle, DEFAULT_BRANDING.header_subtitle),
+    title_template: structural('title_template', BRANDING_LIMITS.title_template, DEFAULT_BRANDING.title_template),
+    meta_description: optional('meta_description', BRANDING_LIMITS.meta_description, DEFAULT_BRANDING.meta_description),
+    meta_keywords: optional('meta_keywords', BRANDING_LIMITS.meta_keywords, DEFAULT_BRANDING.meta_keywords),
+    header_icon: sanitizeFaClass(src.header_icon) || DEFAULT_BRANDING.header_icon,
+    logo_url: safeImageUrl(src.logo_url),
+    banner_icon: sanitizeFaClass(src.banner_icon) || DEFAULT_BRANDING.banner_icon,
+    banner_label: structural('banner_label', BRANDING_LIMITS.banner_label, DEFAULT_BRANDING.banner_label),
+    footer_brand: optional('footer_brand', BRANDING_LIMITS.footer_brand, DEFAULT_BRANDING.footer_brand),
+    theme: normalizeTheme(src.theme),
+  };
+}
+
+/**
+ * Builds the document title from the admin's template. `{site}` is the site
+ * name; `{city}` is the active trip city. Without a city the `{city}` form
+ * collapses to the static tagline instead of leaving a dangling placeholder.
+ * @param {unknown} branding
+ * @param {unknown} city
+ * @returns {string}
+ */
+function buildBrandTitle(branding, city) {
+  const b = normalizeBranding(branding);
+  const cityText = String(city ?? '').trim();
+  if (cityText) {
+    return b.title_template
+      .replace(/\{city\}/g, cityText)
+      .replace(/\{site\}/g, b.site_name)
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (b.title_template.includes('{city}')) {
+    return `${b.site_name} — Titip Beli dari Lokasi Tujuan`;
+  }
+  return b.title_template.replace(/\{site\}/g, b.site_name).trim();
+}
+
+/**
+ * Applies a colour preset by setting the `--brand-N` CSS variables (space
+ * separated RGB) and the `theme-color` meta. Caches the resolved variables so
+ * the next page can paint them before the async settings load.
+ * @param {unknown} value preset key
+ * @returns {string} the applied preset key
+ */
+function applyTheme(value) {
+  const key = normalizeTheme(value);
+  const palette = THEMES[key];
+  if (typeof document === 'undefined') return key;
+
+  const root = document.documentElement;
+  const vars = {};
+  for (const [stop, hex] of Object.entries(palette.colors)) {
+    const triplet = hexToRgbTriplet(hex);
+    if (!triplet) continue;
+    const prop = `--brand-${stop}`;
+    vars[prop] = triplet;
+    root.style.setProperty(prop, triplet);
+  }
+
+  const themeColor = palette.colors['700'] || palette.colors['600'];
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta && themeColor) meta.setAttribute('content', themeColor);
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('jastip.theme.v1', JSON.stringify({ name: key, vars, themeColor }));
+    }
+  } catch (error) {
+    /* private mode / storage disabled — the theme still applies this load */
+  }
+  return key;
+}
+
+/**
+ * Favicon href: the uploaded logo when it is a safe http(s) URL, otherwise a
+ * generated letter-mark SVG in the preset colour. The FA icon cannot be a
+ * favicon without rendering the webfont, so the letter mark is the fallback.
+ * @param {unknown} branding
+ * @returns {string}
+ */
+function faviconHref(branding) {
+  const b = normalizeBranding(branding);
+  const logo = safeImageUrl(b.logo_url);
+  if (logo) return logo;
+  const match = b.site_name.match(/[A-Za-z0-9]/);
+  const initial = (match ? match[0] : 'J').toUpperCase();
+  const color = THEMES[b.theme]?.colors?.['600'] || THEMES[DEFAULT_THEME].colors['600'];
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
+    `<rect width="64" height="64" rx="14" fill="${color}"/>` +
+    `<text x="32" y="43" font-family="system-ui,-apple-system,Segoe UI,sans-serif" ` +
+    `font-size="34" font-weight="700" text-anchor="middle" fill="#ffffff">${initial}</text>` +
+    `</svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * Paints the admin-editable brand across a buyer page. Every value is written
+ * with textContent / classList / a validated URL — never innerHTML. Safe to
+ * call on a page that does not carry a given hook.
+ * @param {unknown} value trip_settings.branding
+ * @param {{ city?: string, meta?: boolean, title?: boolean }} [options]
+ * @returns {object} the normalised branding that was applied
+ */
+function applyBranding(value, options = {}) {
+  const b = normalizeBranding(value);
+  if (typeof document === 'undefined') return b;
+
+  applyTheme(b.theme);
+
+  const nameEl = document.getElementById('brand-name');
+  if (nameEl) nameEl.textContent = b.site_name;
+
+  const subEl = document.getElementById('brand-subtitle');
+  if (subEl) {
+    subEl.textContent = b.header_subtitle;
+    subEl.classList.toggle('hidden', !b.header_subtitle);
+  }
+
+  const iconEl = document.getElementById('brand-icon');
+  const logoEl = document.getElementById('brand-logo');
+  const logoUrl = safeImageUrl(b.logo_url);
+  if (logoEl) {
+    if (logoUrl) {
+      logoEl.setAttribute('src', logoUrl);
+      logoEl.setAttribute('alt', b.site_name);
+      logoEl.classList.remove('hidden');
+      iconEl?.classList.add('hidden');
+    } else {
+      logoEl.removeAttribute('src');
+      logoEl.setAttribute('alt', '');
+      logoEl.classList.add('hidden');
+      iconEl?.classList.remove('hidden');
+    }
+  }
+  if (iconEl && !logoUrl) {
+    iconEl.className = b.header_icon;
+    iconEl.setAttribute('aria-hidden', 'true');
+  }
+
+  const bannerIcon = document.getElementById('banner-icon');
+  if (bannerIcon) {
+    bannerIcon.className = b.banner_icon;
+    bannerIcon.setAttribute('aria-hidden', 'true');
+  }
+  const bannerLabel = document.getElementById('banner-label');
+  if (bannerLabel) bannerLabel.textContent = b.banner_label;
+
+  const footerBrand = document.getElementById('footer-brand');
+  if (footerBrand) {
+    footerBrand.textContent = b.footer_brand;
+    footerBrand.classList.toggle('hidden', !b.footer_brand);
+  }
+
+  const favicon = document.querySelector('link[rel="icon"]');
+  const href = faviconHref(b);
+  if (href) {
+    if (favicon) favicon.setAttribute('href', href);
+    else {
+      const link = document.createElement('link');
+      link.rel = 'icon';
+      link.setAttribute('href', href);
+      document.head.append(link);
+    }
+  }
+
+  if (options.meta !== false) {
+    const setMeta = (name, content) => {
+      let el = document.querySelector(`meta[name="${name}"]`);
+      if (!content) {
+        if (el) el.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute('name', name);
+        document.head.append(el);
+      }
+      el.setAttribute('content', content);
+    };
+    setMeta('description', b.meta_description);
+    setMeta('keywords', b.meta_keywords);
+  }
+
+  if (options.title !== false) {
+    document.title = buildBrandTitle(b, options.city);
+  }
+
+  return b;
 }
 
 /**

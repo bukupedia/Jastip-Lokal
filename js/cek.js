@@ -12,8 +12,9 @@
  *     lookup_order(code, wa): it returns status, amounts, item names and prices,
  *     additional fees and the admin contact — never the customer's name,
  *     address or phone.
- *   - The only table read is trip_settings.footer_tagline, which is public by
- *     design (RLS: anyone may read row 1). It feeds the footer and nothing else.
+ *   - The only table read is trip_settings (footer_tagline and branding),
+ *     which is public by design (RLS: anyone may read row 1). It feeds the
+ *     footer and the site branding, and nothing else.
  *   - Both factors are required by the RPC, so a leaked code alone reveals
  *     nothing.
  *   - Every value from the database is written with textContent. No innerHTML.
@@ -67,7 +68,28 @@ const LookupApi = (() => {
     }
   };
 
-  return { lookup, fetchFooterTagline };
+  /**
+   * The public branding bundle (site name, theme, header, footer). Same row as
+   * the tagline, so an older database without the column just yields null and
+   * the page keeps its built-in defaults.
+   * @returns {Promise<object|null>}
+   */
+  const fetchBranding = async () => {
+    try {
+      const { data, error } = await getClient()
+        .from('trip_settings')
+        .select('branding')
+        .eq('id', CONFIG.TRIP_SETTINGS_ID)
+        .maybeSingle();
+      if (error) throw error;
+      return data?.branding ?? null;
+    } catch (error) {
+      console.warn('[Lookup] branding unavailable', error);
+      return null;
+    }
+  };
+
+  return { lookup, fetchFooterTagline, fetchBranding };
 })();
 
 const LookupUI = (() => {
@@ -635,6 +657,10 @@ const LookupApp = (() => {
     bind();
     prefill();
     LookupApi.fetchFooterTagline().then(renderFooterTagline);
+    LookupApi.fetchBranding().then((branding) => {
+      applyBranding(branding, { meta: false, title: false });
+      document.title = `Cek Pesanan — ${normalizeBranding(branding).site_name}`;
+    });
   };
 
   return { init };

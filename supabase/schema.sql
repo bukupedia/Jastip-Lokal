@@ -77,8 +77,12 @@ Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui atur
 - Tanpa kurir (Ambil sendiri): pesanan diambil langsung di lokasi yang disepakati dengan admin. Tidak ada ongkos kirim.
 - Tanpa kurir (Diantar langsung): admin mengantar pesanan langsung ke alamat yang sudah dikenal. Ongkos kirim, jika ada, disepakati lewat WhatsApp.
 - Pilih opsi ini hanya jika kamu sudah berkoordinasi dengan admin. Status "Dikirim" untuk opsi ini berarti pesanan siap diambil atau sedang diantar, bukan pengiriman lewat ekspedisi.$terms$,
+  -- 0.30.0: admin-editable brand bundle (site name, title/meta, header, banner,
+  -- footer, logo, colour preset). Normalised in js/config.js.
+  branding          jsonb       not null default '{}'::jsonb,
   constraint trip_settings_singleton_chk check (id = 1),
   constraint trip_settings_templates_chk check (jsonb_typeof(message_templates) = 'object'),
+  constraint trip_settings_branding_chk  check (jsonb_typeof(branding) = 'object' and pg_column_size(branding) <= 8000),
   constraint trip_settings_default_scheme_chk check (default_payment_scheme in ('DP', 'FULL')),
   constraint trip_settings_dp_pct_chk    check (dp_percentage between 0 and 100),
   constraint trip_settings_expiry_chk    check (pending_dp_expiry_minutes between 0 and 20160),
@@ -218,6 +222,22 @@ alter table public.trip_settings
 
 comment on column public.trip_settings.admin_timezone is
   'IANA timezone for the active trip: admin dates, storefront banner/countdown, and cek.html. Defaults to Asia/Jakarta; the stored close_date stays an absolute instant.';
+
+-- 0.30.0: the admin-editable brand bundle. One jsonb object rather than a column
+-- per field: these are presentational values with no joins or relational
+-- integrity, and grouping them keeps the panel's column-fallback chain one step
+-- longer instead of eight. js/config.js normalizeBranding() bounds every field.
+alter table public.trip_settings
+  add column if not exists branding jsonb not null default '{}'::jsonb;
+
+alter table public.trip_settings
+  drop constraint if exists trip_settings_branding_chk;
+alter table public.trip_settings
+  add constraint trip_settings_branding_chk
+  check (jsonb_typeof(branding) = 'object' and pg_column_size(branding) <= 8000);
+
+comment on column public.trip_settings.branding is
+  'Admin-editable brand bundle: site_name, header_subtitle, title_template, meta_description, meta_keywords, header_icon, logo_url, banner_icon, banner_label, footer_brand, theme. Normalised in js/config.js.';
 
 -- A brand-new project starts closed: until a trip exists there is nothing to
 -- sell against, and submit_jastip_order() refuses an unattributed order (P0005).

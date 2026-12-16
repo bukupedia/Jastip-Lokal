@@ -45,6 +45,8 @@ const ApiService = (() => {
   // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone, branding',
+    'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text',
@@ -637,9 +639,7 @@ const UI = (() => {
       }
     }
 
-    document.title = city
-      ? `Jastip ${city} — Jastip Lokal Indonesia`
-      : 'Jastip Lokal Indonesia — Titip Beli dari Lokasi Tujuan';
+    document.title = buildBrandTitle(trip?.branding, city);
   };
 
   /* -------------------------------------------------------------- category */
@@ -1412,6 +1412,7 @@ const App = (() => {
     // The footer and the terms are site copy, not catalogue data: paint them
     // even when the catalogue request failed.
     renderFooterTagline(trip?.footer_tagline);
+    applyBranding(trip?.branding, { city: trip?.destination_city });
     UI.renderTerms(trip?.terms_text);
 
     if (productsResult.status === 'rejected') {
@@ -1533,6 +1534,7 @@ const App = (() => {
       Store.setState({ trip, tripError: false });
       UI.fillCouriers();
       renderFooterTagline(trip?.footer_tagline);
+      applyBranding(trip?.branding, { city: trip?.destination_city });
       UI.renderTerms(trip?.terms_text);
       Store.applyDefaultScheme(trip?.default_payment_scheme);
       armTripWatch();

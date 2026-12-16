@@ -11,6 +11,30 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Branding, SEO meta and colour presets (0.30.0).** The admin gets a
+  **Tampilan** tab that edits one `trip_settings.branding` jsonb bundle:
+  `site_name`, `header_subtitle`, `title_template` (`{site}`/`{city}` tokens),
+  `meta_description`, `meta_keywords` (optional, low SEO value), `header_icon`
+  (Font Awesome) or `logo_url`, `banner_icon`, `banner_label`, `footer_brand`,
+  and a `theme` preset. The storefront and `cek.html` paint the header, trip
+  banner, footer, favicon, `<title>` and meta tags from it; a blank optional
+  field hides that element (the footer brand included) while structural fields
+  fall back to the built-in defaults. `normalizeBranding()` in `js/config.js`
+  bounds and sanitises every field, including the Font Awesome class.
+  `0.30.0-branding-theme.sql` adds the column, its object/size check and a
+  backfill that only fills an empty bundle, so a re-run never overwrites edits.
+- **Four curated colour presets (teal default, terracotta, amber, navy).** Each
+  is a full Tailwind `brand` ramp with AA-contrast stops for white text on the
+  buttons and banner gradient. Buyer pages map `brand-N` to
+  `rgb(var(--brand-N) / <alpha-value>)`, so a preset is ten CSS variables;
+  `applyTheme()` writes them plus `theme-color`, caches the resolved variables
+  and an inline pre-paint script restores them on the next load. The admin panel
+  keeps its fixed functional palette and previews the buyer theme inside the
+  form.
+- **Favicon with a safe fallback.** The uploaded logo becomes the favicon; with
+  no logo, a generated letter-mark SVG in the preset colour is used. A logo URL
+  is accepted only through `safeImageUrl()` (http/https); the Font Awesome icon
+  is not rendered into a favicon.
 - **Purchase receipts (`bukti/struk belanja`) on `Barang Dibeli`.**
   `0.27.0-order-purchase-receipts.sql` adds `order_purchase_receipts` (max 10
   per order) and the `admin_add_order_purchase_receipt()`,

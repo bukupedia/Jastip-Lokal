@@ -49,7 +49,7 @@ const configCtx = vm.createContext({
   window: { location: { href: 'https://example.test/' } },
 });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, DEFAULT_BRANDING, BRANDING_LIMITS };`,
   configCtx
 );
 const {
@@ -69,6 +69,8 @@ const {
   timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
   formatBankAccount, formatBankAccounts, debounce, tripCode,
   sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah,
+  normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref,
+  hexToRgbTriplet, THEMES, DEFAULT_THEME, DEFAULT_BRANDING, BRANDING_LIMITS,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
@@ -91,6 +93,7 @@ const migration026 = read('supabase/migrations/0.26.0-order-fee-receipts.sql');
 const migration0261 = read('supabase/migrations/0.26.1-order-receipts-storage.sql');
 const migration027 = read('supabase/migrations/0.27.0-order-purchase-receipts.sql');
 const migration029 = read('supabase/migrations/0.29.0-manual-couriers.sql');
+const migration030 = read('supabase/migrations/0.30.0-branding-theme.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -3270,6 +3273,134 @@ check('the 0.24.0–0.27.0 migrations are safe to re-run', () => {
   assert.match(migration027, /drop constraint if exists order_edits_kind_chk/);
   assert.doesNotMatch(migration0261, /drop table/i);
   assert.match(migration0261, /on conflict \(id\) do update/, 'the bucket upsert is idempotent');
+});
+
+/* ==========================================================================
+ * Branding, SEO meta & theme presets
+ * ==========================================================================*/
+section('Branding & theme');
+
+check('normalizeBranding fills defaults and honours explicit blanks', () => {
+  const defaults = normalizeBranding(null);
+  assert.equal(defaults.site_name, DEFAULT_BRANDING.site_name);
+  assert.equal(defaults.theme, DEFAULT_THEME);
+  assert.equal(defaults.footer_brand, DEFAULT_BRANDING.footer_brand);
+
+  const cleared = normalizeBranding({ footer_brand: '', meta_description: '', site_name: '' });
+  assert.equal(cleared.footer_brand, '', 'blank footer brand hides instead of falling back');
+  assert.equal(cleared.meta_description, '', 'blank description clears it');
+  assert.equal(cleared.site_name, DEFAULT_BRANDING.site_name, 'site name always has a value');
+});
+
+check('normalizeBranding bounds every field and strips control characters', () => {
+  const long = 'x'.repeat(500);
+  const b = normalizeBranding({
+    site_name: long, header_subtitle: long, banner_label: long, title_template: long,
+  });
+  assert.equal(b.site_name.length, BRANDING_LIMITS.site_name);
+  assert.equal(b.header_subtitle.length, BRANDING_LIMITS.header_subtitle);
+  assert.equal(b.banner_label.length, BRANDING_LIMITS.banner_label);
+  assert.equal(b.title_template.length, BRANDING_LIMITS.title_template);
+  assert.doesNotMatch(normalizeBranding({ site_name: 'A\u0000B\nC' }).site_name, /[\u0000-\u001f]/);
+});
+
+check('sanitizeFaClass accepts one icon and rejects junk', () => {
+  assert.equal(sanitizeFaClass('fa-solid fa-plane-departure'), 'fa-solid fa-plane-departure');
+  assert.equal(sanitizeFaClass('fa-brands fa-whatsapp'), 'fa-brands fa-whatsapp');
+  assert.equal(sanitizeFaClass('fa-plane'), 'fa-solid fa-plane');
+  assert.equal(sanitizeFaClass('fa-solid fa-a fa-b'), '', 'two icons are rejected');
+  assert.equal(sanitizeFaClass('fa-solid" onclick="alert(1)'), '');
+  assert.equal(sanitizeFaClass('fa-'), '');
+  assert.equal(sanitizeFaClass(''), '');
+});
+
+check('normalizeTheme keeps known presets and falls back on unknown', () => {
+  assert.equal(normalizeTheme('terracotta'), 'terracotta');
+  assert.equal(normalizeTheme('nope'), DEFAULT_THEME);
+  assert.equal(normalizeTheme(''), DEFAULT_THEME);
+  for (const [key, preset] of Object.entries(THEMES)) {
+    for (const stop of ['50', '100', '200', '300', '400', '500', '600', '700', '800', '900']) {
+      assert.match(preset.colors[stop], /^#[0-9a-f]{6}$/i, `${key}-${stop} is a hex colour`);
+      assert.equal(hexToRgbTriplet(preset.colors[stop]).split(' ').length, 3);
+    }
+  }
+});
+
+check('every preset keeps white text readable on the primary stops', () => {
+  const luminance = (hex) => {
+    const raw = hex.replace('#', '');
+    const channel = (index) => {
+      const c = parseInt(raw.slice(index, index + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+  };
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  for (const [key, preset] of Object.entries(THEMES)) {
+    for (const stop of ['500', '600', '700']) {
+      assert.ok(
+        contrast(preset.colors[stop], '#ffffff') >= 4.5,
+        `${key}-${stop} must hold white text at AA (buttons and the banner gradient)`,
+      );
+    }
+  }
+});
+
+check('title template handles {site}/{city} and a missing city', () => {
+  assert.equal(buildBrandTitle({ site_name: 'Toko Saya', title_template: 'Jastip {city} — {site}' }, 'Bandung'), 'Jastip Bandung — Toko Saya');
+  assert.equal(buildBrandTitle({ site_name: 'Toko Saya', title_template: 'Jastip {city} — {site}' }, ''), 'Toko Saya — Titip Beli dari Lokasi Tujuan');
+  assert.equal(buildBrandTitle({ site_name: 'Toko Saya', title_template: '{site} | Titip Beli' }, 'Bandung'), 'Toko Saya | Titip Beli');
+  assert.equal(buildBrandTitle({}, 'Bandung'), 'Jastip Bandung — Jastip Lokal Indonesia');
+});
+
+check('favicon prefers the logo and falls back to a letter mark', () => {
+  assert.equal(faviconHref({ logo_url: 'https://cdn.test/logo.png' }), 'https://cdn.test/logo.png');
+  const generated = faviconHref({ site_name: 'Toko Aneka', theme: 'navy' });
+  assert.match(generated, /^data:image\/svg\+xml,/);
+  assert.match(decodeURIComponent(generated), />T</, 'the letter mark uses the site initial');
+  assert.doesNotMatch(faviconHref({ logo_url: 'javascript:alert(1)' }), /^javascript:/);
+});
+
+check('buyer pages theme through CSS variables with a pre-paint restore', () => {
+  for (const [name, src] of [['index.html', html], ['cek.html', read('cek.html')]]) {
+    assert.match(src, /--brand-600:\s*\d+\s+\d+\s+\d+/, `${name}: brand variables have defaults`);
+    assert.match(src, /rgb\(var\(--brand-600\) \/ <alpha-value>\)/, `${name}: Tailwind maps brand to the variables`);
+    assert.match(src, /jastip\.theme\.v1/, `${name}: the pre-paint script restores the cached theme`);
+    assert.match(src, /id="brand-name"/, `${name}: header brand hook`);
+    assert.match(src, /id="footer-brand"/, `${name}: footer brand hook`);
+  }
+  assert.match(html, /id="banner-icon"/);
+  assert.match(html, /id="banner-label"/);
+});
+
+check('the admin panel stays on its functional palette', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  ['tab-tampilan', 'panel-tampilan', 'branding-form', 'brand-theme', 'tpl-branding-note'].forEach((id) => {
+    assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
+  });
+  assert.doesNotMatch(adminHtml, /rgb\(var\(--brand-/, 'the admin palette is deliberately not themed');
+});
+
+check('storefront and lookup consume the branding bundle', () => {
+  assert.match(appSrc, /admin_timezone, branding'/, 'the storefront asks for the branding column');
+  assert.match(appSrc, /applyBranding\(trip\?\.branding/);
+  assert.match(appSrc, /buildBrandTitle\(trip\?\.branding, city\)/);
+  const cekSrc = read('js/cek.js');
+  assert.match(cekSrc, /fetchBranding/);
+  assert.match(cekSrc, /applyBranding\(branding/);
+  assert.match(adminSrc, /const saveBranding = async/);
+  assert.match(adminSrc, /normalizeBranding\(patch\)/);
+  assert.match(adminSrc, /supportsBranding/);
+});
+
+check('0.30.0 adds branding as an idempotent jsonb column', () => {
+  assert.match(migration030, /add column if not exists branding jsonb/);
+  assert.match(migration030, /drop constraint if exists trip_settings_branding_chk/);
+  assert.doesNotMatch(migration030, /drop table/i);
+  assert.match(schemaSrc, /branding\s+jsonb\s+not null default '\{\}'::jsonb/);
 });
 
 /* ==========================================================================

@@ -100,6 +100,7 @@ const AdminApi = (() => {
   const TRIP_COLUMNS_NO_TIMEZONE = `${TRIP_COLUMNS_NO_TERMS}, terms_text`;
   const TRIP_COLUMNS_NO_DEFAULT_COURIER = `${TRIP_COLUMNS_NO_TIMEZONE}, admin_timezone`;
   const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_DEFAULT_COURIER}, default_courier`;
+  const TRIP_COLUMNS_WITH_BRANDING = `${TRIP_COLUMNS}, branding`;
 
   /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
@@ -107,11 +108,13 @@ const AdminApi = (() => {
   let termsSupported = false;
   let timezoneSupported = false;
   let defaultCourierSupported = false;
+  let brandingSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
   const supportsTerms = () => termsSupported;
   const supportsTimezone = () => timezoneSupported;
   const supportsDefaultCourier = () => defaultCourierSupported;
+  const supportsBranding = () => brandingSupported;
 
   /**
    * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
@@ -194,32 +197,37 @@ const AdminApi = (() => {
    */
   const TRIP_COLUMN_SETS = [
     {
+      columns: TRIP_COLUMNS_WITH_BRANDING,
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true, branding: true },
+    },
+    {
       columns: TRIP_COLUMNS,
-      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true },
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true, branding: false },
+      warning: 'trip_settings lacks branding — run supabase/migrations/0.30.0-branding-theme.sql',
     },
     {
       columns: TRIP_COLUMNS_NO_DEFAULT_COURIER,
-      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: false },
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: false, branding: false },
       warning: 'trip_settings lacks default_courier — run supabase/migrations/0.19.0-bank-holder-courier-limits.sql',
     },
     {
       columns: TRIP_COLUMNS_NO_TIMEZONE,
-      flags: { tagline: true, scheme: true, terms: true, timezone: false, defaultCourier: false },
+      flags: { tagline: true, scheme: true, terms: true, timezone: false, defaultCourier: false, branding: false },
       warning: 'trip_settings lacks admin_timezone — run supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql',
     },
     {
       columns: TRIP_COLUMNS_NO_TERMS,
-      flags: { tagline: true, scheme: true, terms: false, timezone: false, defaultCourier: false },
+      flags: { tagline: true, scheme: true, terms: false, timezone: false, defaultCourier: false, branding: false },
       warning: 'trip_settings lacks terms_text — run supabase/migrations/0.17.0-terms-consent.sql',
     },
     {
       columns: TRIP_COLUMNS_NO_SCHEME,
-      flags: { tagline: true, scheme: false, terms: false, timezone: false, defaultCourier: false },
+      flags: { tagline: true, scheme: false, terms: false, timezone: false, defaultCourier: false, branding: false },
       warning: 'trip_settings lacks default_payment_scheme — run supabase/migrations/0.14.0-default-payment-scheme.sql',
     },
     {
       columns: TRIP_COLUMNS_BASE,
-      flags: { tagline: false, scheme: false, terms: false, timezone: false, defaultCourier: false },
+      flags: { tagline: false, scheme: false, terms: false, timezone: false, defaultCourier: false, branding: false },
       warning: 'trip_settings lacks footer_tagline — run supabase/migrations/0.13.0-footer-tagline.sql',
     },
   ];
@@ -230,6 +238,7 @@ const AdminApi = (() => {
     termsSupported = flags.terms;
     timezoneSupported = flags.timezone;
     defaultCourierSupported = flags.defaultCourier;
+    brandingSupported = flags.branding;
   };
 
   const fetchTrip = async () => {
@@ -416,6 +425,21 @@ const AdminApi = (() => {
     const { error } = await getClient()
       .from('trip_settings')
       .update(values)
+      .eq('id', CONFIG.TRIP_SETTINGS_ID);
+    if (error) throw error;
+
+    return fetchTrip();
+  };
+
+  /**
+   * The brand bundle is one jsonb column, so it is written whole. normalizeBranding()
+   * bounds every field first; the storefront normalises again on read.
+   * @param {object} patch
+   */
+  const saveBranding = async (patch) => {
+    const { error } = await getClient()
+      .from('trip_settings')
+      .update({ branding: normalizeBranding(patch) })
       .eq('id', CONFIG.TRIP_SETTINGS_ID);
     if (error) throw error;
 
@@ -1217,10 +1241,10 @@ const AdminApi = (() => {
   return {
     getClient,
     getSession, signIn, signOut, isAdmin, onAuthChange,
-    fetchTrip, saveTrip, saveSettings, saveDefaultCourier, fetchTrips, fetchTripsByIds,
+    fetchTrip, saveTrip, saveSettings, saveBranding, saveDefaultCourier, fetchTrips, fetchTripsByIds,
     setTripArchived, supportsTripScaling, tripScalingKnown, tripScalingMissing, startTrip, isMissingSchema,
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
-    supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier,
+    supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier, supportsBranding,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
     supportsFeeReceipts, uploadFeeReceipt, setOrderFeeReceipt, clearOrderFeeReceipt,
@@ -1399,6 +1423,14 @@ const AdminUI = (() => {
       'setting-tagline', 'setting-tagline-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
+      'panel-tampilan', 'branding-form', 'branding-note',
+      'brand-site-name', 'brand-header-subtitle', 'brand-title-template',
+      'brand-meta-description', 'brand-meta-keywords',
+      'brand-header-icon', 'brand-logo-url', 'brand-banner-icon', 'brand-banner-label',
+      'brand-footer-brand', 'brand-theme', 'brand-theme-reset',
+      'branding-error', 'branding-error-text', 'branding-submit',
+      'branding-submit-spinner', 'branding-submit-label', 'branding-saved-at',
+      'tpl-branding-note',
       'copy-dialog', 'copy-form', 'copy-trip', 'copy-trip-search', 'copy-all', 'copy-list', 'copy-empty',
       'copy-error', 'copy-cancel', 'copy-submit', 'copy-spinner', 'copy-submit-label',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
@@ -1439,7 +1471,7 @@ const AdminUI = (() => {
     els.panels = {
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
       pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
-      bank: els.panelBank, setting: els.panelSetting,
+      bank: els.panelBank, setting: els.panelSetting, tampilan: els.panelTampilan,
     };
   };
 
@@ -1551,6 +1583,108 @@ const AdminUI = (() => {
     setTimezoneAvailable(AdminApi.supportsTimezone());
     setTaglineAvailable(AdminApi.supportsTagline());
     setTermsAvailable(AdminApi.supportsTerms());
+  };
+
+  /** Populates the colour preset menu once from config.js THEMES. */
+  const renderBrandingThemeOptions = () => {
+    if (!els.brandTheme) return;
+    const current = els.brandTheme.value;
+    els.brandTheme.replaceChildren();
+    Object.entries(THEMES).forEach(([key, preset]) => {
+      const option = document.createElement('option');
+      option.value = key;
+      option.textContent = preset.label;
+      els.brandTheme.append(option);
+    });
+    if (current && THEMES[current]) els.brandTheme.value = current;
+  };
+
+  /** Brand form: one jsonb bundle, so every field is filled from one object. */
+  const fillBrandingForm = (trip) => {
+    renderBrandingThemeOptions();
+    const b = normalizeBranding(trip?.branding);
+    if (els.brandSiteName) els.brandSiteName.value = b.site_name;
+    if (els.brandHeaderSubtitle) els.brandHeaderSubtitle.value = b.header_subtitle;
+    if (els.brandTitleTemplate) els.brandTitleTemplate.value = b.title_template;
+    if (els.brandMetaDescription) els.brandMetaDescription.value = b.meta_description;
+    if (els.brandMetaKeywords) els.brandMetaKeywords.value = b.meta_keywords;
+    if (els.brandHeaderIcon) els.brandHeaderIcon.value = b.header_icon;
+    if (els.brandLogoUrl) els.brandLogoUrl.value = b.logo_url;
+    if (els.brandBannerIcon) els.brandBannerIcon.value = b.banner_icon;
+    if (els.brandBannerLabel) els.brandBannerLabel.value = b.banner_label;
+    if (els.brandFooterBrand) els.brandFooterBrand.value = b.footer_brand;
+    if (els.brandTheme) els.brandTheme.value = b.theme;
+    renderBrandingPreview(b);
+    setBrandingAvailable(AdminApi.supportsBranding());
+  };
+
+  /** Preview uses the preset hexes directly, so the admin panel stays unthemed. */
+  const renderBrandingPreview = (value) => {
+    const b = normalizeBranding(value);
+    const preset = THEMES[b.theme] || THEMES[DEFAULT_THEME];
+    const colors = preset.colors;
+
+    const mark = document.querySelector('[data-brand-preview-mark]');
+    if (mark) mark.style.backgroundColor = colors['600'];
+
+    const icon = document.querySelector('[data-brand-preview-icon]');
+    if (icon) icon.className = b.header_icon;
+
+    const name = document.querySelector('[data-brand-preview-name]');
+    if (name) name.textContent = b.site_name;
+
+    const subtitle = document.querySelector('[data-brand-preview-subtitle]');
+    if (subtitle) {
+      subtitle.textContent = b.header_subtitle;
+      subtitle.style.color = colors['600'];
+    }
+
+    const banner = document.querySelector('[data-brand-preview-banner]');
+    if (banner) {
+      banner.style.backgroundImage =
+        `linear-gradient(135deg, ${colors['800']}, ${colors['700']} 55%, ${colors['500']})`;
+    }
+    const bannerIcon = document.querySelector('[data-brand-preview-banner-icon]');
+    if (bannerIcon) bannerIcon.className = b.banner_icon;
+    const bannerLabel = document.querySelector('[data-brand-preview-banner-label]');
+    if (bannerLabel) bannerLabel.textContent = b.banner_label;
+
+    const footer = document.querySelector('[data-brand-preview-footer]');
+    if (footer) footer.textContent = b.footer_brand || '—';
+  };
+
+  /** Without 0.30.0 there is no branding column: lock the form and say what to run. */
+  const setBrandingAvailable = (available) => {
+    if (els.brandingForm) {
+      els.brandingForm.querySelectorAll('input, textarea, select, button').forEach((field) => {
+        field.disabled = !available;
+      });
+      els.brandingForm.classList.toggle('opacity-60', !available);
+    }
+    setMigrationNote(els.brandingNote, els.tplBrandingNote, !available);
+  };
+
+  const showBrandingError = (message) => {
+    const text = String(message ?? '').trim();
+    els.brandingError?.classList.toggle('hidden', !text);
+    if (els.brandingErrorText) els.brandingErrorText.textContent = text;
+  };
+
+  const setBrandingBusy = (busy) => {
+    if (els.brandingSubmit) {
+      els.brandingSubmit.disabled = busy;
+      els.brandingSubmit.setAttribute('aria-busy', String(busy));
+    }
+    els.brandingSubmitSpinner?.classList.toggle('hidden', !busy);
+    if (els.brandingSubmitLabel) {
+      els.brandingSubmitLabel.textContent = busy ? 'Menyimpan…' : 'Simpan tampilan';
+    }
+  };
+
+  const setBrandingSavedAt = (date) => {
+    if (els.brandingSavedAt) {
+      els.brandingSavedAt.textContent = date ? `Terakhir disimpan ${formatDateTimeId(date)}` : '';
+    }
   };
 
   const showSettingsError = (message) => {
@@ -4118,6 +4252,12 @@ const AdminUI = (() => {
     setSessionEmail,
     fillTripForm,
     fillSettingsForm,
+    fillBrandingForm,
+    renderBrandingPreview,
+    setBrandingAvailable,
+    showBrandingError,
+    setBrandingBusy,
+    setBrandingSavedAt,
     showSettingsError,
     setSettingsBusy,
     setSettingsSavedAt,
@@ -4233,7 +4373,7 @@ const AdminUI = (() => {
 const AdminApp = (() => {
   const { els } = AdminUI;
   const busy = {
-    login: false, trip: false, startTrip: false, settings: false,
+    login: false, trip: false, startTrip: false, settings: false, branding: false,
     product: false, copy: false, orders: false, bank: false, defaultCourier: false,
   };
   let authSubscription = null;
@@ -4471,6 +4611,7 @@ const AdminApp = (() => {
       AdminUI.fillTripForm(trip);
       AdminUI.fillSettingsForm(trip);
     }
+    AdminUI.fillBrandingForm(trip);
     AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
     AdminUI.setTermsAvailable(AdminApi.supportsTerms());
     AdminUI.setTimezoneAvailable(AdminApi.supportsTimezone());
@@ -5237,6 +5378,115 @@ const AdminApp = (() => {
     } finally {
       busy.settings = false;
       AdminUI.setSettingsBusy(false);
+    }
+  };
+
+  /* -------------------------------------------------------------- branding */
+  const readBrandingForm = () => {
+    const value = (el) => String(el?.value ?? '').trim();
+    const siteName = value(els.brandSiteName);
+    const subtitle = value(els.brandHeaderSubtitle);
+    const titleTemplate = value(els.brandTitleTemplate);
+    const description = value(els.brandMetaDescription);
+    const keywords = value(els.brandMetaKeywords);
+    const headerIcon = value(els.brandHeaderIcon);
+    const logoUrl = value(els.brandLogoUrl);
+    const bannerIcon = value(els.brandBannerIcon);
+    const bannerLabel = value(els.brandBannerLabel);
+    const footerBrand = value(els.brandFooterBrand);
+    const theme = value(els.brandTheme);
+
+    const over = (label, text, max, focus) => (
+      text.length > max ? { message: `${label} maksimal ${max} karakter.`, focus } : null
+    );
+    const tooLong = [
+      over('Nama situs', siteName, BRANDING_LIMITS.site_name, els.brandSiteName),
+      over('Baris kedua header', subtitle, BRANDING_LIMITS.header_subtitle, els.brandHeaderSubtitle),
+      over('Template judul', titleTemplate, BRANDING_LIMITS.title_template, els.brandTitleTemplate),
+      over('Meta description', description, BRANDING_LIMITS.meta_description, els.brandMetaDescription),
+      over('Meta keywords', keywords, BRANDING_LIMITS.meta_keywords, els.brandMetaKeywords),
+      over('Label banner', bannerLabel, BRANDING_LIMITS.banner_label, els.brandBannerLabel),
+      over('Teks brand footer', footerBrand, BRANDING_LIMITS.footer_brand, els.brandFooterBrand),
+    ].find(Boolean);
+    if (tooLong) return { ok: false, ...tooLong };
+
+    if (headerIcon && !sanitizeFaClass(headerIcon)) {
+      return { ok: false, message: 'Kelas ikon header tidak valid (contoh: fa-solid fa-bag-shopping).', focus: els.brandHeaderIcon };
+    }
+    if (bannerIcon && !sanitizeFaClass(bannerIcon)) {
+      return { ok: false, message: 'Kelas ikon banner tidak valid (contoh: fa-solid fa-plane-departure).', focus: els.brandBannerIcon };
+    }
+    if (logoUrl && !safeImageUrl(logoUrl)) {
+      return { ok: false, message: 'URL logo harus berupa alamat http(s) yang valid.', focus: els.brandLogoUrl };
+    }
+
+    return {
+      ok: true,
+      patch: {
+        site_name: siteName,
+        header_subtitle: subtitle,
+        title_template: titleTemplate,
+        meta_description: description,
+        meta_keywords: keywords,
+        header_icon: headerIcon,
+        logo_url: logoUrl,
+        banner_icon: bannerIcon,
+        banner_label: bannerLabel,
+        footer_brand: footerBrand,
+        theme: normalizeTheme(theme),
+      },
+    };
+  };
+
+  /** Live preview from raw inputs; normalizeBranding() keeps junk from breaking it. */
+  const brandingPreviewFromForm = () => normalizeBranding({
+    site_name: els.brandSiteName?.value,
+    header_subtitle: els.brandHeaderSubtitle?.value,
+    title_template: els.brandTitleTemplate?.value,
+    meta_description: els.brandMetaDescription?.value,
+    meta_keywords: els.brandMetaKeywords?.value,
+    header_icon: els.brandHeaderIcon?.value,
+    logo_url: els.brandLogoUrl?.value,
+    banner_icon: els.brandBannerIcon?.value,
+    banner_label: els.brandBannerLabel?.value,
+    footer_brand: els.brandFooterBrand?.value,
+    theme: els.brandTheme?.value,
+  });
+
+  const handleBrandingSubmit = async (event) => {
+    event.preventDefault();
+    if (busy.branding) return;
+    if (!AdminApi.supportsBranding()) return;
+    if (!AdminStore.get().settingsLoaded) {
+      AdminUI.showBrandingError(
+        'Pengaturan toko belum berhasil dimuat. Muat ulang halaman sebelum menyimpan, agar nilai lama tidak tertimpa.'
+      );
+      return;
+    }
+
+    const values = readBrandingForm();
+    if (!values.ok) {
+      AdminUI.showBrandingError(values.message);
+      values.focus?.focus();
+      return;
+    }
+
+    busy.branding = true;
+    AdminUI.setBrandingBusy(true);
+    AdminUI.showBrandingError('');
+
+    try {
+      const saved = await AdminApi.saveBranding(values.patch);
+      AdminStore.set({ trip: saved });
+      AdminUI.fillBrandingForm(saved);
+      AdminUI.setBrandingSavedAt(new Date());
+      AdminUI.showToast('Tampilan toko disimpan.', 'success');
+    } catch (error) {
+      console.error('[Admin] saveBranding failed', error);
+      AdminUI.showBrandingError(mapDbError(error));
+    } finally {
+      busy.branding = false;
+      AdminUI.setBrandingBusy(false);
     }
   };
 
@@ -6836,6 +7086,17 @@ const AdminApp = (() => {
 
     els.tripForm?.addEventListener('submit', handleTripSubmit);
     els.settingsForm?.addEventListener('submit', handleSettingsSubmit);
+    els.brandingForm?.addEventListener('submit', handleBrandingSubmit);
+    els.brandingForm?.addEventListener('input', () => {
+      AdminUI.renderBrandingPreview(brandingPreviewFromForm());
+    });
+    els.brandingForm?.addEventListener('change', () => {
+      AdminUI.renderBrandingPreview(brandingPreviewFromForm());
+    });
+    els.brandThemeReset?.addEventListener('click', () => {
+      if (els.brandTheme) els.brandTheme.value = DEFAULT_THEME;
+      AdminUI.renderBrandingPreview(brandingPreviewFromForm());
+    });
     els.courierDefault?.addEventListener('change', handleDefaultCourierChange);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);
     els.tripStartProductsFresh?.addEventListener('change', () => {

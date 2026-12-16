@@ -17,6 +17,22 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
 
+  <style>
+    /* Default palette; applyTheme() overrides these from the admin preset. */
+    :root {
+      --brand-50: 238 247 246;
+      --brand-100: 214 236 234;
+      --brand-200: 176 218 215;
+      --brand-300: 127 192 188;
+      --brand-400: 79 159 155;
+      --brand-500: 47 130 127;
+      --brand-600: 34 104 102;
+      --brand-700: 29 83 82;
+      --brand-800: 26 67 66;
+      --brand-900: 23 57 56;
+    }
+  </style>
+
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -24,9 +40,16 @@
         extend: {
           colors: {
             brand: {
-              50: '#eef7f6', 100: '#d6ecea', 200: '#b0dad7', 300: '#7fc0bc',
-              400: '#4f9f9b', 500: '#2f827f', 600: '#226866', 700: '#1d5352',
-              800: '#1a4342', 900: '#173938'
+              50: 'rgb(var(--brand-50) / <alpha-value>)',
+              100: 'rgb(var(--brand-100) / <alpha-value>)',
+              200: 'rgb(var(--brand-200) / <alpha-value>)',
+              300: 'rgb(var(--brand-300) / <alpha-value>)',
+              400: 'rgb(var(--brand-400) / <alpha-value>)',
+              500: 'rgb(var(--brand-500) / <alpha-value>)',
+              600: 'rgb(var(--brand-600) / <alpha-value>)',
+              700: 'rgb(var(--brand-700) / <alpha-value>)',
+              800: 'rgb(var(--brand-800) / <alpha-value>)',
+              900: 'rgb(var(--brand-900) / <alpha-value>)'
             }
           },
           fontFamily: {
@@ -35,6 +58,27 @@
         }
       }
     };
+  </script>
+  <script>
+    /* Restore the last applied preset before paint (config.js loads later). */
+    (function () {
+      try {
+        var saved = localStorage.getItem('jastip.theme.v1');
+        if (!saved) return;
+        var data = JSON.parse(saved);
+        if (!data || !data.vars) return;
+        var root = document.documentElement;
+        for (var key in data.vars) {
+          if (Object.prototype.hasOwnProperty.call(data.vars, key) && key.indexOf('--brand-') === 0) {
+            root.style.setProperty(key, data.vars[key]);
+          }
+        }
+        if (data.themeColor) {
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', data.themeColor);
+        }
+      } catch (error) { /* storage unavailable — keep the default palette */ }
+    })();
   </script>
 
   <style type="text/tailwindcss">
@@ -84,12 +128,13 @@
   <header class="border-b border-slate-200/80 bg-white/85 backdrop-blur">
     <div class="mx-auto flex max-w-3xl items-center gap-3 px-4 py-3 sm:px-6">
       <a href="./" class="flex items-center gap-2.5 rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
-        <span class="grid h-10 w-10 place-items-center rounded-xl bg-brand-600 text-white shadow-sm">
-          <i class="fa-solid fa-bag-shopping" aria-hidden="true"></i>
+        <span class="grid h-10 w-10 place-items-center overflow-hidden rounded-xl bg-brand-600 text-white shadow-sm">
+          <i id="brand-icon" class="fa-solid fa-bag-shopping" aria-hidden="true"></i>
+          <img id="brand-logo" class="hidden h-full w-full object-cover" alt="" referrerpolicy="no-referrer" decoding="async" />
         </span>
         <span class="leading-tight">
-          <span class="block text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">Jastip Lokal</span>
-          <span class="block text-[10px] font-bold uppercase tracking-[0.18em] text-brand-600">Indonesia</span>
+          <span id="brand-name" class="block text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">Jastip Lokal</span>
+          <span id="brand-subtitle" class="block text-[10px] font-bold uppercase tracking-[0.18em] text-brand-600">Indonesia</span>
         </span>
       </a>
 
@@ -264,7 +309,7 @@
 
   <footer class="border-t border-slate-200 bg-white">
     <div class="mx-auto max-w-3xl px-4 py-8 text-center text-xs text-slate-500 sm:px-6">
-      <p class="font-semibold text-slate-700">Jastip Lokal Indonesia</p>
+      <p id="footer-brand" class="font-semibold text-slate-700">Jastip Lokal Indonesia</p>
       <p id="footer-tagline" class="mt-1 hidden"></p>
       <p class="mt-2">
         <a href="./" class="font-semibold text-brand-700 hover:underline">Lihat katalog</a>

@@ -209,6 +209,9 @@
         <button id="tab-bank" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-bank" data-tab="bank">
           <i class="fa-solid fa-building-columns mr-1.5" aria-hidden="true"></i> Bank
         </button>
+        <button id="tab-tampilan" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-tampilan" data-tab="tampilan">
+          <i class="fa-solid fa-palette mr-1.5" aria-hidden="true"></i> Tampilan
+        </button>
         <button id="tab-setting" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-setting" data-tab="setting">
           <i class="fa-solid fa-gear mr-1.5" aria-hidden="true"></i> Setting
         </button>
@@ -774,6 +777,127 @@
           </div>
         </section>
 
+        <!-- ---------------- TAMPILAN ---------------- -->
+        <section id="panel-tampilan" role="tabpanel" aria-labelledby="tab-tampilan" class="hidden space-y-5">
+          <form id="branding-form" class="card p-5 sm:p-6" novalidate>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="text-base font-extrabold text-slate-900">Tampilan Toko</h2>
+                <p class="mt-0.5 text-xs text-slate-500">
+                  Nama, logo, banner, footer, dan warna untuk halaman pembeli. Panel admin tetap memakai warna fungsional.
+                </p>
+              </div>
+            </div>
+
+            <p id="branding-note" class="mt-3 hidden rounded-xl bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 ring-1 ring-amber-200"></p>
+
+            <div class="mt-5 rounded-2xl border border-slate-200 p-4">
+              <p class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Pratinjau</p>
+              <div class="mt-2 flex items-center gap-2.5">
+                <span data-brand-preview-mark class="grid h-10 w-10 place-items-center rounded-xl text-white shadow-sm">
+                  <i data-brand-preview-icon class="fa-solid fa-bag-shopping" aria-hidden="true"></i>
+                </span>
+                <span class="leading-tight">
+                  <span data-brand-preview-name class="block text-sm font-extrabold tracking-tight text-slate-900"></span>
+                  <span data-brand-preview-subtitle class="block text-[10px] font-bold uppercase tracking-[0.18em]"></span>
+                </span>
+              </div>
+              <div data-brand-preview-banner class="mt-3 rounded-xl p-3 text-white">
+                <p class="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.18em] text-white/80">
+                  <i data-brand-preview-banner-icon class="fa-solid fa-plane-departure" aria-hidden="true"></i>
+                  <span data-brand-preview-banner-label></span>
+                </p>
+              </div>
+              <p class="mt-2 text-[11px] text-slate-500">
+                Footer: <span data-brand-preview-footer class="font-semibold text-slate-700"></span>
+              </p>
+            </div>
+
+            <div class="mt-5 grid gap-4 sm:grid-cols-2">
+              <div>
+                <label class="label" for="brand-site-name">Nama situs</label>
+                <input id="brand-site-name" name="site_name" type="text" maxlength="60" class="field" placeholder="Jastip Lokal Indonesia" />
+                <p class="mt-1 text-[11px] text-slate-500">Dipakai di judul halaman, header, dan footer.</p>
+              </div>
+              <div>
+                <label class="label" for="brand-header-subtitle">Baris kedua header</label>
+                <input id="brand-header-subtitle" name="header_subtitle" type="text" maxlength="40" class="field" placeholder="Indonesia" />
+              </div>
+
+              <div class="sm:col-span-2">
+                <label class="label" for="brand-title-template">Template judul &lt;title&gt;</label>
+                <input id="brand-title-template" name="title_template" type="text" maxlength="120" class="field" placeholder="Jastip {city} — {site}" />
+                <p class="mt-1 text-[11px] text-slate-500">
+                  Token: <code>{site}</code> nama situs, <code>{city}</code> kota trip aktif.
+                  Tanpa <code>{city}</code> judul tidak berubah per kota.
+                </p>
+              </div>
+
+              <div class="sm:col-span-2">
+                <label class="label" for="brand-meta-description">Meta description</label>
+                <textarea id="brand-meta-description" name="meta_description" rows="3" maxlength="300" class="field resize-y"
+                          placeholder="Ringkasan toko untuk hasil pencarian dan pratinjau tautan."></textarea>
+                <p class="mt-1 text-[11px] text-slate-500">Dipakai mesin pencari dan pratinjau tautan. Kosongkan untuk menghapus.</p>
+              </div>
+
+              <div class="sm:col-span-2">
+                <label class="label" for="brand-meta-keywords">Meta keywords <span class="font-normal text-slate-400">(opsional)</span></label>
+                <input id="brand-meta-keywords" name="meta_keywords" type="text" maxlength="300" class="field" placeholder="jastip, titip beli, oleh-oleh" />
+                <p class="mt-1 text-[11px] text-slate-500">
+                  Mesin pencari modern mengabaikan meta keywords; nilainya kecil. Isi hanya jika perlu.
+                </p>
+              </div>
+
+              <div>
+                <label class="label" for="brand-header-icon">Ikon header (Font Awesome)</label>
+                <input id="brand-header-icon" name="header_icon" type="text" maxlength="80" class="field" placeholder="fa-solid fa-bag-shopping" />
+              </div>
+              <div>
+                <label class="label" for="brand-logo-url">URL logo (opsional)</label>
+                <input id="brand-logo-url" name="logo_url" type="url" maxlength="500" class="field" placeholder="https://…/logo.png" />
+                <p class="mt-1 text-[11px] text-slate-500">Jika diisi, logo menggantikan ikon dan dipakai sebagai favicon.</p>
+              </div>
+
+              <div>
+                <label class="label" for="brand-banner-icon">Ikon banner trip</label>
+                <input id="brand-banner-icon" name="banner_icon" type="text" maxlength="80" class="field" placeholder="fa-solid fa-plane-departure" />
+              </div>
+              <div>
+                <label class="label" for="brand-banner-label">Label banner trip</label>
+                <input id="brand-banner-label" name="banner_label" type="text" maxlength="60" class="field" placeholder="Jastip Spesial" />
+              </div>
+
+              <div class="sm:col-span-2">
+                <label class="label" for="brand-footer-brand">Teks brand footer</label>
+                <input id="brand-footer-brand" name="footer_brand" type="text" maxlength="60" class="field" placeholder="Jastip Lokal Indonesia" />
+                <p class="mt-1 text-[11px] text-slate-500">Kosongkan untuk menyembunyikan baris ini.</p>
+              </div>
+
+              <div class="sm:col-span-2">
+                <label class="label" for="brand-theme">Skema warna</label>
+                <div class="flex flex-wrap items-center gap-2">
+                  <select id="brand-theme" name="theme" class="field max-w-xs"></select>
+                  <button id="brand-theme-reset" type="button" class="btn-ghost px-3 py-2 text-xs">Kembalikan default</button>
+                </div>
+                <p class="mt-1 text-[11px] text-slate-500">Preset dengan kontras aman. Hanya memengaruhi halaman pembeli.</p>
+              </div>
+            </div>
+
+            <div id="branding-error" class="mt-4 hidden items-start gap-2 rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 ring-1 ring-rose-200" role="alert">
+              <i class="fa-solid fa-circle-exclamation mt-0.5" aria-hidden="true"></i>
+              <span id="branding-error-text"></span>
+            </div>
+
+            <div class="mt-5 flex flex-wrap items-center gap-3">
+              <button id="branding-submit" type="submit" class="btn-primary">
+                <span id="branding-submit-spinner" class="hidden"><i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i></span>
+                <span id="branding-submit-label">Simpan tampilan</span>
+              </button>
+              <span id="branding-saved-at" class="text-xs text-slate-500"></span>
+            </div>
+          </form>
+        </section>
+
         <!-- ---------------- SETTING ---------------- -->
         <section id="panel-setting" role="tabpanel" aria-labelledby="tab-setting" class="hidden space-y-5">
           <form id="settings-form" class="card p-5 sm:p-6" novalidate>
@@ -1003,6 +1127,10 @@
 
   <template id="tpl-setting-terms-note">
     Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.17.0-terms-consent.sql</code>.
+  </template>
+
+  <template id="tpl-branding-note">
+    Kolom <code>branding</code> belum ada di database. Jalankan <code>supabase/migrations/0.30.0-branding-theme.sql</code>.
   </template>
 
   <!-- ===================== DIALOGS ===================== -->

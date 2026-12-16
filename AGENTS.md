@@ -372,6 +372,77 @@ already contain `Tanpa kurir (Ambil sendiri)`, and skips an append that would
 exceed 5000 characters. A blank `terms_text` is the admin's "no terms" choice
 and is never resurrected. `schema.sql` carries the same section in its seed.
 
+### Branding, SEO meta and colour presets (0.30.0)
+
+The buyer-facing brand is one jsonb bundle on the settings singleton:
+`trip_settings.branding`. It holds `site_name`, `header_subtitle`,
+`title_template`, `meta_description`, `meta_keywords`, `header_icon`,
+`logo_url`, `banner_icon`, `banner_label`, `footer_brand` and `theme`.
+
+One column, not eleven. These are presentational values with no joins, no
+relational integrity and no money/PII, so a per-column CHECK buys little and
+would make the panel's column-fallback chain eight steps longer. The migration
+adds the column, a `jsonb_typeof = 'object'` + 8 KB check, and a backfill that
+only fills an **empty** bundle, so a re-run never overwrites an admin's edits.
+`footer_tagline` stays its own column; it is the second footer line and is
+edited on Setting, while `footer_brand` is the bold brand line on Tampilan.
+
+`normalizeBranding()` in `config.js` is the single source of truth for shapes
+and limits. Both the admin (pre-save) and the storefront/`cek` (on read) run
+through it. Structural fields (`site_name`, `header_subtitle`, `title_template`,
+icons, `banner_label`, `theme`) fall back to the built-in defaults when blank;
+optional fields (`logo_url`, `meta_description`, `meta_keywords`,
+`footer_brand`) honour an explicit blank so the admin can clear them — blank
+footer brand hides the element, the same "blank means blank" rule as the
+tagline. Values are trimmed, whitespace-collapsed, control-character-stripped
+and length-capped. The Font Awesome class is sanitised to one style + one icon
+(`sanitizeFaClass`), and a logo URL must pass `safeImageUrl()` (http/https);
+both are re-checked in `applyBranding`.
+
+`buildBrandTitle()` fills `{site}` and `{city}`. With no city the `{city}` form
+collapses to the static tagline rather than leaving a dangling placeholder, so
+the old "Jastip {city} — …" title still appears for an active trip and the
+generic title when there is none. `app.js` passes the city from the trip, and
+`cek.html` sets its own "Cek Pesanan — {site}" title with `title: false`.
+
+**Colour presets are data, not code.** `THEMES` in `config.js` carries four
+full 50–900 ramps (teal default, terracotta, amber, navy). Buyer pages map
+`brand-N` to `rgb(var(--brand-N) / <alpha-value>)`, which keeps the opacity
+utilities (`bg-brand-700/90`, `ring-brand-500/20`, `shadow-brand-900/10`) working
+where a plain `var(--brand-600)` would drop the alpha. `applyTheme()` sets the
+ten variables plus `theme-color` and caches the resolved values in
+`localStorage['jastip.theme.v1']`; an inline `<head>` script restores them
+before first paint so a reload does not flash the default. A preset is only
+applied when its key is known — `normalizeTheme()` maps anything else to
+`teal`. Every preset's `500`, `600` and `700` stops are checked for AA contrast
+against white in `tests/regression.test.mjs`, because the banner gradient runs
+`800 → 700 → 500` under white text and the buttons are `600` with white text.
+
+The **admin panel stays on its fixed functional palette** on purpose: the status
+pills, quota badges and destructive buttons use semantic emerald/rose/amber, and
+an operator reading dense tables benefits from stable contrast. The Tampilan
+tab previews the buyer theme with the preset hexes directly, so the panel
+itself never re-themes. If that ever changes, the mechanism is shared and only
+the admin page's Tailwind config needs the `var()` mapping.
+
+The favicon reuses the logo when it is a safe http(s) URL; otherwise
+`faviconHref()` generates a letter-mark SVG (site initial, preset colour) as a
+`data:` URI, which the existing `img-src data:` CSP already allows. The Font
+Awesome icon is **not** rendered into a favicon — that needs the webfont on a
+canvas and is not worth the fragility. A blank `logo_url` keeps the icon.
+
+`cek.js` reads `branding` in its own small `trip_settings` select (the lookup
+payload does not carry it) and applies it with `{ meta: false }` so the page
+keeps its own `noindex` description. A database without the column returns null
+and the page keeps its built-in defaults.
+
+The Tampilan tab probes the column through the same `TRIP_COLUMN_SETS`
+walk-back as the other settings: a pre-0.30 database shows the note from
+`tpl-branding-note`, locks the form, and the storefront/`cek` keep their
+defaults. Frontend-first is safe. Apply
+`supabase/migrations/0.30.0-branding-theme.sql` before deploying if you want the
+tab live on day one.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
@@ -1043,7 +1114,8 @@ Run these in order, and all of them are safe to re-run:
    `0.25.0-invoice-lookup.sql`, `0.26.0-order-fee-receipts.sql`,
    `0.26.1-order-receipts-storage.sql`,
    `0.27.0-order-purchase-receipts.sql`,
-   `0.29.0-manual-couriers.sql`) — an existing project needs these even
+   `0.29.0-manual-couriers.sql`,
+   `0.30.0-branding-theme.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
