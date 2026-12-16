@@ -443,6 +443,18 @@ defaults. Frontend-first is safe. Apply
 `supabase/migrations/0.30.0-branding-theme.sql` before deploying if you want the
 tab live on day one.
 
+Verified live on 2026-12-16 against the staging project, with the migration
+applied in the SQL Editor and `main` deployed to Pages. The storefront and
+`cek.html` painted the teal defaults (header, banner label, footer brand and
+tagline). The Tampilan tab loaded the live bundle with no migration note;
+saving `Navy` plus a temporary site name updated the in-form preview, showed
+"Tampilan toko disimpan." with a timestamp, and both buyer pages picked up the
+new name and navy ramp on reload. The bundle was then restored byte-for-byte
+through the admin's authenticated `PATCH` (the anon read matched the pre-test
+object) and the storefront returned to teal. `user01@example.com` (non-admin)
+saw "Akun ini tidak terdaftar sebagai admin." with no dashboard, and the admin
+session ended cleanly.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
