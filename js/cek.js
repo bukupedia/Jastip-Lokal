@@ -95,6 +95,11 @@ const LookupApi = (() => {
 const LookupUI = (() => {
   const els = {};
   let invoice = null;
+  let lastOrder = null;
+  // The lookup payload carries no branding (it is trip config, not order data),
+  // so the page reads it separately and keeps the normalised bundle here for
+  // the invoice heading and footer note.
+  let branding = normalizeBranding(null);
 
   /** Status -> badge tone. Unknown statuses fall back to the in-progress look. */
   const STATUS_TONE = Object.freeze({
@@ -330,7 +335,7 @@ const LookupUI = (() => {
     const header = invoiceEl('div', 'flex items-start justify-between gap-4 border-b border-slate-100 pb-3');
     const brand = invoiceEl('div');
     brand.append(
-      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', 'Jastip Lokal'),
+      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', summary.siteName || 'Jastip Lokal'),
       invoiceEl('p', 'text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600', 'Invoice pesanan')
     );
     const meta = invoiceEl('div', 'text-right text-[11px] text-slate-500');
@@ -338,6 +343,14 @@ const LookupUI = (() => {
       invoiceEl('p', 'font-mono text-xs font-bold text-slate-800', summary.code || '—'),
       invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt) : '')
     );
+    // The workflow status stays off the bill; a voided order still has to say so.
+    if (summary.cancelled) {
+      meta.append(invoiceEl(
+        'p',
+        'mt-1 inline-flex rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700 ring-1 ring-rose-200',
+        'Dibatalkan'
+      ));
+    }
     header.append(brand, meta);
     sheet.append(header);
 
@@ -380,24 +393,34 @@ const LookupUI = (() => {
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
     if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
-    totals.append(invoiceRow('Status', summary.statusText));
     sheet.append(totals);
-    sheet.append(invoiceEl(
-      'p',
-      'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
-      'Komplain kerusakan/kekurangan barang wajib menyertakan video unboxing tanpa jeda sejak paket masih tersegel.'
-    ));
+
+    if (summary.invoiceNote) {
+      sheet.append(invoiceEl(
+        'p',
+        'mt-4 whitespace-pre-line border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-500',
+        summary.invoiceNote
+      ));
+    }
     return sheet;
   };
 
   const renderInvoiceSheet = (order) => {
+    lastOrder = order ?? null;
     invoice = invoiceSummary(order, {
       items: Array.isArray(order?.items) ? order.items : [],
       fees: Array.isArray(order?.fees) ? order.fees : [],
       includeCustomer: false,
+      branding,
     });
     els.invoicePrint?.replaceChildren(buildInvoiceSheet(invoice));
     return invoice;
+  };
+
+  /** The branding read can land after the first result; repaint the invoice then. */
+  const setBranding = (value) => {
+    branding = normalizeBranding(value);
+    if (lastOrder) renderInvoiceSheet(lastOrder);
   };
 
   const currentInvoice = () => invoice;
@@ -480,6 +503,7 @@ const LookupUI = (() => {
     renderResult,
     hideResult,
     currentInvoice,
+    setBranding,
     setActionNote,
   };
 })();
@@ -594,7 +618,7 @@ const LookupApp = (() => {
     const summary = LookupUI.currentInvoice();
     if (!summary) return;
     const text = invoiceText(summary);
-    const title = `Invoice ${summary.code || 'Jastip Lokal'}`;
+    const title = `Invoice ${summary.code || summary.siteName || 'Jastip Lokal'}`;
     LookupUI.setActionNote('');
 
     if (typeof navigator.share === 'function') {
@@ -659,6 +683,7 @@ const LookupApp = (() => {
     LookupApi.fetchFooterTagline().then(renderFooterTagline);
     LookupApi.fetchBranding().then((branding) => {
       applyBranding(branding, { meta: false, title: false });
+      LookupUI.setBranding(branding);
       document.title = `Cek Pesanan — ${normalizeBranding(branding).site_name}`;
     });
   };

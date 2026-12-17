@@ -49,7 +49,7 @@ const configCtx = vm.createContext({
   window: { location: { href: 'https://example.test/' } },
 });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, DEFAULT_BRANDING, BRANDING_LIMITS };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS };`,
   configCtx
 );
 const {
@@ -70,7 +70,7 @@ const {
   formatBankAccount, formatBankAccounts, debounce, tripCode,
   sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah,
   normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref,
-  hexToRgbTriplet, THEMES, DEFAULT_THEME, DEFAULT_BRANDING, BRANDING_LIMITS,
+  hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS,
 } = configCtx.__c;
 
 const migration015 = read('supabase/migrations/0.15.0-disiapkan-tracking-templates-taxonomy.sql');
@@ -2973,7 +2973,55 @@ check('the invoice adds items, jastip fees and additional fees', () => {
   assert.ok(text.includes(`Total: ${formatRupiah(60000)}`));
   assert.ok(text.includes('Parkir'));
   assert.ok(text.includes(`Sisa: ${formatRupiah(30000)}`));
-  assert.ok(text.includes('Status: DP Dikonfirmasi'));
+  assert.ok(!text.includes('Status:'), 'the workflow status is not printed on the bill');
+});
+
+check('the invoice heading and note follow the branding bundle', () => {
+  const order = {
+    order_code: 'JL261217-ABC123',
+    total_amount: 60000,
+    dp_amount: 30000,
+    remaining_amount: 30000,
+    payment_scheme: 'DP',
+    status: 'DP_PAID',
+  };
+  const branded = invoiceSummary(order, {
+    items: [{ name: 'Kopi', quantity: 1, price: 60000, fee: 0 }],
+    branding: {
+      site_name: 'Titipan Rasa',
+      invoice_note: 'Baris satu.\nBaris dua.\n\nBaris tiga.',
+    },
+  });
+  assert.equal(branded.siteName, 'Titipan Rasa');
+  assert.equal(branded.invoiceNote, 'Baris satu.\nBaris dua.\n\nBaris tiga.', 'line breaks survive');
+  const text = invoiceText(branded);
+  assert.ok(text.startsWith('INVOICE Titipan Rasa'), 'the plain-text heading follows the site name');
+  assert.ok(text.includes('\nBaris satu.\nBaris dua.'), 'the note is appended with its lines');
+
+  const blankNote = invoiceSummary(order, { branding: { site_name: 'Titipan Rasa', invoice_note: '   ' } });
+  assert.equal(blankNote.invoiceNote, '', 'an explicit blank hides the note');
+  assert.ok(!invoiceText(blankNote).includes('Baris satu'));
+
+  const unbranded = invoiceSummary(order);
+  assert.equal(unbranded.siteName, DEFAULT_BRANDING.site_name, 'no bundle keeps the built-in name');
+  assert.ok(invoiceText(unbranded).startsWith('INVOICE Jastip Lokal Indonesia'));
+  assert.equal(unbranded.invoiceNote, DEFAULT_BRANDING.invoice_note, 'older records get the default note');
+});
+
+check('a cancelled invoice says so without a status row', () => {
+  const summary = invoiceSummary({
+    order_code: 'JL261217-CANCEL',
+    status: 'CANCELLED',
+    payment_scheme: 'DP',
+    total_amount: 50000,
+    dp_amount: 25000,
+    remaining_amount: 25000,
+  });
+  assert.equal(summary.cancelled, true);
+  const text = invoiceText(summary);
+  assert.ok(text.includes('DIBATALKAN'), 'a voided bill carries a warning');
+  assert.ok(!text.includes('Status:'));
+  assert.ok(!invoiceText(invoiceSummary({ status: 'DP_PAID' })).includes('DIBATALKAN'));
 });
 
 check('a full-payment invoice has nothing left to collect', () => {
@@ -2991,7 +3039,7 @@ check('a full-payment invoice has nothing left to collect', () => {
   assert.equal(summary.schemeText, 'Pembayaran penuh');
   assert.equal(summary.showRemaining, false);
   assert.ok(!invoiceText(summary).includes('Sisa:'));
-  assert.ok(invoiceText(summary).includes('Status: Lunas'));
+  assert.ok(!invoiceText(summary).includes('Status:'), 'a settled bill has no status line');
 
   const cancelled = invoiceSummary({
     status: 'CANCELLED', payment_scheme: 'DP', total_amount: 50000, dp_amount: 25000, remaining_amount: 25000,
@@ -3058,6 +3106,12 @@ check('the admin panel ships the fee and invoice controls', () => {
   assert.match(adminSrc, /feesButton\.classList\.toggle\('hidden', final \|\| !AdminApi\.supportsOrderFees\(\)\)/);
   assert.match(adminSrc, /data-invoice/, 'the invoice button is wired');
   assert.match(adminSrc, /invoiceSummary\(order,/, 'the invoice uses the shared model');
+  assert.match(adminSrc, /branding: AdminStore\.get\(\)\.trip\?\.branding/, 'the admin invoice follows the Tampilan bundle');
+  assert.match(adminSrc, /summary\.siteName \|\| 'Jastip Lokal'/, 'the invoice heading falls back to the brand name');
+  assert.match(adminSrc, /summary\.cancelled/, 'a voided invoice carries a badge');
+  assert.doesNotMatch(adminSrc, /invoiceRow\('Status'/, 'the bill no longer prints the workflow status');
+  assert.match(adminSrc, /whitespace-pre-line[\s\S]{0,120}summary\.invoiceNote|summary\.invoiceNote[\s\S]{0,80}whitespace-pre-line/,
+    'the note keeps its lines');
   assert.match(adminSrc, /invoiceText\(invoiceRequest\.summary\)/, 'sharing uses the plain-text invoice');
   assert.match(adminSrc, /navigator\.share/, 'Web Share is offered');
   assert.match(adminSrc, /navigator\.clipboard\.writeText/, 'clipboard is the fallback');
@@ -3072,6 +3126,12 @@ check('cek.html shows fees and can print the invoice', () => {
   assert.match(cekSrc, /renderFees\(order\?\.fees\)/);
   assert.match(cekSrc, /invoiceSummary\(order,/, 'the buyer invoice uses the shared model');
   assert.match(cekSrc, /invoiceText\(summary\)/, 'sharing uses the plain-text invoice');
+  assert.match(cekSrc, /LookupUI\.setBranding\(branding\)/, 'the page feeds branding into the invoice');
+  assert.match(cekSrc, /branding,\n\s*\}\);/, 'the invoice summary receives the bundle');
+  assert.match(cekSrc, /const setBranding = \(value\)/, 'a late branding read repaints the invoice');
+  assert.match(cekSrc, /summary\.siteName \|\| 'Jastip Lokal'/, 'the heading follows the site name');
+  assert.doesNotMatch(cekSrc, /invoiceRow\('Status'/, 'the buyer bill has no workflow status');
+  assert.match(cekSrc, /summary\.invoiceNote/, 'the buyer bill prints the admin note');
   assert.match(cekSrc, /body\.classList\.add\('printing-invoice'\)/, 'print toggles the print sheet');
   assert.doesNotMatch(cekSrc, /\.innerHTML\s*=/, 'the lookup still never assigns innerHTML');
   assert.doesNotMatch(cekSrc, /insertAdjacentHTML/, 'the lookup still never inserts HTML');
@@ -3304,6 +3364,22 @@ check('normalizeBranding bounds every field and strips control characters', () =
   assert.doesNotMatch(normalizeBranding({ site_name: 'A\u0000B\nC' }).site_name, /[\u0000-\u001f]/);
 });
 
+check('the invoice note keeps line breaks, is bounded, and can be cleared', () => {
+  assert.equal(BRANDING_LIMITS.invoice_note, 500);
+  assert.equal(normalizeBranding(null).invoice_note, DEFAULT_BRANDING.invoice_note,
+    'an older bundle without the key keeps the built-in note');
+
+  const kept = normalizeBranding({ invoice_note: '  Baris satu.\r\n\r\n\r\n  Baris dua.  ' });
+  assert.equal(kept.invoice_note, 'Baris satu.\n\nBaris dua.', 'CRLF becomes LF and blank runs collapse');
+
+  assert.equal(normalizeBranding({ invoice_note: '' }).invoice_note, '', 'blank hides the note');
+  assert.equal(normalizeBranding({ invoice_note: '   \n  ' }).invoice_note, '', 'whitespace hides the note');
+
+  const long = normalizeBranding({ invoice_note: 'x'.repeat(900) }).invoice_note;
+  assert.equal(long.length, BRANDING_LIMITS.invoice_note);
+  assert.doesNotMatch(normalizeBranding({ invoice_note: 'A\u0000B' }).invoice_note, /[\u0000-\u0008]/);
+});
+
 check('sanitizeFaClass accepts one icon and rejects junk', () => {
   assert.equal(sanitizeFaClass('fa-solid fa-plane-departure'), 'fa-solid fa-plane-departure');
   assert.equal(sanitizeFaClass('fa-brands fa-whatsapp'), 'fa-brands fa-whatsapp');
@@ -3323,6 +3399,24 @@ check('normalizeTheme keeps known presets and falls back on unknown', () => {
       assert.match(preset.colors[stop], /^#[0-9a-f]{6}$/i, `${key}-${stop} is a hex colour`);
       assert.equal(hexToRgbTriplet(preset.colors[stop]).split(' ').length, 3);
     }
+  }
+});
+
+check('the palette offers six distinct presets and keeps amber readable', () => {
+  const keys = Object.keys(THEMES);
+  assert.equal(keys.length, 6, 'six presets fill the 2x3 swatch grid');
+  ['teal', 'terracotta', 'navy', 'berry', 'indigo', 'charcoal'].forEach((key) => {
+    assert.ok(keys.includes(key), `${key} is offered`);
+  });
+  assert.ok(!keys.includes('amber'), 'amber was dropped: too close to terracotta');
+  assert.equal(normalizeTheme('amber'), THEME_ALIASES.amber, 'an old amber record keeps a warm palette');
+  assert.equal(THEME_ALIASES.amber, 'terracotta');
+
+  const shades = keys.map((key) => THEMES[key].colors['600']);
+  assert.equal(new Set(shades).size, keys.length, 'no two presets share a primary colour');
+  for (const key of keys) {
+    assert.ok(THEMES[key].label, `${key} has a swatch label`);
+    assert.ok(THEMES[key].hint, `${key} explains when to pick it`);
   }
 });
 
@@ -3382,6 +3476,48 @@ check('the admin panel stays on its functional palette', () => {
     assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
   });
   assert.doesNotMatch(adminHtml, /rgb\(var\(--brand-/, 'the admin palette is deliberately not themed');
+});
+
+check('the Tampilan tab groups identity, icons, banner, footer/invoice and colours', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  ['brand-invoice-note', 'brand-banner-icon-picks', 'brand-theme', 'brand-theme-reset',
+   'brand-footer-brand', 'brand-banner-icon'].forEach((id) => {
+    assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
+  });
+
+  const note = adminDoc.getElementById('brand-invoice-note');
+  assert.equal(note.tagName, 'TEXTAREA');
+  assert.equal(note.getAttribute('maxlength'), '500');
+  assert.match(note.getAttribute('placeholder') || '', /unboxing/i);
+
+  // The invoice note sits in the same group as the footer brand.
+  const group = note.closest('fieldset');
+  assert.ok(group?.contains(adminDoc.getElementById('brand-footer-brand')), 'footer brand and invoice note share a group');
+  assert.match(group.querySelector('legend')?.textContent ?? '', /footer/i);
+
+  const picks = adminDoc.getElementById('brand-banner-icon-picks');
+  const icons = [...picks.querySelectorAll('[data-banner-icon]')].map((button) => button.dataset.bannerIcon);
+  ['fa-solid fa-plane-departure', 'fa-solid fa-train', 'fa-solid fa-car-side', 'fa-solid fa-ship',
+   'fa-solid fa-bag-shopping', 'fa-solid fa-ticket', 'fa-solid fa-gift'].forEach((icon) => {
+    assert.ok(icons.includes(icon), `quick-pick ${icon} is offered`);
+  });
+  picks.querySelectorAll('button').forEach((button) => {
+    assert.equal(button.getAttribute('type'), 'button', 'a quick-pick never submits the form');
+    assert.ok(button.getAttribute('aria-label'), 'each quick-pick is labelled for screen readers');
+    assert.equal(sanitizeFaClass(button.dataset.bannerIcon), button.dataset.bannerIcon);
+  });
+
+  const bannerGroup = adminDoc.getElementById('brand-banner-icon').closest('fieldset');
+  const browseLink = bannerGroup.querySelector('a[href*="fontawesome.com/search"]');
+  assert.ok(browseLink, 'the helper links to the icon browser');
+  assert.equal(browseLink.getAttribute('target'), '_blank');
+  assert.match(browseLink.getAttribute('rel') || '', /noopener/);
+  assert.match(bannerGroup.textContent, /fa-solid fa-plane-departure/, 'the helper names the default icon');
+
+  assert.equal(adminDoc.getElementById('brand-theme').tagName, 'DIV', 'the palette is a swatch grid, not a select');
+  assert.match(adminSrc, /peer-checked:border-slate-900/, 'the chosen swatch is marked');
+  assert.match(adminSrc, /input\.name = 'theme'/, 'each swatch is a radio input');
+  assert.doesNotMatch(adminSrc, /brandTheme\.value/, 'nothing reads the old select value');
 });
 
 check('storefront and lookup consume the branding bundle', () => {

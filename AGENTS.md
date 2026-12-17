@@ -405,8 +405,9 @@ the old "Jastip {city} — …" title still appears for an active trip and the
 generic title when there is none. `app.js` passes the city from the trip, and
 `cek.html` sets its own "Cek Pesanan — {site}" title with `title: false`.
 
-**Colour presets are data, not code.** `THEMES` in `config.js` carries four
-full 50–900 ramps (teal default, terracotta, amber, navy). Buyer pages map
+**Colour presets are data, not code.** `THEMES` in `config.js` carries six
+full 50–900 ramps (teal default, terracotta, navy, berry, indigo, charcoal —
+0.31.0 dropped amber). Buyer pages map
 `brand-N` to `rgb(var(--brand-N) / <alpha-value>)`, which keeps the opacity
 utilities (`bg-brand-700/90`, `ring-brand-500/20`, `shadow-brand-900/10`) working
 where a plain `var(--brand-600)` would drop the alpha. `applyTheme()` sets the
@@ -454,6 +455,69 @@ through the admin's authenticated `PATCH` (the anon read matched the pre-test
 object) and the storefront returned to teal. `user01@example.com` (non-admin)
 saw "Akun ini tidak terdaftar sebagai admin." with no dashboard, and the admin
 session ended cleanly.
+
+### Tampilan polish, invoice branding and six presets (0.31.0)
+
+Frontend-only: `invoice_note` rides inside the existing `branding` jsonb, and
+the two new presets need no column, so there is no SQL to apply.
+
+The form is five `<fieldset>` groups — *Identitas & SEO*, *Ikon & logo*,
+*Banner trip*, *Footer & invoice*, *Skema warna* — so a long tab reads as short
+sections on a phone. The footer brand and the invoice note share the last
+content group because they are the same kind of thing: site copy that prints.
+`setBrandingAvailable()` still disables every `input`/`textarea`/`select`/
+`button` in the form on a pre-0.30 database, which is why the quick-pick buttons
+are disabled there too.
+
+`Ikon banner trip` carries seven quick-picks (`data-banner-icon` on
+`#brand-banner-icon-picks`) that write into the same text field; they are
+`type="button"` so a tap never submits the form, and each has an `aria-label`.
+The helper text names the `fa-solid fa-…` format, links to the Font Awesome
+free-solid browser (`target="_blank" rel="noopener"`; CSP allows links) and
+states the fallback. That fallback is real now: `readBrandingForm()` stores
+`sanitizeFaClass(value)` instead of rejecting junk, so a typo saves as the
+default icon and the live preview shows it before the save. The logo URL is
+still validated because a bad URL would break the `<img>` and the favicon.
+
+**Colour presets are a swatch grid, not a select.** `#brand-theme` is a
+`<div>` filled once from `THEMES` by `renderBrandingThemeOptions()`; each preset
+is a radio (`name="theme"`) with `peer` styling so `peer-checked:` marks the
+active chip. The grid is `grid-cols-2` on mobile and `sm:grid-cols-3` on
+desktop (2×3 / 3×2). `renderBrandingThemeOptions()` only re-checks the current
+radio on later calls, so filling the form cannot discard a tap, and
+`selectedBrandingTheme()` / `setBrandingTheme()` are the only readers/writers
+(`AdminApp` calls them through `AdminUI`, same rule as `categoryList()`).
+
+Six presets: Teal (default), Terracotta, Navy, Berry, Indigo, Charcoal. `Amber`
+was dropped because it read too close to Terracotta. A stored `amber` is not an
+error: `normalizeTheme()` maps it through `THEME_ALIASES` to `terracotta`, so an
+old record keeps a warm palette. Every preset still has to clear AA contrast
+for white text at `500`/`600`/`700` — the test loops `THEMES`, so a new preset
+cannot land unchecked.
+
+`branding.invoice_note` (≤ 500 chars) is the multi-line footer of the invoice.
+It is an *optional* field: an explicit blank clears it and hides the paragraph,
+while a bundle without the key gets `DEFAULT_BRANDING.invoice_note` (the
+unboxing sentence `cek.html` used to hard-code). `normalizeBranding()` has a
+`multiline()` variant for it — CRLF becomes LF, trailing spaces and blank runs
+collapse, other control characters are stripped, and line breaks survive
+because they are the point. `BRANDING_LIMITS.invoice_note` is the cap the form
+validates against.
+
+`invoiceSummary(order, { …, branding })` now carries `siteName`,
+`invoiceNote` and `cancelled`. Both builders print `siteName` (fallback
+`Jastip Lokal`) with `Invoice pesanan` underneath, so a rebranded store stops
+sending bills headed "Jastip Lokal". The admin passes
+`AdminStore.get().trip?.branding`; `cek.js` keeps the bundle it already reads in
+`LookupUI.setBranding()`, which repaints an invoice that was rendered before the
+branding read landed.
+
+**The status row is gone from the invoice.** A bill is items, fees and the
+`Dibayar`/`Sisa` totals; the workflow lives in the panel's table. A
+`CANCELLED` order keeps a small `Dibatalkan` badge in the header (and a
+`DIBATALKAN — invoice ini tidak berlaku.` line in `invoiceText()`), because a
+voided invoice must not read as active. `summary.status` / `statusText` stay in
+the model for the badges on screen; only the printed rows dropped them.
 
 ### The footer line is site copy (0.13.0)
 

@@ -1426,8 +1426,9 @@ const AdminUI = (() => {
       'panel-tampilan', 'branding-form', 'branding-note',
       'brand-site-name', 'brand-header-subtitle', 'brand-title-template',
       'brand-meta-description', 'brand-meta-keywords',
-      'brand-header-icon', 'brand-logo-url', 'brand-banner-icon', 'brand-banner-label',
-      'brand-footer-brand', 'brand-theme', 'brand-theme-reset',
+      'brand-header-icon', 'brand-logo-url', 'brand-banner-icon', 'brand-banner-icon-picks',
+      'brand-banner-label',
+      'brand-footer-brand', 'brand-invoice-note', 'brand-theme', 'brand-theme-reset',
       'branding-error', 'branding-error-text', 'branding-submit',
       'branding-submit-spinner', 'branding-submit-label', 'branding-saved-at',
       'tpl-branding-note',
@@ -1585,18 +1586,57 @@ const AdminUI = (() => {
     setTermsAvailable(AdminApi.supportsTerms());
   };
 
-  /** Populates the colour preset menu once from config.js THEMES. */
+  /**
+   * Colour presets as a swatch grid. Built once from THEMES (the palette is
+   * data, not markup) and then only re-checked, so filling the form cannot
+   * replace the radio the operator just tapped.
+   */
   const renderBrandingThemeOptions = () => {
     if (!els.brandTheme) return;
-    const current = els.brandTheme.value;
-    els.brandTheme.replaceChildren();
-    Object.entries(THEMES).forEach(([key, preset]) => {
-      const option = document.createElement('option');
-      option.value = key;
-      option.textContent = preset.label;
-      els.brandTheme.append(option);
+    if (!els.brandTheme.querySelector('input[name="theme"]')) {
+      const swatches = Object.entries(THEMES).map(([key, preset]) => {
+        const label = document.createElement('label');
+        label.className = 'relative block cursor-pointer';
+
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = 'theme';
+        input.value = key;
+        input.className = 'peer sr-only';
+
+        const face = document.createElement('span');
+        face.className = 'flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-2 transition hover:border-slate-300 peer-checked:border-slate-900 peer-checked:ring-2 peer-checked:ring-slate-900/15 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-slate-900 peer-disabled:cursor-not-allowed peer-disabled:opacity-60';
+
+        const chip = document.createElement('span');
+        chip.className = 'h-5 w-5 shrink-0 rounded-md ring-1 ring-inset ring-slate-900/10';
+        chip.style.background =
+          `linear-gradient(135deg, ${preset.colors['700']}, ${preset.colors['600']} 55%, ${preset.colors['500']})`;
+
+        const name = document.createElement('span');
+        name.className = 'truncate text-[11px] font-semibold text-slate-700';
+        name.textContent = preset.label;
+
+        face.append(chip, name);
+        label.append(input, face);
+        label.title = preset.hint || preset.label;
+        return label;
+      });
+      els.brandTheme.replaceChildren(...swatches);
+    }
+    setBrandingTheme(selectedBrandingTheme());
+  };
+
+  const selectedBrandingTheme = () => {
+    const checked = els.brandTheme?.querySelector('input[name="theme"]:checked');
+    return normalizeTheme(checked?.value);
+  };
+
+  const setBrandingTheme = (key) => {
+    if (!els.brandTheme) return;
+    const target = normalizeTheme(key);
+    els.brandTheme.querySelectorAll('input[name="theme"]').forEach((input) => {
+      input.checked = input.value === target;
     });
-    if (current && THEMES[current]) els.brandTheme.value = current;
   };
 
   /** Brand form: one jsonb bundle, so every field is filled from one object. */
@@ -1613,7 +1653,8 @@ const AdminUI = (() => {
     if (els.brandBannerIcon) els.brandBannerIcon.value = b.banner_icon;
     if (els.brandBannerLabel) els.brandBannerLabel.value = b.banner_label;
     if (els.brandFooterBrand) els.brandFooterBrand.value = b.footer_brand;
-    if (els.brandTheme) els.brandTheme.value = b.theme;
+    if (els.brandInvoiceNote) els.brandInvoiceNote.value = b.invoice_note;
+    setBrandingTheme(b.theme);
     renderBrandingPreview(b);
     setBrandingAvailable(AdminApi.supportsBranding());
   };
@@ -1651,6 +1692,11 @@ const AdminUI = (() => {
 
     const footer = document.querySelector('[data-brand-preview-footer]');
     if (footer) footer.textContent = b.footer_brand || '—';
+
+    const note = document.querySelector('[data-brand-preview-note]');
+    if (note) note.textContent = b.invoice_note;
+    const noteRow = document.querySelector('[data-brand-preview-note-row]');
+    if (noteRow) noteRow.classList.toggle('hidden', !b.invoice_note);
   };
 
   /** Without 0.30.0 there is no branding column: lock the form and say what to run. */
@@ -3891,7 +3937,7 @@ const AdminUI = (() => {
     const header = invoiceEl('div', 'flex items-start justify-between gap-4 border-b border-slate-100 pb-3');
     const brand = invoiceEl('div');
     brand.append(
-      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', 'Jastip Lokal'),
+      invoiceEl('p', 'text-base font-extrabold tracking-tight text-slate-900', summary.siteName || 'Jastip Lokal'),
       invoiceEl('p', 'text-[11px] font-semibold uppercase tracking-[0.16em] text-brand-600', 'Invoice pesanan')
     );
     const meta = invoiceEl('div', 'text-right text-[11px] text-slate-500');
@@ -3900,6 +3946,14 @@ const AdminUI = (() => {
       invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt) : ''),
       invoiceEl('p', '', summary.tripCity ? `Trip ${summary.tripCity}` : '')
     );
+    // The workflow status stays off the bill; a voided order still has to say so.
+    if (summary.cancelled) {
+      meta.append(invoiceEl(
+        'p',
+        'mt-1 inline-flex rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700 ring-1 ring-rose-200',
+        'Dibatalkan'
+      ));
+    }
     header.append(brand, meta);
     sheet.append(header);
 
@@ -3953,14 +4007,15 @@ const AdminUI = (() => {
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
     if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
-    totals.append(invoiceRow('Status', summary.statusText));
     sheet.append(totals);
 
-    sheet.append(invoiceEl(
-      'p',
-      'mt-4 border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-400',
-      'Dokumen ini dibuat dari data pesanan di panel admin.'
-    ));
+    if (summary.invoiceNote) {
+      sheet.append(invoiceEl(
+        'p',
+        'mt-4 whitespace-pre-line border-t border-slate-100 pt-2 text-[10px] leading-snug text-slate-500',
+        summary.invoiceNote
+      ));
+    }
     return sheet;
   };
 
@@ -4254,6 +4309,8 @@ const AdminUI = (() => {
     fillSettingsForm,
     fillBrandingForm,
     renderBrandingPreview,
+    selectedBrandingTheme,
+    setBrandingTheme,
     setBrandingAvailable,
     showBrandingError,
     setBrandingBusy,
@@ -5394,7 +5451,8 @@ const AdminApp = (() => {
     const bannerIcon = value(els.brandBannerIcon);
     const bannerLabel = value(els.brandBannerLabel);
     const footerBrand = value(els.brandFooterBrand);
-    const theme = value(els.brandTheme);
+    const invoiceNote = String(els.brandInvoiceNote?.value ?? '').trim();
+    const theme = AdminUI.selectedBrandingTheme();
 
     const over = (label, text, max, focus) => (
       text.length > max ? { message: `${label} maksimal ${max} karakter.`, focus } : null
@@ -5407,19 +5465,16 @@ const AdminApp = (() => {
       over('Meta keywords', keywords, BRANDING_LIMITS.meta_keywords, els.brandMetaKeywords),
       over('Label banner', bannerLabel, BRANDING_LIMITS.banner_label, els.brandBannerLabel),
       over('Teks brand footer', footerBrand, BRANDING_LIMITS.footer_brand, els.brandFooterBrand),
+      over('Catatan invoice', invoiceNote, BRANDING_LIMITS.invoice_note, els.brandInvoiceNote),
     ].find(Boolean);
     if (tooLong) return { ok: false, ...tooLong };
 
-    if (headerIcon && !sanitizeFaClass(headerIcon)) {
-      return { ok: false, message: 'Kelas ikon header tidak valid (contoh: fa-solid fa-bag-shopping).', focus: els.brandHeaderIcon };
-    }
-    if (bannerIcon && !sanitizeFaClass(bannerIcon)) {
-      return { ok: false, message: 'Kelas ikon banner tidak valid (contoh: fa-solid fa-plane-departure).', focus: els.brandBannerIcon };
-    }
     if (logoUrl && !safeImageUrl(logoUrl)) {
       return { ok: false, message: 'URL logo harus berupa alamat http(s) yang valid.', focus: els.brandLogoUrl };
     }
 
+    // An unusable icon class is not an error: normalizeBranding() drops it and
+    // the preview already shows the default, so the save cannot keep junk.
     return {
       ok: true,
       patch: {
@@ -5428,12 +5483,13 @@ const AdminApp = (() => {
         title_template: titleTemplate,
         meta_description: description,
         meta_keywords: keywords,
-        header_icon: headerIcon,
+        header_icon: sanitizeFaClass(headerIcon),
         logo_url: logoUrl,
-        banner_icon: bannerIcon,
+        banner_icon: sanitizeFaClass(bannerIcon),
         banner_label: bannerLabel,
         footer_brand: footerBrand,
-        theme: normalizeTheme(theme),
+        invoice_note: invoiceNote,
+        theme,
       },
     };
   };
@@ -5450,7 +5506,8 @@ const AdminApp = (() => {
     banner_icon: els.brandBannerIcon?.value,
     banner_label: els.brandBannerLabel?.value,
     footer_brand: els.brandFooterBrand?.value,
-    theme: els.brandTheme?.value,
+    invoice_note: els.brandInvoiceNote?.value,
+    theme: AdminUI.selectedBrandingTheme(),
   });
 
   const handleBrandingSubmit = async (event) => {
@@ -7010,6 +7067,7 @@ const AdminApp = (() => {
       fees: Array.isArray(order.order_fees) ? order.order_fees : [],
       productName: orderProductName,
       includeCustomer: true,
+      branding: AdminStore.get().trip?.branding,
     });
     invoiceRequest.order = order;
     invoiceRequest.summary = summary;
@@ -7024,7 +7082,7 @@ const AdminApp = (() => {
     const summary = invoiceRequest.summary;
     if (!summary) return;
     const text = invoiceShareText();
-    const title = `Invoice ${summary.code || 'Jastip Lokal'}`;
+    const title = `Invoice ${summary.code || summary.siteName || 'Jastip Lokal'}`;
 
     if (typeof navigator.share === 'function') {
       try {
@@ -7094,8 +7152,15 @@ const AdminApp = (() => {
       AdminUI.renderBrandingPreview(brandingPreviewFromForm());
     });
     els.brandThemeReset?.addEventListener('click', () => {
-      if (els.brandTheme) els.brandTheme.value = DEFAULT_THEME;
+      AdminUI.setBrandingTheme(DEFAULT_THEME);
       AdminUI.renderBrandingPreview(brandingPreviewFromForm());
+    });
+    els.brandBannerIconPicks?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-banner-icon]');
+      if (!button || !els.brandBannerIcon) return;
+      els.brandBannerIcon.value = button.dataset.bannerIcon;
+      AdminUI.renderBrandingPreview(brandingPreviewFromForm());
+      els.brandBannerIcon.focus();
     });
     els.courierDefault?.addEventListener('change', handleDefaultCourierChange);
     els.tripStartForm?.addEventListener('submit', handleStartTrip);

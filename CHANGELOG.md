@@ -11,6 +11,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Tampilan polish and invoice branding (0.31.0).** The **Tampilan** tab is now
+  grouped into *Identitas & SEO*, *Ikon & logo*, *Banner trip*, *Footer &
+  invoice* and *Skema warna*, so a long form reads as five short ones on a
+  phone. `Ikon banner trip` gains helper text (the `fa-solid fa-…` format, a
+  link to the Font Awesome free-solid browser, and the fallback rule) plus seven
+  quick-pick buttons (plane, train, car, ship, shopping bag, ticket, gift) that
+  write into the same field. `Catatan bawah invoice` is a 500-character
+  `<textarea>` stored inside the existing `branding` jsonb bundle — no
+  migration — and rendered with `textContent` + `whitespace-pre-line` in the
+  admin invoice, `cek.html` and `invoiceText()`; blank hides it. Older records
+  without the key fall back to the built-in unboxing note.
+- **Six colour presets (0.31.0).** `Amber` is gone (too close to Terracotta) and
+  the palette is Teal (default), Terracotta, Navy, Berry, Indigo and Charcoal,
+  shown as a 2×3 / 3×2 swatch grid built from `THEMES` rather than a `<select>`.
+  Every preset's `500`/`600`/`700` stops still clear AA contrast against white.
+  A stored `amber` resolves to `terracotta` through `THEME_ALIASES`, so an old
+  record keeps a warm palette instead of snapping back to teal.
 - **Branding, SEO meta and colour presets (0.30.0).** The admin gets a
   **Tampilan** tab that edits one `trip_settings.branding` jsonb bundle:
   `site_name`, `header_subtitle`, `title_template` (`{site}`/`{city}` tokens),
@@ -68,6 +85,20 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- **The invoice heading follows `Nama situs` (0.31.0).** Both invoice builders
+  and `invoiceText()` print `branding.site_name` (falling back to
+  `Jastip Lokal`) with `Invoice pesanan` underneath, so a rebranded store no
+  longer sends bills headed "Jastip Lokal". `cek.html` passes the branding
+  bundle it already reads into `invoiceSummary()`, and repaints an invoice that
+  was rendered before that read landed.
+- **The invoice no longer prints the order status (0.31.0).** The bill shows
+  items, fees and the `Dibayar`/`Sisa` totals only. A `CANCELLED` order keeps a
+  small `Dibatalkan` badge (and a `DIBATALKAN — invoice ini tidak berlaku.`
+  line in the shared text), because a voided invoice must not read as active.
+- **An unusable icon class falls back instead of blocking the save (0.31.0).**
+  The branding form used to reject a bad Font Awesome string; now it stores the
+  sanitised value and the preview shows the default icon, which is what the
+  helper text promises. The logo URL is still validated.
 - **`Info biaya tambahan` follows the order's remaining work.** The template is
   no longer offered on `Dibatalkan`, and on `Selesai` it only appears while a
   balance is still owed. A finished, fully paid order has nothing left to

@@ -33,7 +33,7 @@ alter table public.trip_settings
   check (jsonb_typeof(branding) = 'object' and pg_column_size(branding) <= 8000);
 
 comment on column public.trip_settings.branding is
-  'Admin-editable brand bundle: site_name, header_subtitle, title_template, meta_description, meta_keywords, header_icon, logo_url, banner_icon, banner_label, footer_brand, theme. Normalised in js/config.js.';
+  'Admin-editable brand bundle: site_name, header_subtitle, title_template, meta_description, meta_keywords, header_icon, logo_url, banner_icon, banner_label, footer_brand, invoice_note, theme. Normalised in js/config.js.';
 
 -- Backfill the existing brand copy into the new bundle so an upgrade does not
 -- change what buyers already see. Only keys that are still absent are filled,

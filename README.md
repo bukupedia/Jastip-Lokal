@@ -44,9 +44,11 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.26.0-order-fee-receipts.sql` (one optional receipt per fee),
    `0.26.1-order-receipts-storage.sql` (the private `order-receipts` bucket),
    `0.27.0-order-purchase-receipts.sql` (purchase receipts for
-   `Barang Dibeli`), and `0.29.0-manual-couriers.sql` (the two
-   `Tanpa kurir` options and their terms section). `0.28.0` is frontend-only:
-   the Produk tab filters and sort need no SQL.
+   `Barang Dibeli`), `0.29.0-manual-couriers.sql` (the two
+   `Tanpa kurir` options and their terms section), and
+   `0.30.0-branding-theme.sql` (the `trip_settings.branding` bundle behind the
+   Tampilan tab). `0.28.0` and `0.31.0` are frontend-only: the Produk filters
+   and the Tampilan/invoice polish need no SQL.
 2. Optional demo data: `supabase/seed.sql`.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.

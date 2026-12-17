@@ -21,9 +21,9 @@
  * unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl,
  * MESSAGE_RENDER_MAX,
  * termsVersion,
- * THEMES, DEFAULT_THEME, BRANDING_LIMITS, DEFAULT_BRANDING, normalizeTheme,
- * sanitizeFaClass, normalizeBranding, buildBrandTitle, applyTheme, faviconHref,
- * applyBranding,
+ * THEMES, DEFAULT_THEME, THEME_ALIASES, BRANDING_LIMITS, DEFAULT_BRANDING,
+ * normalizeTheme, sanitizeFaClass, normalizeBranding, buildBrandTitle,
+ * applyTheme, faviconHref, applyBranding,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
  * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
@@ -727,7 +727,8 @@ function renderFooterTagline(value) {
 
 const THEMES = Object.freeze({
   teal: {
-    label: 'Teal (default)',
+    label: 'Teal',
+    hint: 'Default — segar dan netral',
     colors: {
       50: '#eef7f6', 100: '#d6ecea', 200: '#b0dad7', 300: '#7fc0bc',
       400: '#4f9f9b', 500: '#2f827f', 600: '#226866', 700: '#1d5352',
@@ -735,32 +736,56 @@ const THEMES = Object.freeze({
     },
   },
   terracotta: {
-    label: 'Terracotta (hangat, kuliner)',
+    label: 'Terracotta',
+    hint: 'Hangat, cocok untuk kuliner',
     colors: {
       50: '#fdf5f0', 100: '#fae7da', 200: '#f4cbb2', 300: '#eca786',
       400: '#e07f56', 500: '#c2542b', 600: '#a8431f', 700: '#8a3517',
       800: '#712b15', 900: '#5c2413',
     },
   },
-  amber: {
-    label: 'Amber (energik, event)',
-    colors: {
-      50: '#fef6e6', 100: '#fbe4ab', 200: '#f7c96b', 300: '#f0a52e',
-      400: '#d97a00', 500: '#b06300', 600: '#965200', 700: '#7d4400',
-      800: '#663700', 900: '#522c00',
-    },
-  },
   navy: {
-    label: 'Navy (klasik, tepercaya)',
+    label: 'Navy',
+    hint: 'Klasik dan tepercaya',
     colors: {
       50: '#f2f5fb', 100: '#e2e9f6', 200: '#c3d2ec', 300: '#9bb4dd',
       400: '#6d90ca', 500: '#4a70b3', 600: '#38589a', 700: '#2d477c',
       800: '#263a63', 900: '#1f2f50',
     },
   },
+  berry: {
+    label: 'Berry',
+    hint: 'Plum, berani dan feminin',
+    colors: {
+      50: '#fdf2f8', 100: '#fce7f3', 200: '#fbcfe8', 300: '#f9a8d4',
+      400: '#ec4899', 500: '#db2777', 600: '#be185d', 700: '#9d174d',
+      800: '#831843', 900: '#500724',
+    },
+  },
+  indigo: {
+    label: 'Indigo',
+    hint: 'Royal dan modern',
+    colors: {
+      50: '#eef2ff', 100: '#e0e7ff', 200: '#c7d2fe', 300: '#a5b4fc',
+      400: '#818cf8', 500: '#4f46e5', 600: '#4338ca', 700: '#3730a3',
+      800: '#312e81', 900: '#1e1b4b',
+    },
+  },
+  charcoal: {
+    label: 'Charcoal',
+    hint: 'Netral gelap, minimalis',
+    colors: {
+      50: '#f8fafc', 100: '#f1f5f9', 200: '#e2e8f0', 300: '#cbd5e1',
+      400: '#94a3b8', 500: '#475569', 600: '#334155', 700: '#1e293b',
+      800: '#0f172a', 900: '#020617',
+    },
+  },
 });
 
 const DEFAULT_THEME = 'teal';
+
+/** Presets that were removed keep their old look instead of resetting to teal. */
+const THEME_ALIASES = Object.freeze({ amber: 'terracotta' });
 
 const BRANDING_LIMITS = Object.freeze({
   site_name: 60,
@@ -770,6 +795,7 @@ const BRANDING_LIMITS = Object.freeze({
   meta_keywords: 300,
   banner_label: 60,
   footer_brand: 60,
+  invoice_note: 500,
 });
 
 const DEFAULT_BRANDING = Object.freeze({
@@ -785,6 +811,8 @@ const DEFAULT_BRANDING = Object.freeze({
   banner_icon: 'fa-solid fa-plane-departure',
   banner_label: 'Jastip Spesial',
   footer_brand: 'Jastip Lokal Indonesia',
+  invoice_note: 'Komplain kerusakan atau kekurangan barang wajib menyertakan video unboxing '
+    + 'tanpa jeda sejak paket masih tersegel.',
   theme: DEFAULT_THEME,
 });
 
@@ -794,7 +822,8 @@ const DEFAULT_BRANDING = Object.freeze({
  */
 function normalizeTheme(value) {
   const key = String(value ?? '').trim();
-  return Object.prototype.hasOwnProperty.call(THEMES, key) ? key : DEFAULT_THEME;
+  const resolved = Object.prototype.hasOwnProperty.call(THEME_ALIASES, key) ? THEME_ALIASES[key] : key;
+  return Object.prototype.hasOwnProperty.call(THEMES, resolved) ? resolved : DEFAULT_THEME;
 }
 
 /**
@@ -836,8 +865,8 @@ function hexToRgbTriplet(hex) {
 /**
  * Coerces whatever is stored in trip_settings.branding into a complete,
  * bounded object. Structural fields (site name, icons, title) fall back to
- * defaults when blank; optional fields (logo, meta, footer brand) honour an
- * explicit blank so the admin can clear them.
+ * defaults when blank; optional fields (logo, meta, footer brand, invoice note)
+ * honour an explicit blank so the admin can clear them.
  * @param {unknown} raw
  * @returns {object}
  */
@@ -849,6 +878,17 @@ function normalizeBranding(raw) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, max);
+  // Line breaks are the point of the invoice note, so this variant keeps them.
+  const multiline = (key, max) => String(src[key] ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, max)
+    .trim();
   const structural = (key, max, fallback) => text(key, max) || fallback;
   const optional = (key, max, fallback) => (has(key) ? text(key, max) : fallback);
 
@@ -863,6 +903,9 @@ function normalizeBranding(raw) {
     banner_icon: sanitizeFaClass(src.banner_icon) || DEFAULT_BRANDING.banner_icon,
     banner_label: structural('banner_label', BRANDING_LIMITS.banner_label, DEFAULT_BRANDING.banner_label),
     footer_brand: optional('footer_brand', BRANDING_LIMITS.footer_brand, DEFAULT_BRANDING.footer_brand),
+    invoice_note: has('invoice_note')
+      ? multiline('invoice_note', BRANDING_LIMITS.invoice_note)
+      : DEFAULT_BRANDING.invoice_note,
     theme: normalizeTheme(src.theme),
   };
 }
@@ -1116,14 +1159,19 @@ function sumAdditionalFees(fees) {
  * from the line rows, so the printed bill cannot disagree with the order row.
  * A pre-0.25 lookup payload has no unit prices: `priced` is false and the
  * totals fall back to the stored order amounts.
+ *
+ * The site name and footer note come from the branding bundle, so the invoice
+ * heading follows the Tampilan tab instead of a hard-coded brand.
  * @param {object} order
  * @param {{items?: object[], fees?: object[],
- *          productName?: (id: string) => string, includeCustomer?: boolean}} [options]
+ *          productName?: (id: string) => string, includeCustomer?: boolean,
+ *          branding?: object}} [options]
  * @returns {object}
  */
 function invoiceSummary(order, options = {}) {
   const items = Array.isArray(options.items) ? options.items : [];
   const fees = Array.isArray(options.fees) ? options.fees : [];
+  const branding = normalizeBranding(options.branding);
   const productName = typeof options.productName === 'function'
     ? options.productName
     : (id) => String(id ?? '');
@@ -1167,9 +1215,12 @@ function invoiceSummary(order, options = {}) {
   return {
     code: String(order?.order_code ?? ''),
     status,
+    cancelled: status === 'CANCELLED',
     scheme,
     statusText: statusLabel(status, scheme),
     schemeText: scheme === PAYMENT.FULL ? 'Pembayaran penuh' : 'DP 50%',
+    siteName: branding.site_name,
+    invoiceNote: branding.invoice_note,
     createdAt: order?.created_at ?? null,
     tripCity: String(order?.trip_city ?? '').trim(),
     customerName: String(order?.customer_name ?? '').trim(),
@@ -1199,7 +1250,7 @@ function invoiceSummary(order, options = {}) {
  * @returns {string}
  */
 function invoiceText(summary) {
-  const out = ['INVOICE JASTIP LOKAL', `Kode: ${summary.code || '—'}`];
+  const out = [`INVOICE ${summary.siteName || 'Jastip Lokal'}`, `Kode: ${summary.code || '—'}`];
   if (summary.createdAt) out.push(`Tanggal: ${formatDateTimeId(summary.createdAt)}`);
   if (summary.tripCity) out.push(`Trip: ${summary.tripCity}`);
   if (summary.includeCustomer && summary.customerName) {
@@ -1234,7 +1285,10 @@ function invoiceText(summary) {
   out.push(`Metode: ${summary.schemeText}`);
   out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
   if (summary.showRemaining) out.push(`Sisa: ${formatRupiah(summary.remaining)}`);
-  out.push(`Status: ${summary.statusText}`);
+  // The status is left off on purpose: the bill shows what is owed, not the
+  // workflow. A voided order still needs to say so.
+  if (summary.cancelled) out.push('', 'DIBATALKAN — invoice ini tidak berlaku.');
+  if (summary.invoiceNote) out.push('', summary.invoiceNote);
   return out.join('\n');
 }
 
