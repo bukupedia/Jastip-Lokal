@@ -1598,13 +1598,28 @@ check('cek.html reads the tagline without risking the lookup', () => {
 
 check('the panel saves store-wide settings apart from the trip RPC', () => {
   const save = blockAt(adminSrc, 'const saveSettings = async (patch)');
-  assert.match(save, /if \(taglineSupported\) values\.footer_tagline = patch\.footer_tagline \?\? null/, 'skipped when 0.13.0 is absent');
+  assert.doesNotMatch(save, /footer_tagline/, 'the tagline moved to the Tampilan tab');
   assert.match(save, /if \(termsSupported\) values\.terms_text = patch\.terms_text \?\? null/, 'skipped when 0.17.0 is absent');
   assert.match(save, /update\(values\)/, 'one write for every supported setting');
-  assert.match(adminSrc, /footer_tagline: tagline \|\| null/, 'blank is stored as null');
 
   const trip = blockAt(adminSrc, 'const saveTrip = async');
   assert.doesNotMatch(trip, /footer_tagline|admin_whatsapp/, 'store-wide fields must not ride along with a trip save');
+});
+
+check('the tagline is saved with the brand bundle in one update', () => {
+  const save = blockAt(adminSrc, 'const saveBranding = async');
+  assert.match(save, /const \{ footer_tagline: tagline, \.\.\.branding \} = patch/, 'the column is split off the bundle');
+  assert.match(save, /branding: normalizeBranding\(branding\)/, 'normalizeBranding() never sees the column');
+  assert.match(save, /if \(taglineSupported && 'footer_tagline' in patch\)/, 'skipped when 0.13.0 is absent, and never cleared by omission');
+  assert.match(save, /values\.footer_tagline = String\(tagline \?\? ''\)\.trim\(\) \|\| null/, 'blank is stored as null');
+  assert.match(save, /update\(values\)/, 'one write for the bundle and the tagline');
+
+  assert.match(
+    adminSrc,
+    /if \(AdminApi\.supportsTagline\(\)\) patch\.footer_tagline = tagline \|\| null/,
+    'the form sends it only when the column exists'
+  );
+  assert.match(adminSrc, /over\('Teks footer', tagline, 200, els\.brandTagline\)/, 'the 200-character limit is re-checked before saving');
 });
 
 check('the panel hides the field on a database without the column', () => {
@@ -1614,8 +1629,14 @@ check('the panel hides the field on a database without the column', () => {
   assert.match(adminSrc, /TRIP_COLUMN_SETS[\s\S]*?TRIP_COLUMNS_BASE/, 'degrades instead of blanking the tab');
   assert.match(fetchBlock, /set\.warning/, 'a missing column names the migration to run');
   assert.match(adminSrc, /setTaglineAvailable\(AdminApi\.supportsTagline\(\)\)/);
-  assert.match(adminHtml, /id="setting-tagline"[^>]*maxlength="200"/);
-  assert.match(adminHtml, /id="setting-tagline-note"/);
+  assert.match(adminHtml, /id="brand-tagline"[^>]*maxlength="200"/);
+  assert.match(adminHtml, /id="brand-tagline-note"/);
+  assert.doesNotMatch(adminHtml, /setting-tagline/, 'the Setting tab no longer owns the field');
+  assert.match(
+    adminSrc,
+    /const locked = !available \|\| !brandingReady/,
+    'a locked Tampilan tab must not re-enable the field'
+  );
 });
 
 check('the column and its one-time carry-over are in the SQL', () => {
@@ -1676,13 +1697,16 @@ check('a supported settings row carries no static migration note text', () => {
   for (const [note, template] of [
     ['trip-scheme-note', 'tpl-trip-scheme-note'],
     ['setting-timezone-note', 'tpl-setting-timezone-note'],
-    ['setting-tagline-note', 'tpl-setting-tagline-note'],
+    ['brand-tagline-note', 'tpl-branding-tagline-note'],
     ['setting-terms-note', 'tpl-setting-terms-note'],
   ]) {
     assert.match(adminHtml, new RegExp(`<p id="${note}"[^>]*><\\/p>`), `${note} still has static text`);
     assert.match(adminHtml, new RegExp(`<template id="${template}">`), `${template} is missing`);
   }
-  assert.match(adminSrc, /setMigrationNote\(els\.settingTaglineNote, els\.tplSettingTaglineNote, !available\)/);
+  assert.match(
+    adminSrc,
+    /setMigrationNote\(els\.brandTaglineNote, els\.tplBrandingTaglineNote, !available && brandingReady\)/
+  );
   assert.match(adminSrc, /setMigrationNote\(els\.settingTermsNote, els\.tplSettingTermsNote, !available\)/);
   assert.match(adminSrc, /setMigrationNote\(els\.tripSchemeNote, els\.tplTripSchemeNote, !available\)/);
   assert.match(adminSrc, /setMigrationNote\(els\.settingTimezoneNote, els\.tplSettingTimezoneNote, !available\)/);
@@ -2173,10 +2197,10 @@ check('trip location wording covers a city, an event and a store', () => {
   assert.match(paid.body, /Barang akan dibelikan saat admin tiba di lokasi tujuan\. Terima kasih!/);
 });
 
-check('WhatsApp admin and the footer tagline moved to Setting', () => {
+check('WhatsApp admin stays on Setting; the footer copy moved to Tampilan', () => {
   const adminTabDoc = new JSDOM(adminHtml).window.document;
   assert.ok(adminTabDoc.querySelector('#panel-setting #setting-wa'), 'WhatsApp lives on Setting');
-  assert.ok(adminTabDoc.querySelector('#panel-setting #setting-tagline'), 'the tagline lives on Setting');
+  assert.ok(adminTabDoc.querySelector('#panel-tampilan #brand-tagline'), 'the tagline lives on Tampilan');
   assert.equal(adminTabDoc.querySelector('#panel-trip #trip-wa'), null, 'it must not stay on Trip');
   assert.equal(adminTabDoc.querySelector('#panel-trip #trip-tagline'), null, 'nor the tagline');
   assert.ok(adminTabDoc.querySelector('#panel-setting #setting-terms'), 'the terms editor lives there too');
@@ -3478,6 +3502,72 @@ check('the admin panel stays on its functional palette', () => {
   assert.doesNotMatch(adminHtml, /rgb\(var\(--brand-/, 'the admin palette is deliberately not themed');
 });
 
+check('the footer tagline lives in the Tampilan footer group', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  const tagline = adminDoc.getElementById('brand-tagline');
+  assert.equal(tagline.tagName, 'INPUT');
+  assert.equal(tagline.getAttribute('name'), 'footer_tagline');
+  assert.equal(tagline.getAttribute('maxlength'), '200');
+
+  const group = tagline.closest('fieldset');
+  assert.ok(group.contains(adminDoc.getElementById('brand-footer-brand')), 'shares the group with the footer brand');
+  assert.ok(group.contains(adminDoc.getElementById('brand-invoice-note')), 'and with the invoice note');
+  assert.match(group.querySelector('legend')?.textContent ?? '', /footer/i);
+
+  const settingsForm = adminDoc.getElementById('settings-form');
+  assert.equal(settingsForm.querySelector('[name="footer_tagline"]'), null, 'Setting keeps only operational fields');
+  assert.ok(settingsForm.querySelector('#setting-wa'), 'WhatsApp admin stays on Setting');
+  assert.ok(settingsForm.querySelector('#setting-terms'), 'terms stay on Setting');
+
+  const previewRow = adminDoc.querySelector('[data-brand-preview-tagline-row]');
+  assert.ok(previewRow, 'the preview shows the tagline');
+  assert.ok(previewRow.classList.contains('hidden'), 'hidden until there is text');
+  assert.ok(adminDoc.querySelector('[data-brand-preview-tagline]'), 'the line has its own slot');
+
+  assert.match(adminSrc, /if \(els\.brandTagline\) els\.brandTagline\.value = String\(trip\?\.footer_tagline \?\? ''\)/, 'filled from the column');
+  assert.match(adminSrc, /renderBrandingPreview\(\{ \.\.\.b, tagline: trip\?\.footer_tagline \}\)/, 'the preview receives it beside the bundle');
+  assert.match(adminSrc, /tagline: els\.brandTagline\?\.value \?\? ''/, 'typing repaints the preview');
+  assert.match(adminSrc, /const tagline = String\(value\?\.tagline \?\? ''\)\.trim\(\)/, 'trimmed the way renderFooterTagline() trims');
+  assert.match(adminSrc, /taglineRow\.classList\.toggle\('hidden', !tagline\)/, 'blank hides the line');
+});
+
+check('the preview paints the tagline and hides a blank one', () => {
+  const doc = new JSDOM(`<div>
+    <span data-brand-preview-mark></span><i data-brand-preview-icon></i>
+    <span data-brand-preview-name></span><span data-brand-preview-subtitle></span>
+    <div data-brand-preview-banner><i data-brand-preview-banner-icon></i><span data-brand-preview-banner-label></span></div>
+    <span data-brand-preview-footer></span>
+    <p data-brand-preview-tagline-row class="hidden"><span data-brand-preview-tagline></span></p>
+    <p data-brand-preview-note-row class="hidden"><span data-brand-preview-note></span></p>
+  </div>`).window.document;
+  const ctx = vm.createContext({
+    console,
+    document: doc,
+    window: { location: { href: 'https://example.test/' } },
+  });
+  const previewSrc = blockAt(adminSrc, 'const renderBrandingPreview = (value) => {');
+  assert.ok(previewSrc, 'renderBrandingPreview() is where the tests expect it');
+  vm.runInContext(`${configSrc}\n${previewSrc}\n;globalThis.__preview = renderBrandingPreview;`, ctx);
+  const preview = ctx.__preview;
+
+  const row = doc.querySelector('[data-brand-preview-tagline-row]');
+  const line = doc.querySelector('[data-brand-preview-tagline]');
+
+  preview({ site_name: 'Toko', tagline: '  Titip dari Bandung  ' });
+  assert.equal(row.classList.contains('hidden'), false, 'visible once there is text');
+  assert.equal(line.textContent, 'Titip dari Bandung', 'trimmed like renderFooterTagline()');
+
+  for (const blank of [undefined, null, '', '   ', '\n\t ']) {
+    preview({ site_name: 'Toko', tagline: blank });
+    assert.equal(row.classList.contains('hidden'), true, `"${blank}" hides the row`);
+    assert.equal(line.textContent, '', 'and leaves nothing behind');
+  }
+
+  preview({ site_name: 'Toko', tagline: '<img src=x onerror=alert(1)>' });
+  assert.equal(line.querySelector('img'), null, 'markup must not become elements');
+  assert.equal(line.textContent, '<img src=x onerror=alert(1)>');
+});
+
 check('the Tampilan tab groups identity, icons, banner, footer/invoice and colours', () => {
   const adminDoc = new JSDOM(adminHtml).window.document;
   ['brand-invoice-note', 'brand-banner-icon-picks', 'brand-theme', 'brand-theme-reset',
@@ -3528,7 +3618,7 @@ check('storefront and lookup consume the branding bundle', () => {
   assert.match(cekSrc, /fetchBranding/);
   assert.match(cekSrc, /applyBranding\(branding/);
   assert.match(adminSrc, /const saveBranding = async/);
-  assert.match(adminSrc, /normalizeBranding\(patch\)/);
+  assert.match(adminSrc, /branding: normalizeBranding\(branding\)/, 'only bundle fields reach normalizeBranding()');
   assert.match(adminSrc, /supportsBranding/);
 });
 

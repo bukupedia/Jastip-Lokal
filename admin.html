@@ -811,6 +811,9 @@
               <p class="mt-2 text-[11px] text-slate-500">
                 Footer: <span data-brand-preview-footer class="font-semibold text-slate-700"></span>
               </p>
+              <p data-brand-preview-tagline-row class="mt-0.5 hidden text-[11px] leading-snug text-slate-500">
+                <span data-brand-preview-tagline class="font-medium text-slate-600"></span>
+              </p>
               <p data-brand-preview-note-row class="mt-1 hidden text-[11px] leading-snug text-slate-500">
                 Catatan invoice:
                 <span data-brand-preview-note class="whitespace-pre-line font-medium text-slate-700"></span>
@@ -941,6 +944,15 @@
                   </div>
 
                   <div class="sm:col-span-2">
+                    <label class="label" for="brand-tagline">Teks footer</label>
+                    <input id="brand-tagline" name="footer_tagline" type="text" maxlength="200" class="field" placeholder="Titip beli produk lokal langsung dari lokasi tujuan." />
+                    <p class="mt-1 text-[11px] text-slate-500">
+                      Baris kecil di bawah teks branding footer. Kosongkan untuk menyembunyikan.
+                    </p>
+                    <p id="brand-tagline-note" class="mt-1 hidden text-xs font-medium text-amber-700"></p>
+                  </div>
+
+                  <div class="sm:col-span-2">
                     <label class="label" for="brand-invoice-note">Catatan bawah invoice</label>
                     <textarea id="brand-invoice-note" name="invoice_note" rows="3" maxlength="500" class="field resize-y"
                               placeholder="Contoh: Komplain kerusakan wajib menyertakan video unboxing.&#10;Terima kasih sudah jastip!"></textarea>
@@ -1005,12 +1017,6 @@
                   Default <code>WIB (GMT+7)</code> (<code>Asia/Jakarta</code>).
                 </p>
                 <p id="setting-timezone-note" class="mt-1 hidden text-xs font-medium text-amber-700"></p>
-              </div>
-
-              <div class="sm:col-span-2">
-                <label class="label" for="setting-tagline">Teks footer</label>
-                <input id="setting-tagline" name="footer_tagline" type="text" maxlength="200" class="field" placeholder="Titip beli produk lokal langsung dari lokasi tujuan." />
-                <p id="setting-tagline-note" class="mt-1 hidden text-xs font-medium text-amber-700"></p>
               </div>
 
               <div class="sm:col-span-2 border-t border-slate-200 pt-4">
@@ -1200,7 +1206,7 @@
     Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql</code>.
   </template>
 
-  <template id="tpl-setting-tagline-note">
+  <template id="tpl-branding-tagline-note">
     Kolom ini belum ada di database. Jalankan <code>supabase/migrations/0.13.0-footer-tagline.sql</code>.
   </template>
 

@@ -204,12 +204,14 @@ error — PostgREST answers `PGRST202` for a function that is not there.
    the balance moves. **Invoice** opens a printable sheet (Cetak / PDF), a
    plain-text share through Web Share or the clipboard, and a WhatsApp send to
    the buyer.
-4. **Setting** — store-wide fields that must survive a trip change: the admin
-   WhatsApp number, the panel timezone, the footer tagline and the *Syarat &
-   Ketentuan* text. Blank tagline means no footer line; blank terms means
-   checkout does not ask for consent. The timezone is an IANA name
-   (`Asia/Jakarta` by default) used for every date and `datetime-local` input in
-   the panel. All are saved separately from the trip RPC.
+4. **Setting** — operational and policy fields that must survive a trip
+   change: the admin WhatsApp number, the panel timezone and the *Syarat &
+   Ketentuan* text. Blank terms means checkout does not ask for consent. The
+   timezone is an IANA name (`Asia/Jakarta` by default) used for every date and
+   `datetime-local` input in the panel. All are saved separately from the trip
+   RPC. Footer copy lives on **Tampilan** instead: the brand line, the tagline
+   (blank hides it) and the invoice note all sit in one *Footer & invoice*
+   group, next to the preview of the storefront footer.
 5. **Kategori** and **Kurir** — one editor each, shaped like Produk (form above,
    list below). Renames cascade to products and old orders; deletes are refused
    while a row is still in use.

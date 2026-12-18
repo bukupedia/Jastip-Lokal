@@ -85,6 +85,16 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- **All footer copy lives on `Tampilan → Footer & invoice` (0.31.1).**
+  `Teks footer` (`trip_settings.footer_tagline`) moved off **Setting** so the
+  live preview shows the second footer line the buyer actually sees, next to
+  `Teks branding footer` and `Catatan bawah invoice`. The column did not move
+  into the `branding` bundle and there is no migration: `saveBranding()` writes
+  `{ branding, footer_tagline }` in one `update`, `readBrandingForm()` enforces
+  the 200-character limit, and blank still stores `NULL` (hidden). The preview
+  hides the line when it trims to nothing, exactly like
+  `renderFooterTagline()`. **Setting** is now strictly operational: WhatsApp
+  admin, timezone and the terms text.
 - **The invoice heading follows `Nama situs` (0.31.0).** Both invoice builders
   and `invoiceText()` print `branding.site_name` (falling back to
   `Jastip Lokal`) with `Invoice pesanan` underneath, so a rebranded store no

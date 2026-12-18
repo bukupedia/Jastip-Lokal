@@ -410,15 +410,14 @@ const AdminApi = (() => {
 
   /**
    * Store-wide settings live on the same singleton row but are not trip state.
-   * One write carries every supported column, so four capability flags never
+   * One write carries every supported column, so the capability flags never
    * mean four round trips. `admin_whatsapp` has existed since the first
    * schema; the others are skipped on an older database.
-   * @param {{ admin_whatsapp?: string|null, footer_tagline?: string|null,
+   * @param {{ admin_whatsapp?: string|null,
    *           terms_text?: string|null, admin_timezone?: string|null }} patch
    */
   const saveSettings = async (patch) => {
     const values = { admin_whatsapp: patch.admin_whatsapp ?? null };
-    if (taglineSupported) values.footer_tagline = patch.footer_tagline ?? null;
     if (termsSupported) values.terms_text = patch.terms_text ?? null;
     if (timezoneSupported) values.admin_timezone = normalizeTimezone(patch.admin_timezone);
 
@@ -434,12 +433,23 @@ const AdminApi = (() => {
   /**
    * The brand bundle is one jsonb column, so it is written whole. normalizeBranding()
    * bounds every field first; the storefront normalises again on read.
+   * `footer_tagline` is not part of the bundle — it is its own column — but it is
+   * edited in the same tab, so one update carries both. The column is skipped on
+   * a pre-0.13.0 database, where sending it would reject the whole save.
    * @param {object} patch
    */
   const saveBranding = async (patch) => {
+    const { footer_tagline: tagline, ...branding } = patch;
+    const values = { branding: normalizeBranding(branding) };
+    // Only when the form sent it: an absent key means "leave the column alone",
+    // not "clear it", so a caller cannot wipe the tagline by omission.
+    if (taglineSupported && 'footer_tagline' in patch) {
+      values.footer_tagline = String(tagline ?? '').trim() || null;
+    }
+
     const { error } = await getClient()
       .from('trip_settings')
-      .update({ branding: normalizeBranding(patch) })
+      .update(values)
       .eq('id', CONFIG.TRIP_SETTINGS_ID);
     if (error) throw error;
 
@@ -1407,7 +1417,7 @@ const AdminUI = (() => {
       'trips-search', 'trips-show-archived', 'trips-note', 'trips-body', 'trips-empty',
       'trips-page-info', 'trips-prev', 'trips-next',
       'tpl-trip-start-products-note', 'tpl-trips-note', 'tpl-products-catalog-note', 'tpl-orders-trip-note',
-      'tpl-trip-scheme-note', 'tpl-setting-timezone-note', 'tpl-setting-tagline-note', 'tpl-setting-terms-note',
+      'tpl-trip-scheme-note', 'tpl-setting-timezone-note', 'tpl-setting-terms-note',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
       'panel-kategori', 'category-note', 'category-form', 'category-new', 'category-add',
@@ -1420,7 +1430,6 @@ const AdminUI = (() => {
       'bank-error', 'bank-error-text', 'bank-submit',
       'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
       'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-note',
-      'setting-tagline', 'setting-tagline-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
       'panel-tampilan', 'branding-form', 'branding-note',
@@ -1428,10 +1437,11 @@ const AdminUI = (() => {
       'brand-meta-description', 'brand-meta-keywords',
       'brand-header-icon', 'brand-logo-url', 'brand-banner-icon', 'brand-banner-icon-picks',
       'brand-banner-label',
-      'brand-footer-brand', 'brand-invoice-note', 'brand-theme', 'brand-theme-reset',
+      'brand-footer-brand', 'brand-tagline', 'brand-tagline-note', 'brand-invoice-note',
+      'brand-theme', 'brand-theme-reset',
       'branding-error', 'branding-error-text', 'branding-submit',
       'branding-submit-spinner', 'branding-submit-label', 'branding-saved-at',
-      'tpl-branding-note',
+      'tpl-branding-note', 'tpl-branding-tagline-note',
       'copy-dialog', 'copy-form', 'copy-trip', 'copy-trip-search', 'copy-all', 'copy-list', 'copy-empty',
       'copy-error', 'copy-cancel', 'copy-submit', 'copy-spinner', 'copy-submit-label',
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
@@ -1579,10 +1589,8 @@ const AdminUI = (() => {
     if (!trip) return;
     if (els.settingWa) els.settingWa.value = String(trip.admin_whatsapp ?? '');
     renderTimezoneOptions(trip.admin_timezone);
-    if (els.settingTagline) els.settingTagline.value = String(trip.footer_tagline ?? '');
     if (els.settingTerms) els.settingTerms.value = String(trip.terms_text ?? '');
     setTimezoneAvailable(AdminApi.supportsTimezone());
-    setTaglineAvailable(AdminApi.supportsTagline());
     setTermsAvailable(AdminApi.supportsTerms());
   };
 
@@ -1639,7 +1647,11 @@ const AdminUI = (() => {
     });
   };
 
-  /** Brand form: one jsonb bundle, so every field is filled from one object. */
+  /**
+   * Brand form: the bundle is one jsonb object, so every field is filled from
+   * it. The footer tagline is its own column but shares the tab, so it is
+   * filled here and handed to the preview as a sibling of the bundle.
+   */
   const fillBrandingForm = (trip) => {
     renderBrandingThemeOptions();
     const b = normalizeBranding(trip?.branding);
@@ -1653,10 +1665,12 @@ const AdminUI = (() => {
     if (els.brandBannerIcon) els.brandBannerIcon.value = b.banner_icon;
     if (els.brandBannerLabel) els.brandBannerLabel.value = b.banner_label;
     if (els.brandFooterBrand) els.brandFooterBrand.value = b.footer_brand;
+    if (els.brandTagline) els.brandTagline.value = String(trip?.footer_tagline ?? '');
     if (els.brandInvoiceNote) els.brandInvoiceNote.value = b.invoice_note;
     setBrandingTheme(b.theme);
-    renderBrandingPreview(b);
+    renderBrandingPreview({ ...b, tagline: trip?.footer_tagline });
     setBrandingAvailable(AdminApi.supportsBranding());
+    setTaglineAvailable(AdminApi.supportsTagline());
   };
 
   /** Preview uses the preset hexes directly, so the admin panel stays unthemed. */
@@ -1692,6 +1706,14 @@ const AdminUI = (() => {
 
     const footer = document.querySelector('[data-brand-preview-footer]');
     if (footer) footer.textContent = b.footer_brand || '—';
+
+    // The tagline is a column, not part of the bundle: trim it here the way
+    // renderFooterTagline() does, and hide the line when there is nothing left.
+    const tagline = String(value?.tagline ?? '').trim();
+    const taglineEl = document.querySelector('[data-brand-preview-tagline]');
+    if (taglineEl) taglineEl.textContent = tagline;
+    const taglineRow = document.querySelector('[data-brand-preview-tagline-row]');
+    if (taglineRow) taglineRow.classList.toggle('hidden', !tagline);
 
     const note = document.querySelector('[data-brand-preview-note]');
     if (note) note.textContent = b.invoice_note;
@@ -2605,13 +2627,19 @@ const AdminUI = (() => {
     els.ordersTripSearch?.classList.toggle('hidden', !available || !AdminApi.supportsTripScaling());
   };
 
-  /** Without 0.13.0 the tagline column is not there: disable it and say what to run. */
+  /** Without 0.13.0 the tagline column is missing: lock just that field. */
   const setTaglineAvailable = (available) => {
-    if (els.settingTagline) {
-      els.settingTagline.disabled = !available;
-      els.settingTagline.classList.toggle('opacity-60', !available);
+    const brandingReady = AdminApi.supportsBranding();
+    // setBrandingAvailable() disables the whole form on a pre-0.30.0 database,
+    // so this must never re-enable one field inside it.
+    const locked = !available || !brandingReady;
+    if (els.brandTagline) {
+      els.brandTagline.disabled = locked;
+      els.brandTagline.classList.toggle('opacity-60', locked);
     }
-    setMigrationNote(els.settingTaglineNote, els.tplSettingTaglineNote, !available);
+    // Only worth naming the migration when the rest of the tab works; a
+    // pre-0.30.0 database already shows the branding note.
+    setMigrationNote(els.brandTaglineNote, els.tplBrandingTaglineNote, !available && brandingReady);
   };
 
   /** Without 0.17.0 there is nowhere to store the terms: same treatment. */
@@ -5363,7 +5391,6 @@ const AdminApp = (() => {
   const readSettingsForm = () => {
     const wa = String(els.settingWa?.value ?? '').trim();
     const timezoneRaw = String(els.settingTimezone?.value ?? '').trim();
-    const tagline = String(els.settingTagline?.value ?? '').trim();
     const terms = String(els.settingTerms?.value ?? '').trim();
 
     if (wa && !isValidWaNumber(wa)) {
@@ -5371,9 +5398,6 @@ const AdminApp = (() => {
     }
     if (AdminApi.supportsTimezone() && timezoneRaw && !isValidTimezone(timezoneRaw)) {
       return { ok: false, message: 'Zona waktu tidak dikenal. Pilih zona dari daftar.', focus: els.settingTimezone };
-    }
-    if (AdminApi.supportsTagline() && tagline.length > 200) {
-      return { ok: false, message: 'Teks footer maksimal 200 karakter.', focus: els.settingTagline };
     }
     if (AdminApi.supportsTerms() && terms.length > 5000) {
       return { ok: false, message: 'Syarat & Ketentuan maksimal 5000 karakter.', focus: els.settingTerms };
@@ -5384,7 +5408,6 @@ const AdminApp = (() => {
       patch: {
         admin_whatsapp: wa ? normalizePhoneId(wa) : null,
         admin_timezone: normalizeTimezone(timezoneRaw),
-        footer_tagline: tagline || null,
         terms_text: terms || null,
       },
     };
@@ -5451,6 +5474,7 @@ const AdminApp = (() => {
     const bannerIcon = value(els.brandBannerIcon);
     const bannerLabel = value(els.brandBannerLabel);
     const footerBrand = value(els.brandFooterBrand);
+    const tagline = String(els.brandTagline?.value ?? '').trim();
     const invoiceNote = String(els.brandInvoiceNote?.value ?? '').trim();
     const theme = AdminUI.selectedBrandingTheme();
 
@@ -5465,6 +5489,7 @@ const AdminApp = (() => {
       over('Meta keywords', keywords, BRANDING_LIMITS.meta_keywords, els.brandMetaKeywords),
       over('Label banner', bannerLabel, BRANDING_LIMITS.banner_label, els.brandBannerLabel),
       over('Teks brand footer', footerBrand, BRANDING_LIMITS.footer_brand, els.brandFooterBrand),
+      over('Teks footer', tagline, 200, els.brandTagline),
       over('Catatan invoice', invoiceNote, BRANDING_LIMITS.invoice_note, els.brandInvoiceNote),
     ].find(Boolean);
     if (tooLong) return { ok: false, ...tooLong };
@@ -5475,39 +5500,44 @@ const AdminApp = (() => {
 
     // An unusable icon class is not an error: normalizeBranding() drops it and
     // the preview already shows the default, so the save cannot keep junk.
-    return {
-      ok: true,
-      patch: {
-        site_name: siteName,
-        header_subtitle: subtitle,
-        title_template: titleTemplate,
-        meta_description: description,
-        meta_keywords: keywords,
-        header_icon: sanitizeFaClass(headerIcon),
-        logo_url: logoUrl,
-        banner_icon: sanitizeFaClass(bannerIcon),
-        banner_label: bannerLabel,
-        footer_brand: footerBrand,
-        invoice_note: invoiceNote,
-        theme,
-      },
+    const patch = {
+      site_name: siteName,
+      header_subtitle: subtitle,
+      title_template: titleTemplate,
+      meta_description: description,
+      meta_keywords: keywords,
+      header_icon: sanitizeFaClass(headerIcon),
+      logo_url: logoUrl,
+      banner_icon: sanitizeFaClass(bannerIcon),
+      banner_label: bannerLabel,
+      footer_brand: footerBrand,
+      invoice_note: invoiceNote,
+      theme,
     };
+    // Only when the column exists: a pre-0.13.0 database would reject the whole
+    // update, and the field is locked in that case anyway.
+    if (AdminApi.supportsTagline()) patch.footer_tagline = tagline || null;
+
+    return { ok: true, patch };
   };
 
   /** Live preview from raw inputs; normalizeBranding() keeps junk from breaking it. */
-  const brandingPreviewFromForm = () => normalizeBranding({
-    site_name: els.brandSiteName?.value,
-    header_subtitle: els.brandHeaderSubtitle?.value,
-    title_template: els.brandTitleTemplate?.value,
-    meta_description: els.brandMetaDescription?.value,
-    meta_keywords: els.brandMetaKeywords?.value,
-    header_icon: els.brandHeaderIcon?.value,
-    logo_url: els.brandLogoUrl?.value,
-    banner_icon: els.brandBannerIcon?.value,
-    banner_label: els.brandBannerLabel?.value,
-    footer_brand: els.brandFooterBrand?.value,
-    invoice_note: els.brandInvoiceNote?.value,
-    theme: AdminUI.selectedBrandingTheme(),
+  const brandingPreviewFromForm = () => ({
+    ...normalizeBranding({
+      site_name: els.brandSiteName?.value,
+      header_subtitle: els.brandHeaderSubtitle?.value,
+      title_template: els.brandTitleTemplate?.value,
+      meta_description: els.brandMetaDescription?.value,
+      meta_keywords: els.brandMetaKeywords?.value,
+      header_icon: els.brandHeaderIcon?.value,
+      logo_url: els.brandLogoUrl?.value,
+      banner_icon: els.brandBannerIcon?.value,
+      banner_label: els.brandBannerLabel?.value,
+      footer_brand: els.brandFooterBrand?.value,
+      invoice_note: els.brandInvoiceNote?.value,
+      theme: AdminUI.selectedBrandingTheme(),
+    }),
+    tagline: els.brandTagline?.value ?? '',
   });
 
   const handleBrandingSubmit = async (event) => {

@@ -384,8 +384,9 @@ relational integrity and no money/PII, so a per-column CHECK buys little and
 would make the panel's column-fallback chain eight steps longer. The migration
 adds the column, a `jsonb_typeof = 'object'` + 8 KB check, and a backfill that
 only fills an **empty** bundle, so a re-run never overwrites an admin's edits.
-`footer_tagline` stays its own column; it is the second footer line and is
-edited on Setting, while `footer_brand` is the bold brand line on Tampilan.
+`footer_tagline` stays its own column; it is the second footer line and sits
+with `footer_brand` (the bold brand line) on **Tampilan → Footer & invoice**,
+though only `footer_brand` lives inside the bundle.
 
 `normalizeBranding()` in `config.js` is the single source of truth for shapes
 and limits. Both the admin (pre-save) and the storefront/`cek` (on read) run
@@ -519,13 +520,52 @@ branding read landed.
 voided invoice must not read as active. `summary.status` / `statusText` stay in
 the model for the badges on screen; only the printed rows dropped them.
 
+### The footer tagline joined the Tampilan tab (0.31.1)
+
+`Teks footer` (`footer_tagline`) used to be the odd one out: `Teks branding
+footer` and `Catatan bawah invoice` sat on Tampilan while the second footer line
+sat on Setting, so the live preview could not show the footer the buyer actually
+sees. It now lives in the same `Footer & invoice` fieldset, under `Teks branding
+footer`, and Setting is strictly operational (`WhatsApp admin`, `Zona waktu
+trip`, `Syarat & Ketentuan`).
+
+The column did **not** move into the `branding` bundle. It stays
+`trip_settings.footer_tagline` so `renderFooterTagline()` and the 0.13.0 CHECK
+keep working, and `saveBranding()` writes `{ branding, footer_tagline }` in one
+`update` — one save button, one toast, no new RPC and no migration. `readBrandingForm()`
+validates the 200-character limit and returns `footer_tagline: tagline || null`,
+so blank still stores `NULL`.
+
+Two ordering rules matter:
+
+- `saveBranding()` destructures the column out of the patch before
+  `normalizeBranding()` sees it, and only writes it when `'footer_tagline' in
+  patch`. An absent key means "leave the column alone"; otherwise a caller that
+  forgot the field would silently wipe the tagline.
+- `setTaglineAvailable()` locks the input when `taglineSupported` is false *or*
+  the whole tab is locked (`!AdminApi.supportsBranding()`), and only names the
+  0.13.0 migration when the rest of the tab works. Without the second half,
+  `setBrandingAvailable(false)` on a pre-0.30 database would be undone by the
+  next call and leave one live field inside a disabled form.
+
+The preview paints the tagline under the footer brand line and hides the row
+when it trims to nothing, exactly like `renderFooterTagline()` — the preview
+receives it as a sibling of the bundle (`{ ...branding, tagline }`), because
+`normalizeBranding()` drops unknown keys by design.
+
+A project on 0.13.0–0.29.x (tagline column, no branding column) can no longer
+edit the tagline from the panel until 0.30.0 lands, since the whole tab is
+gated on `branding`. That is the documented cost of the move: `schema.sql`
+carries both columns, and 0.13.0 always precedes 0.30.0 in the deployment list.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
 fields, the WhatsApp number, the DP window, `footer_tagline` and `terms_text`
 all live on row 1. The tagline is read by both `index.html` and `cek.html`
 through `renderFooterTagline()` in `config.js` — one helper so the two footers
-cannot drift — and edited on the **Setting** tab, not Trip.
+cannot drift — and edited on **Tampilan → Footer & invoice** (it moved there
+from Setting in 0.31.1), not Trip.
 
 Blank means blank. The value is trimmed, stored as `NULL`, and the element keeps
 its `hidden` class; there is no fallback sentence in the JavaScript and none in
@@ -536,7 +576,13 @@ It is **not** written through `admin_save_trip()`. That RPC keeps `trips` and th
 `trip_settings` mirror in step; the tagline is not trip state, so the panel
 writes it with a plain `update` under the existing admin policy. That also means
 this migration does not have to restate the RPC body, and a tagline failure
-cannot roll back a trip save.
+cannot roll back a trip save. Since the move it rides on `saveBranding()`'s
+single `update` (`{ branding, footer_tagline }`), not on `saveSettings()`:
+`saveBranding` strips the column out of the patch before `normalizeBranding()`
+sees it, writes `NULL` for a blank value, and skips the column entirely when
+`taglineSupported` is false, because a pre-0.13.0 database would reject the whole
+update. An absent key means "leave it alone", so no caller can clear the tagline
+by omission.
 
 The migration carries the sentence the pages used to hard-code into the column,
 but only when it is *adding* the column (guarded by `information_schema`). A
@@ -554,9 +600,11 @@ list answered: a database with 0.13.0 but not 0.18.0 keeps the tagline field and
 locks the timezone input. One `update` carries every supported setting, so four
 flags never mean four round trips.
 
-The Setting tab owns `admin_whatsapp`, `footer_tagline`, `terms_text` and
-`admin_timezone`; `saveSettings()` writes them directly to row 1 under the
-existing admin policy. Trip state (`destination_city`, `close_date`,
+The Setting tab owns `admin_whatsapp`, `terms_text` and `admin_timezone`;
+`saveSettings()` writes them directly to row 1 under the existing admin policy.
+`footer_tagline` moved to Tampilan in 0.31.1 and is written by `saveBranding()`
+(see above) — it keeps its own `taglineSupported` flag, which now locks just that
+one field. Trip state (`destination_city`, `close_date`,
 `arrival_estimate`, `is_open`, `default_payment_scheme`) stays on
 `admin_save_trip()` / the Trip form. Do not put store-wide fields back into the
 trip RPC: a settings failure must not roll back a trip save, and
@@ -1565,9 +1613,11 @@ security.
 orders tab shows a badge with the count of `PENDING_DP` orders.
 
 The **Katalog** tab is gone. Categories and couriers have one tab each, shaped
-like Produk (form card on top, list card below), and store-wide settings
-(`WhatsApp admin`, `Teks footer`, `Syarat & Ketentuan`, `Zona waktu trip`) live
-on **Setting**. **Bank** follows the same form-plus-list shape and is where the
+like Produk (form card on top, list card below), and the operational/policy
+settings (`WhatsApp admin`, `Zona waktu trip`, `Syarat & Ketentuan`) live
+on **Setting**. All footer copy (`Teks branding footer`, `Teks footer`,
+`Catatan bawah invoice`) lives on **Tampilan → Footer & invoice** so it shows in
+the live preview. **Bank** follows the same form-plus-list shape and is where the
 transfer accounts are managed. Trip-specific fields stay on **Trip**. The old
 Katalog markup and its `els` handles were removed; do not reintroduce a shared
 tab for the two lists.
@@ -1583,11 +1633,13 @@ tab for the two lists.
   asserts the prefix.
 - The trip form no longer sends `dp_percentage`; `close_date` is converted with
   `new Date(value).toISOString()` and rejected when `NaN`.
-- `admin_whatsapp`, `footer_tagline` and `terms_text` are read and saved by the
-  Setting form, not the trip patch. `readTripForm()` no longer validates them,
-  so a bad number cannot block a trip save; `readSettingsForm()` validates the
-  same fields against the Setting form and `saveSettings()` writes them in one
-  `update`.
+- `admin_whatsapp` and `terms_text` are read and saved by the Setting form, not
+  the trip patch. `readTripForm()` no longer validates them, so a bad number
+  cannot block a trip save; `readSettingsForm()` validates the same fields
+  against the Setting form and `saveSettings()` writes them in one `update`.
+  `footer_tagline` moved to Tampilan (0.31.1): `readBrandingForm()` validates its
+  200-character limit and hands it to `saveBranding()`, so a long tagline cannot
+  block a Setting save either.
 - Product delete uses a two-step inline confirm (`Hapus` → `Yakin?`, auto-reset
   after 4 s) instead of `window.confirm()`: a blocking native dialog cannot be
   styled, freezes mobile Safari, and silently no-ops in automated tests.
