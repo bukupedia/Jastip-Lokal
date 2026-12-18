@@ -558,7 +558,29 @@ edit the tagline from the panel until 0.30.0 lands, since the whole tab is
 gated on `branding`. That is the documented cost of the move: `schema.sql`
 carries both columns, and 0.13.0 always precedes 0.30.0 in the deployment list.
 
-Verified on PGlite with the real `schema.sql` (2026-12-17): as an admin, the
+Verified live on 2026-12-17 with the staging accounts (`admin-test@example.com`
+as admin, signed in on the deployed panel). Tampilan → *Footer & invoice* showed
+the live tagline; typing a replacement repainted the preview line under
+`Footer: …` before saving; **Simpan tampilan** answered "Tampilan toko
+disimpan." and stored it in one update (`branding` came back byte-identical to
+the pre-test bundle, so the split write does not disturb the jsonb). The
+storefront and `cek.html` footers both showed the new line on reload. Saving a
+single space stored `NULL`, the preview dropped the line, and both pages hid the
+tagline while keeping the footer brand. The original sentence was then restored
+and re-verified on both pages; the bundle was unchanged throughout. The Setting
+tab now carries exactly WhatsApp admin, Zona waktu trip and Syarat & Ketentuan.
+Invoices were checked in the same session: a `Disiapkan` order printed
+`Jastip Lokalindo` over `INVOICE PESANAN` with no status anywhere, and a
+`CANCELLED` order added only the rose `DIBATALKAN` badge; both carried the
+invoice note at the bottom.
+
+The session also confirmed two things worth remembering: the Trip tab renders
+empty for a moment after `enterDashboard()` (the first screenshot caught it
+before `loadAll()` resolved — a reload showed the trip, 20 orders and the trip
+list), and the save toast's "Terakhir disimpan" uses the operator's browser
+clock, so a machine whose clock is off prints a wrong date there.
+
+Earlier, the same pair was checked on PGlite with the real `schema.sql`: the
 exact pair `saveBranding()` sends — `update trip_settings set branding = $1::jsonb,
 footer_tagline = $2 where id = 1` — updated one row and stored both; a `null`
 tagline stored `NULL`; 201 characters answered `23514` (the 0.13.0 CHECK); an
