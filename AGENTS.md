@@ -558,6 +558,21 @@ edit the tagline from the panel until 0.30.0 lands, since the whole tab is
 gated on `branding`. That is the documented cost of the move: `schema.sql`
 carries both columns, and 0.13.0 always precedes 0.30.0 in the deployment list.
 
+Verified on PGlite with the real `schema.sql` (2026-12-17): as an admin, the
+exact pair `saveBranding()` sends — `update trip_settings set branding = $1::jsonb,
+footer_tagline = $2 where id = 1` — updated one row and stored both; a `null`
+tagline stored `NULL`; 201 characters answered `23514` (the 0.13.0 CHECK); an
+`anon` caller sending the same pair answered `42501`. `npm test` covers the
+payload shape (`footer_tagline` split out of the patch, skipped when
+`taglineSupported` is false, blank → `null`), the field's new home in the
+`Footer & invoice` fieldset, and `renderBrandingPreview()` run for real in jsdom
+(text, blank-hides-row, no markup). Deployed on `main` the same day: the live
+`admin.html` carries one `#brand-tagline` and no `#setting-tagline`, and the
+storefront footer still paints the live tagline from `trip_settings`. The
+signed-in click-through (type a tagline, save, watch the preview and the footer)
+was not repeated in that session — it needs the staging admin password — but the
+save path is the same `PATCH` + `fetchTrip()` the tab already used.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
