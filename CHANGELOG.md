@@ -9,6 +9,21 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ## [Unreleased]
 
+### Changed
+
+- **Settlement-aware terms (0.33.0).** The buyer-facing
+  `trip_settings.terms_text` default now states the 1x24-hour remaining-balance
+  deadline, the `DP hangus` / item-becomes-admin's-property rule for a missed
+  settlement, the no-settlement/no-shipping guard and its audited override,
+  additional fees and the frozen total after `Lunas`, the Rp 10.000 / 5%
+  price-change threshold, the out-of-stock refund, the unboxing video rule, the
+  7-day / 2x24-hour self-pickup split, and a short privacy note. `schema.sql`
+  seeds the new text (4,913 characters, inside the 5,000-character CHECK).
+  Apply `supabase/migrations/0.33.0-terms-settlement-update.sql` to an existing
+  project: it updates `terms_text` only while the row still matches the old
+  default (whitespace-normalised, so the live CRLF copy matches) and leaves a
+  customized or blank row alone.
+
 ### Added
 
 - **Tandai lunas and the Dikirim payment guard (0.32.0).** Settlement is a

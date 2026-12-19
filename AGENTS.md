@@ -667,6 +667,26 @@ after `DP_PAID`, the frozen amounts, `SETTLEMENT`/`UNPAID_SHIP` audit rows, the
 blocked and overridden `SHIPPED`, the `PENDING_DP`/`CANCELLED` refusals,
 `lookup_order()` state with no PII, and `anon` refused.
 
+### Settlement-aware terms (0.33.0)
+
+`trip_settings.terms_text` now spells out the 1x24-hour remaining-balance
+deadline, the `DP hangus` / item-becomes-admin's-property rule for a missed
+settlement, the no-settlement/no-shipping guard and its audited override,
+additional fees and the frozen total after `Lunas`, the Rp 10.000 / 5%
+price-change threshold, the out-of-stock refund, the unboxing video rule, the
+7-day / 2x24-hour self-pickup split, and a short privacy note. The default is
+4,913 characters, inside the 5,000-character `trip_settings_terms_len_chk`.
+
+`schema.sql` seeds the new text for fresh projects. Existing projects apply
+`supabase/migrations/0.33.0-terms-settlement-update.sql`, which updates the
+singleton **only while the row still matches the old default**. The comparison
+normalises whitespace (`regexp_replace(..., '[[:space:]]+', ' ', 'g')`), so the
+live CRLF copy matches, and it accepts either the old full default or the old
+0.17.0 text without the manual-courier section. A customized row and a blank
+row are left alone; a re-run on the new text is a no-op. The migration is a
+`do` block, not an RPC, so it is run once from the SQL editor and needs no
+grant.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
@@ -1349,7 +1369,8 @@ Run these in order, and all of them are safe to re-run:
    `0.27.0-order-purchase-receipts.sql`,
    `0.29.0-manual-couriers.sql`,
    `0.30.0-branding-theme.sql`,
-   `0.32.0-order-settlement.sql`) — an existing project needs these even
+   `0.32.0-order-settlement.sql`,
+   `0.33.0-terms-settlement-update.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

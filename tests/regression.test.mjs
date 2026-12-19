@@ -95,6 +95,7 @@ const migration027 = read('supabase/migrations/0.27.0-order-purchase-receipts.sq
 const migration029 = read('supabase/migrations/0.29.0-manual-couriers.sql');
 const migration030 = read('supabase/migrations/0.30.0-branding-theme.sql');
 const migration032 = read('supabase/migrations/0.32.0-order-settlement.sql');
+const migration033 = read('supabase/migrations/0.33.0-terms-settlement-update.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -1869,7 +1870,7 @@ check('manual couriers are explained at checkout and need no fake receipt', () =
     'a re-run does not duplicate the terms');
   assert.match(migration029, /v_text is null or btrim\(v_text\) = ''/,
     'cleared terms are never resurrected');
-  assert.match(schemaSrc, /6\. Kurir tanpa kurir/);
+  assert.match(schemaSrc, /Kurir tanpa kurir/);
 });
 
 /* ------------------------------------------------------------------ copy */
@@ -2309,9 +2310,40 @@ check('the terms column is seeded once and blank is allowed', () => {
   assert.match(migration017, /alter column terms_text drop default/);
   assert.match(migration017, /trip_settings_terms_len_chk/);
 
-  for (const topic of ['Pembayaran', 'Stok, event, dan harga', 'Pembatalan dan pengembalian dana', 'Pengiriman']) {
+  for (const topic of [
+    'Pembayaran, pelunasan, dan pengiriman',
+    'Biaya tambahan dan penguncian tagihan',
+    'Stok, perubahan harga, dan pengembalian dana',
+    'Pengiriman, serah terima, dan komplain',
+    'Kurir tanpa kurir',
+    'Data pribadi',
+  ]) {
     assert.ok(schemaSrc.includes(topic), `the default terms must cover: ${topic}`);
   }
+});
+
+check('0.33.0 updates the terms only while they are still the default', () => {
+  const terms = schemaSrc.match(/\$terms\$([\s\S]*?)\$terms\$/)?.[1] ?? '';
+  assert.ok(terms.length > 0, 'schema.sql carries the default terms');
+  assert.ok(terms.length <= 5000, `the default terms must fit the CHECK (got ${terms.length})`);
+  for (const phrase of ['1x24 jam', 'DP hangus', '7 hari', '2x24 jam', 'barang menjadi milik admin']) {
+    assert.ok(terms.includes(phrase), `the default terms must state: ${phrase}`);
+  }
+
+  const migrationNew = migration033.match(/\$new\$([\s\S]*?)\$new\$/)?.[1] ?? '';
+  assert.equal(migrationNew, terms, 'the delta and schema.sql must carry the same default');
+
+  assert.match(migration033, /v_old_full text := \$old_full\$/);
+  assert.match(migration033, /v_old_base text := \$old_base\$/);
+  assert.match(migration033, /v_new text := \$new\$/);
+  assert.match(migration033, /regexp_replace\(btrim\(v_current\), '\[\[:space:\]\]\+', ' ', 'g'\)/,
+    'whitespace is normalised before comparing');
+  assert.match(migration033, /v_current is null or btrim\(v_current\) = ''/,
+    'blank terms are never resurrected');
+  assert.match(migration033, /terms_text was customized; left alone/,
+    'edited terms are never overwritten');
+  assert.match(migration033, /set terms_text = v_new/);
+  assert.match(migration033, /where id = 1/);
 });
 
 check('the order records consent without making it a server-side gate', () => {
