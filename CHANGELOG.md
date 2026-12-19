@@ -11,20 +11,6 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
-- **Admin tables stack as cards below 640px (0.35.0).** The Pesanan, Produk,
-  Trip and Bank tables keep one DOM and one renderer; a `table-cards` class plus
-  a `data-label` on every cell turns each row into a labelled card at
-  `max-width: 639px`. The header stays in the accessibility tree (`sr-only`,
-  `scope="col"`), the desktop `min-w-*` is reset only inside the media query,
-  and the existing `overflow-x-auto` wrapper remains as a guard. Action cells
-  become a two-column button grid (`Hubungi` and `Invoice` span the card); the
-  Trip actions use three columns, and an active trip with no archive/restore/
-  copy action hides its empty **Aksi** block. The nine admin tabs switch to a
-  five-column, two-row grid on the same breakpoint instead of hiding behind a
-  horizontal scroll; at `sm` and up they stay the existing scroll strip.
-  Frontend only — no migration. `tests/regression.test.mjs` asserts the labels,
-  the action grids, the empty-action rule, the card CSS and the tab grid.
-
 - **The Pesanan trip filter is a searchable combobox (0.34.0).** The search
   input now lives inside the dropdown panel instead of sitting above the
   `<select>`, Select2-style: clicking **Trip** opens a panel with an
