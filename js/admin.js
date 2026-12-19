@@ -2776,6 +2776,14 @@ const AdminUI = (() => {
     archive.setAttribute('aria-label', `Arsipkan trip ${trip?.city ?? ''}`);
     restore.setAttribute('aria-label', `Pulihkan trip ${trip?.city ?? ''}`);
     copy.setAttribute('aria-label', `Salin produk dari trip ${trip?.city ?? ''}`);
+
+    // An active trip has no archive/restore/copy action; hide the empty Aksi
+    // block on mobile instead of leaving a label with nothing under it.
+    const actionCell = row.querySelector('td[data-label="Aksi"]');
+    if (actionCell) {
+      const visible = [archive, restore, copy].some((button) => !button.classList.contains('hidden'));
+      actionCell.dataset.emptyActions = String(!visible);
+    }
     return row;
   };
 
@@ -3292,13 +3300,16 @@ const AdminUI = (() => {
 
       const name = document.createElement('td');
       name.className = 'px-3 py-3';
+      name.dataset.label = 'Bank';
+      const nameCell = document.createElement('div');
+      nameCell.dataset.cell = '';
       const nameText = document.createElement('p');
       nameText.className = 'text-sm font-semibold text-slate-800';
       nameText.textContent = String(bank.bank_name ?? '—');
       const numberText = document.createElement('p');
       numberText.className = 'font-mono text-[11px] text-slate-500';
       numberText.textContent = String(bank.account_number ?? '');
-      name.append(nameText, numberText);
+      nameCell.append(nameText, numberText);
       // On a 0.18.0 database the column does not exist; do not imply every
       // account is missing data the panel cannot store.
       if (AdminApi.supportsBankHolder()) {
@@ -3307,11 +3318,13 @@ const AdminUI = (() => {
         holderText.textContent = String(bank.account_holder_name ?? '').trim()
           ? `a.n. ${String(bank.account_holder_name).trim()}`
           : 'Nama nasabah belum diisi';
-        name.append(holderText);
+        nameCell.append(holderText);
       }
+      name.append(nameCell);
 
       const selectedCell = document.createElement('td');
       selectedCell.className = 'px-3 py-3';
+      selectedCell.dataset.label = 'Tampil';
       const label = document.createElement('label');
       label.className = 'inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600';
       const checkbox = document.createElement('input');
@@ -3329,6 +3342,10 @@ const AdminUI = (() => {
 
       const actions = document.createElement('td');
       actions.className = 'whitespace-nowrap px-3 py-3 text-right';
+      actions.dataset.label = 'Aksi';
+      const actionCell = document.createElement('div');
+      actionCell.dataset.cell = '';
+      actionCell.dataset.actions = '2';
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'btn-ghost px-3 py-1.5 text-xs';
@@ -3346,7 +3363,8 @@ const AdminUI = (() => {
         'aria-label',
         active ? 'Rekening aktif, matikan dulu sebelum menghapus' : 'Hapus rekening bank'
       );
-      actions.append(edit, remove);
+      actionCell.append(edit, remove);
+      actions.append(actionCell);
 
       row.append(name, selectedCell, actions);
       fragment.append(row);

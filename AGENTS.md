@@ -1952,6 +1952,66 @@ and returned focus to the button; a click outside closed it as well. Under a
 viewport, so it was not clipped. Read-only: no order, trip or setting data was
 changed.
 
+### Responsive admin tables and tab grid (0.35.0)
+
+Frontend-only; there is no SQL. The four admin tables (`#trips-body`,
+`#products-body`, `#orders-body`, `#banks-body`) carry a `table-cards` class and
+every `<td>` carries a `data-label`. At `max-width: 639px` the table becomes
+stacked cards: `tbody`/`tr`/`td` are block or grid boxes, each cell paints its
+label from `data-label` in a 6.75rem left column, and the desktop `min-w-*` is
+reset to `0`. Above 639px none of that applies; the table keeps its original
+columns and the `overflow-x-auto` wrapper still contains it.
+
+The header is not `display:none`: it is visually hidden (absolute, 1px, clipped)
+so a screen reader still hears the column names, and every `<th>` has
+`scope="col"`. The mobile labels are visual only. The one DOM is deliberate:
+`buildOrderRow()`, `buildProductRow()` and `renderBankList()` are unchanged
+apart from the bank cells' `data-label`; `buildTripRow()` only adds the
+empty-action flag. The delegated click handlers, `applyStatusLocally()`,
+`applyFeesLocally()` and the row memoisation keep working without a second
+render path.
+
+Action cells are `[data-actions]` grids: two columns for orders, products and
+banks, three for trips. `data-action-wide` spans the order card for `Hubungi`,
+the message picker, the tracking line and `Invoice`; the other buttons fill the
+two columns. The order card is taller than the old table row — a `Disiapkan`
+order with eight visible actions measured 648px at 375px and 766px at 320px —
+but nothing is behind an extra tap. The fallback, if that ever feels too tall,
+is a native `<details>` "Aksi lain", not a second renderer.
+
+An active trip has no archive/restore/copy action. `buildTripRow()` sets
+`data-empty-actions="true"` on its Aksi cell when all three buttons are hidden,
+and the mobile CSS hides that cell, so a card never ends with an empty **Aksi**
+label. The desktop table keeps the empty cell (and its header) as before.
+
+The nine tabs are `grid-cols-5` below 640px, so all of them are visible in two
+rows (5 + 4); `sm:flex sm:overflow-x-auto` restores the one-row scroll strip.
+The mobile `.tab` is a compact icon-over-label column and `#orders-count` is
+absolutely positioned so the pending badge cannot push the label. The tab
+strip was never the cause of the old 510px reading: at 375px the page is 375px
+wide, the tab strip is a contained scroll container (343 client / 936 scroll),
+and the tables are contained by their wrappers.
+
+`tests/regression.test.mjs` has three 0.35.0 checks: every table opts into the
+card layout, every template cell has a non-blank `data-label` (and the bank
+renderer labels its cells), and the tab strip has the mobile grid. It also
+asserts the action grids, the empty-action rule, the sr-only header and the
+absence of a `tpl-*-card` fork.
+
+Local verification on 2026-12-19 (Chromium CDP against `python3 -m http.server`,
+signed in as the staging admin) at 320, 375, 414, 768 and 1024:
+
+- 320/375/414: `innerWidth === documentElement.scrollWidth` (no page overflow),
+  two tab rows with all nine tabs visible and no tab scroll, every table row
+  `display: block`, `thead` 1px clipped, table `min-width: 0`, actions in two
+  columns with no button outside the viewport.
+- 768/1024: the table stays in its desktop layout (`table-row`, `min-width:
+  900px`) and scrolls inside the card; the tab strip is the one-row scroll
+  strip. The breakpoint is 639px on purpose — a tablet is not a phone card.
+- The invoice dialog at 375px measured 337×747 inside the 375×812 viewport.
+- The tallest order card was 648px at 375 and 766px at 320 (eight visible
+  actions); an active trip card lost its empty Aksi block (189px → 151px).
+
 ### Order status updates
 
 `applyStatus(orderId, status, control)` returns a `Promise<boolean>` — `true`

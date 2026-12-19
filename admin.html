@@ -60,6 +60,90 @@
     .badge[data-state="empty"] { @apply bg-rose-50 text-rose-700; }
     .th    { @apply px-3 py-2 text-left text-[11px] font-bold uppercase tracking-wide text-slate-500; }
 
+    /* Nine tabs fit two rows on a phone instead of hiding behind a scroll. */
+    @media (max-width: 639px) {
+      [role="tablist"] > .tab {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.25rem;
+        padding: 0.45rem 0.2rem;
+        font-size: 10.5px;
+        line-height: 1.1;
+        text-align: center;
+      }
+      [role="tablist"] > .tab > i { margin-right: 0; }
+      [role="tablist"] #orders-count {
+        position: absolute;
+        top: 0.1rem;
+        right: 0.15rem;
+        margin-left: 0;
+      }
+    }
+
+    /* Admin tables below 640px: one DOM, stacked cards. The thead stays in the
+       accessibility tree (sr-only) and every cell is labelled by data-label. */
+    @media (max-width: 639px) {
+      .table-cards { min-width: 0; border-collapse: separate; }
+      .table-cards thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      .table-cards tbody { display: block; padding: 0.75rem; }
+      .table-cards tr {
+        display: block;
+        margin: 0 0 0.75rem;
+        padding: 0.75rem 0.875rem;
+        border: 1px solid #e2e8f0;
+        border-radius: 0.875rem;
+        background: #fff;
+      }
+      .table-cards tr:last-child { margin-bottom: 0; }
+      .table-cards td {
+        display: grid;
+        grid-template-columns: 6.75rem minmax(0, 1fr);
+        gap: 0.5rem;
+        align-items: start;
+        width: 100%;
+        padding: 0.3rem 0;
+        text-align: left !important;
+        white-space: normal !important;
+      }
+      .table-cards td::before {
+        content: attr(data-label);
+        padding-top: 0.1rem;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: #64748b;
+      }
+      .table-cards td[data-label=""] { grid-template-columns: 1fr; }
+      .table-cards td[data-label=""]::before { display: none; }
+      .table-cards td > [data-cell] { min-width: 0; }
+      .table-cards td[data-label="Pembeli"] [data-address] { max-width: none; }
+      .table-cards td[data-label="Aksi"] { display: block; padding-top: 0.65rem; }
+      .table-cards td[data-label="Aksi"]::before { display: block; margin-bottom: 0.4rem; }
+      .table-cards td[data-label="Aksi"][data-empty-actions="true"] { display: none; }
+      .table-cards [data-actions] {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.5rem;
+      }
+      .table-cards [data-actions="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .table-cards [data-actions] > * { width: 100%; margin-top: 0 !important; }
+      .table-cards [data-actions] > [data-action-wide] { grid-column: 1 / -1; }
+    }
+
     /* The status select only stages a choice now, so the row button has to read
        as "save this" once the operator picks something other than the stored
        status. Attribute selector, so it wins over the utility classes above. */
@@ -192,7 +276,7 @@
     </header>
 
     <div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-      <div class="flex items-center gap-1 overflow-x-auto rounded-2xl bg-slate-100/80 p-1" role="tablist" aria-label="Bagian admin">
+      <div class="grid grid-cols-5 gap-1 rounded-2xl bg-slate-100/80 p-1 sm:flex sm:items-center sm:overflow-x-auto" role="tablist" aria-label="Bagian admin">
         <button id="tab-trip" type="button" role="tab" class="tab" aria-selected="true" aria-controls="panel-trip" data-tab="trip">
           <i class="fa-solid fa-route mr-1.5" aria-hidden="true"></i> Trip
         </button>
@@ -364,13 +448,13 @@
             </div>
             <p id="trips-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700"></p>
             <div class="overflow-x-auto">
-              <table class="w-full min-w-[640px] border-collapse">
+              <table class="table-cards w-full min-w-[640px] border-collapse">
                 <thead class="bg-slate-50">
                   <tr>
-                    <th class="th">Trip</th>
-                    <th class="th text-right">Pesanan</th>
-                    <th class="th text-right">Produk</th>
-                    <th class="th text-right">Aksi</th>
+                    <th scope="col" class="th">Trip</th>
+                    <th scope="col" class="th text-right">Pesanan</th>
+                    <th scope="col" class="th text-right">Produk</th>
+                    <th scope="col" class="th text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody id="trips-body"></tbody>
@@ -499,14 +583,14 @@
             </div>
             <p id="products-catalog-note" class="hidden border-b border-amber-100 bg-amber-50 px-5 py-2 text-[11px] font-medium text-amber-700"></p>
             <div class="overflow-x-auto">
-              <table class="w-full min-w-[720px] border-collapse">
+              <table class="table-cards w-full min-w-[720px] border-collapse">
                 <thead class="bg-slate-50">
                   <tr>
-                    <th class="th">Produk</th>
-                    <th class="th text-right">Harga</th>
-                    <th class="th text-right">Jastip fee</th>
-                    <th class="th text-right">Kuota</th>
-                    <th class="th text-right">Aksi</th>
+                    <th scope="col" class="th">Produk</th>
+                    <th scope="col" class="th text-right">Harga</th>
+                    <th scope="col" class="th text-right">Jastip fee</th>
+                    <th scope="col" class="th text-right">Kuota</th>
+                    <th scope="col" class="th text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody id="products-body"></tbody>
@@ -599,15 +683,15 @@
 
           <div class="card overflow-hidden">
             <div class="overflow-x-auto">
-              <table class="w-full min-w-[900px] border-collapse">
+              <table class="table-cards w-full min-w-[900px] border-collapse">
                 <thead class="bg-slate-50">
                   <tr>
-                    <th class="th">Pesanan</th>
-                    <th class="th">Pembeli</th>
-                    <th class="th">Item</th>
-                    <th class="th text-right">Tagihan</th>
-                    <th class="th">Status</th>
-                    <th class="th text-right">Aksi</th>
+                    <th scope="col" class="th">Pesanan</th>
+                    <th scope="col" class="th">Pembeli</th>
+                    <th scope="col" class="th">Item</th>
+                    <th scope="col" class="th text-right">Tagihan</th>
+                    <th scope="col" class="th">Status</th>
+                    <th scope="col" class="th text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody id="orders-body"></tbody>
@@ -784,12 +868,12 @@
               <span id="banks-count" class="text-xs text-slate-500"></span>
             </div>
             <div class="overflow-x-auto">
-              <table class="w-full min-w-[560px] border-collapse">
+              <table class="table-cards w-full min-w-[560px] border-collapse">
                 <thead class="bg-slate-50">
                   <tr>
-                    <th class="th">Bank / Nasabah</th>
-                    <th class="th">Tampilkan ke pembeli</th>
-                    <th class="th text-right">Aksi</th>
+                    <th scope="col" class="th">Bank / Nasabah</th>
+                    <th scope="col" class="th">Tampilkan ke pembeli</th>
+                    <th scope="col" class="th text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody id="banks-body"></tbody>
@@ -1076,105 +1160,123 @@
   <!-- ===================== TEMPLATES ===================== -->
   <template id="tpl-product-row">
     <tr class="border-t border-slate-100 align-top">
-      <td class="px-3 py-3">
-        <p data-name class="text-sm font-semibold text-slate-800"></p>
-        <p data-meta class="text-[11px] text-slate-500"></p>
+      <td class="px-3 py-3" data-label="Produk">
+        <div data-cell>
+          <p data-name class="text-sm font-semibold text-slate-800"></p>
+          <p data-meta class="text-[11px] text-slate-500"></p>
+        </div>
       </td>
-      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-price></td>
-      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-fee></td>
-      <td class="px-3 py-3 text-right">
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-price data-label="Harga"></td>
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-fee data-label="Jastip fee"></td>
+      <td class="px-3 py-3 text-right" data-label="Kuota">
         <span data-quota class="badge"></span>
       </td>
-      <td class="whitespace-nowrap px-3 py-3 text-right">
-        <button type="button" data-action="restore" class="btn-ghost px-3 py-1.5 text-xs hidden">Pulihkan</button>
-        <button type="button" data-action="copy" class="btn-ghost px-3 py-1.5 text-xs hidden">Salin</button>
-        <button type="button" data-action="edit" class="btn-ghost px-3 py-1.5 text-xs">Ubah</button>
-        <button type="button" data-action="delete" class="btn-danger px-3 py-1.5 text-xs">Hapus</button>
+      <td class="whitespace-nowrap px-3 py-3 text-right" data-label="Aksi">
+        <div data-cell data-actions="2">
+          <button type="button" data-action="restore" class="btn-ghost px-3 py-1.5 text-xs hidden">Pulihkan</button>
+          <button type="button" data-action="copy" class="btn-ghost px-3 py-1.5 text-xs hidden">Salin</button>
+          <button type="button" data-action="edit" class="btn-ghost px-3 py-1.5 text-xs">Ubah</button>
+          <button type="button" data-action="delete" class="btn-danger px-3 py-1.5 text-xs">Hapus</button>
+        </div>
       </td>
     </tr>
   </template>
 
   <template id="tpl-trip-row">
     <tr class="border-t border-slate-100 align-top">
-      <td class="px-3 py-3">
-        <p data-city class="text-sm font-semibold text-slate-800"></p>
-        <p data-meta class="text-[11px] text-slate-500"></p>
+      <td class="px-3 py-3" data-label="Trip">
+        <div data-cell>
+          <p data-city class="text-sm font-semibold text-slate-800"></p>
+          <p data-meta class="text-[11px] text-slate-500"></p>
+        </div>
       </td>
-      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-orders></td>
-      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-products></td>
-      <td class="whitespace-nowrap px-3 py-3 text-right">
-        <button type="button" data-trip-action="archive" class="btn-ghost px-2 py-1 text-[11px]">Arsipkan</button>
-        <button type="button" data-trip-action="restore" class="btn-ghost px-2 py-1 text-[11px]">Pulihkan</button>
-        <button type="button" data-trip-action="copy" class="btn-ghost px-2 py-1 text-[11px]">Salin</button>
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-orders data-label="Pesanan"></td>
+      <td class="px-3 py-3 text-right text-sm tabular-nums text-slate-700" data-products data-label="Produk"></td>
+      <td class="whitespace-nowrap px-3 py-3 text-right" data-label="Aksi">
+        <div data-cell data-actions="3">
+          <button type="button" data-trip-action="archive" class="btn-ghost px-2 py-1 text-[11px]">Arsipkan</button>
+          <button type="button" data-trip-action="restore" class="btn-ghost px-2 py-1 text-[11px]">Pulihkan</button>
+          <button type="button" data-trip-action="copy" class="btn-ghost px-2 py-1 text-[11px]">Salin</button>
+        </div>
       </td>
     </tr>
   </template>
 
   <template id="tpl-order-row">
     <tr class="border-t border-slate-100 align-top">
-      <td class="px-3 py-3">
-        <p data-code class="font-mono text-xs font-bold text-slate-800"></p>
-        <p data-date class="text-[11px] text-slate-500"></p>
-        <p data-courier class="text-[11px] text-slate-500"></p>
-        <p data-trip class="mt-0.5 hidden text-[11px] font-medium text-brand-700"></p>
+      <td class="px-3 py-3" data-label="Pesanan">
+        <div data-cell>
+          <p data-code class="font-mono text-xs font-bold text-slate-800"></p>
+          <p data-date class="text-[11px] text-slate-500"></p>
+          <p data-courier class="text-[11px] text-slate-500"></p>
+          <p data-trip class="mt-0.5 hidden text-[11px] font-medium text-brand-700"></p>
+        </div>
       </td>
-      <td class="px-3 py-3">
-        <p data-customer class="text-sm font-semibold text-slate-800"></p>
-        <a data-wa class="text-[11px] font-medium text-brand-700 hover:underline" target="_blank" rel="noopener noreferrer"></a>
-        <p data-address class="mt-1 max-w-[220px] text-[11px] leading-snug text-slate-500"></p>
+      <td class="px-3 py-3" data-label="Pembeli">
+        <div data-cell>
+          <p data-customer class="text-sm font-semibold text-slate-800"></p>
+          <a data-wa class="text-[11px] font-medium text-brand-700 hover:underline" target="_blank" rel="noopener noreferrer"></a>
+          <p data-address class="mt-1 max-w-[220px] text-[11px] leading-snug text-slate-500"></p>
+        </div>
       </td>
-      <td class="px-3 py-3">
+      <td class="px-3 py-3" data-label="Item">
         <details>
           <summary data-items-summary class="cursor-pointer text-xs font-semibold text-slate-600"></summary>
           <ul data-items class="mt-1.5 space-y-1 text-[11px] leading-snug text-slate-600"></ul>
         </details>
       </td>
-      <td class="px-3 py-3 text-right text-xs tabular-nums">
-        <p data-total class="font-semibold text-slate-800"></p>
-        <p data-dp class="text-slate-500"></p>
-        <p data-remaining class="text-slate-500"></p>
-        <p data-fees class="mt-0.5 hidden text-[11px] font-semibold text-amber-700"></p>
-      </td>
-      <td class="px-3 py-3">
-        <label class="sr-only" data-status-label>Status pesanan</label>
-        <select data-status class="field px-2 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60"></select>
-        <button type="button" data-next class="mt-1.5 w-full rounded-lg border border-brand-200 bg-brand-50 px-2 py-1 text-[11px] font-bold text-brand-700 transition hover:bg-brand-100 disabled:opacity-50">
-          Langkah berikutnya →
-        </button>
-        <span data-pay-badge class="mt-1.5 flex hidden items-center justify-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1"></span>
-      </td>
-      <td class="px-3 py-3 text-right">
-        <a data-contact class="btn-wa px-3 py-1.5 text-xs" target="_blank" rel="noopener noreferrer">
-          <i class="fa-brands fa-whatsapp" aria-hidden="true"></i> Hubungi
-        </a>
-        <div class="mt-1.5 flex items-stretch gap-1">
-          <select data-message aria-label="Pilih pesan WhatsApp" class="w-full min-w-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600">
-            <option value="">Pesan lain…</option>
-          </select>
-          <button type="button" data-message-send class="shrink-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-40" disabled>Kirim</button>
+      <td class="px-3 py-3 text-right text-xs tabular-nums" data-label="Tagihan">
+        <div data-cell>
+          <p data-total class="font-semibold text-slate-800"></p>
+          <p data-dp class="text-slate-500"></p>
+          <p data-remaining class="text-slate-500"></p>
+          <p data-fees class="mt-0.5 hidden text-[11px] font-semibold text-amber-700"></p>
         </div>
-        <p data-tracking-line class="mt-1.5 hidden break-all text-[11px] leading-snug text-slate-500"></p>
-        <button type="button" data-tracking class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-truck-fast mr-1" aria-hidden="true"></i> Update resi
-        </button>
-        <button type="button" data-edit-order class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-pen mr-1" aria-hidden="true"></i> Ubah data
-        </button>
-        <button type="button" data-edit-items class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-boxes-stacked mr-1" aria-hidden="true"></i> Ubah produk
-        </button>
-        <button type="button" data-edit-fees class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-receipt mr-1" aria-hidden="true"></i> Biaya tambahan
-        </button>
-        <button type="button" data-purchase-receipts class="mt-1 hidden w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-file-image mr-1" aria-hidden="true"></i> Bukti belanja
-        </button>
-        <button type="button" data-settle class="mt-1 hidden w-full rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-100">
-          <i class="fa-solid fa-money-check-dollar mr-1" aria-hidden="true"></i> Tandai lunas
-        </button>
-        <button type="button" data-invoice class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
-          <i class="fa-solid fa-file-invoice mr-1" aria-hidden="true"></i> Invoice
-        </button>
+      </td>
+      <td class="px-3 py-3" data-label="Status">
+        <div data-cell>
+          <label class="sr-only" data-status-label>Status pesanan</label>
+          <select data-status class="field px-2 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60"></select>
+          <button type="button" data-next class="mt-1.5 w-full rounded-lg border border-brand-200 bg-brand-50 px-2 py-1 text-[11px] font-bold text-brand-700 transition hover:bg-brand-100 disabled:opacity-50">
+            Langkah berikutnya →
+          </button>
+          <span data-pay-badge class="mt-1.5 flex hidden items-center justify-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1"></span>
+        </div>
+      </td>
+      <td class="px-3 py-3 text-right" data-label="Aksi">
+        <div data-cell data-actions>
+          <a data-contact data-action-wide class="btn-wa px-3 py-1.5 text-xs" target="_blank" rel="noopener noreferrer">
+            <i class="fa-brands fa-whatsapp" aria-hidden="true"></i> Hubungi
+          </a>
+          <div data-action-wide class="mt-1.5 flex items-stretch gap-1">
+            <select data-message aria-label="Pilih pesan WhatsApp" class="w-full min-w-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600">
+              <option value="">Pesan lain…</option>
+            </select>
+            <button type="button" data-message-send class="shrink-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-40" disabled>Kirim</button>
+          </div>
+          <p data-tracking-line data-action-wide class="mt-1.5 hidden break-all text-[11px] leading-snug text-slate-500"></p>
+          <button type="button" data-tracking class="mt-1 hidden rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-truck-fast mr-1" aria-hidden="true"></i> Update resi
+          </button>
+          <button type="button" data-edit-order class="mt-1 hidden rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-pen mr-1" aria-hidden="true"></i> Ubah data
+          </button>
+          <button type="button" data-edit-items class="mt-1 hidden rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-boxes-stacked mr-1" aria-hidden="true"></i> Ubah produk
+          </button>
+          <button type="button" data-edit-fees class="mt-1 hidden rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-receipt mr-1" aria-hidden="true"></i> Biaya tambahan
+          </button>
+          <button type="button" data-purchase-receipts class="mt-1 hidden rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-file-image mr-1" aria-hidden="true"></i> Bukti belanja
+          </button>
+          <button type="button" data-settle class="mt-1 hidden rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-100">
+            <i class="fa-solid fa-money-check-dollar mr-1" aria-hidden="true"></i> Tandai lunas
+          </button>
+          <button type="button" data-invoice data-action-wide class="mt-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50">
+            <i class="fa-solid fa-file-invoice mr-1" aria-hidden="true"></i> Invoice
+          </button>
+        </div>
       </td>
     </tr>
   </template>
