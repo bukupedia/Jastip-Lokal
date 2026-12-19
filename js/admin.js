@@ -2278,7 +2278,10 @@ const AdminUI = (() => {
       scheme === 'FULL'
         ? `Lunas ${formatRupiah(order.dp_amount)}`
         : `DP ${formatRupiah(order.dp_amount)}`;
-    row.querySelector('[data-remaining]').textContent = `Sisa ${formatRupiah(order.remaining_amount)}`;
+    // A settled or cancelled order owes nothing, even though remaining_amount
+    // still records the balance that was billed.
+    const outstanding = hasOutstandingBalance(order) ? order.remaining_amount : 0;
+    row.querySelector('[data-remaining]').textContent = `Sisa ${formatRupiah(outstanding)}`;
 
     const feeRows = Array.isArray(order.order_fees) ? order.order_fees : [];
     const feesTotal = sumAdditionalFees(feeRows);

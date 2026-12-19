@@ -3359,6 +3359,11 @@ check('the admin panel and lookup page surface settlement', () => {
   assert.match(adminSrc, /supportsSettlement\(\)/, 'the flag gates the override and the button');
   assert.match(adminSrc, /const applySettlementLocally = /, 'the row updates in place');
   assert.match(adminSrc, /paymentState\(order\) !== 'BALANCE_DUE'/, 'Tandai Lunas only on a due balance');
+  assert.match(
+    adminSrc,
+    /hasOutstandingBalance\(order\) \? order\.remaining_amount : 0/,
+    'the row Sisa line reflects what is still owed, not what was billed'
+  );
 
   const adminDoc = new JSDOM(adminHtml).window.document;
   const rowTemplate = adminDoc.getElementById('tpl-order-row')?.content;
