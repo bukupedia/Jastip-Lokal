@@ -3909,6 +3909,53 @@ check('0.30.0 adds branding as an idempotent jsonb column', () => {
 });
 
 /* ==========================================================================
+ * Demo seed and reset (dev-only)
+ * ==========================================================================*/
+section('demo seed and reset');
+
+const resetSql = read('supabase/reset-demo.sql');
+
+check('the demo seed covers every status, scheme, courier and feature', () => {
+  for (const status of ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED']) {
+    assert.match(seedSql, new RegExp(`'${status}'`), `seed has a ${status} order`);
+  }
+  assert.match(seedSql, /'FULL'/, 'seed has a FULL order');
+  assert.match(seedSql, /'DP'/, 'seed has a DP order');
+  assert.match(seedSql, /Tanpa kurir \(Ambil sendiri\)/, 'manual pickup is seeded');
+  assert.match(seedSql, /Tanpa kurir \(Diantar langsung\)/, 'manual delivery is seeded');
+  for (const feature of [
+    'settled_at', 'archived_at', 'order_edits', 'order_fees',
+    'order_fee_receipts', 'order_purchase_receipts', 'terms_accepted_at', 'tracking_url',
+  ]) {
+    assert.match(seedSql, new RegExp(feature), `seed exercises ${feature}`);
+  }
+});
+
+check('the demo seed is idempotent and leaves the auth roster alone', () => {
+  assert.match(seedSql, /^begin;/m);
+  assert.match(seedSql, /^commit;/m);
+  assert.match(seedSql, /delete from public\.orders\s+where id in/, 'only the demo orders are replaced');
+  assert.match(seedSql, /on conflict \(id\) do update/, 'trips/products/settings upsert');
+  assert.match(seedSql, /on conflict \(user_id\) do nothing/, 'the admin row is ensured, not duplicated');
+  assert.doesNotMatch(seedSql, /insert into auth\.users/i, 'the seed never creates auth users');
+  assert.doesNotMatch(seedSql, /delete from public\.admins/i, 'the seed never deletes admins');
+  assert.doesNotMatch(seedSql, /update public\.admins/i, 'the seed never rewrites admins');
+});
+
+check('the reset SQL clears app data but not accounts', () => {
+  assert.doesNotMatch(resetSql, /delete from auth\.users/i);
+  assert.doesNotMatch(resetSql, /delete from public\.admins/i);
+  assert.doesNotMatch(resetSql, /truncate/i);
+  const at = (table) => resetSql.indexOf(`delete from public.${table}`);
+  assert.ok(at('orders') >= 0 && at('orders') < at('products'), 'orders go before products');
+  assert.ok(at('products') < at('trips'), 'products go before trips');
+  assert.ok(at('trips') < at('trip_settings'), 'trips go before trip_settings');
+  assert.ok(at('trip_settings') < at('couriers'), 'trip_settings goes before couriers');
+  assert.match(resetSql, /update public\.bank_accounts set selected_rank = null/,
+    'bank ranks are cleared before the delete');
+});
+
+/* ==========================================================================
  * Summary
  * ==========================================================================*/
 if (failures.length > 0) {

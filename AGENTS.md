@@ -76,7 +76,8 @@ the sweep against production without cancelling anything.
 ```
 supabase/schema.sql   # tables, RLS, grants, submit_jastip_order(), admin_set_order_status(),
                       # apply_order_status(), release_expired_orders()
-supabase/seed.sql     # dev-only demo data (trip settings + 6 products)
+supabase/seed.sql     # dev-only showcase dataset (5 trips, 21 products, 12 orders)
+supabase/reset-demo.sql  # dev-only reset: clears app data, keeps auth.users + admins
 index.html            # Phase 2: customer storefront (markup + <template>s)
 js/config.js          # CONFIG, CATEGORIES, escapeHTML, formatRupiah, …
 js/app.js             # Phase 2-3: ApiService / Store / UI / App modules
@@ -89,6 +90,31 @@ CHANGELOG.md          # Keep a Changelog + SemVer; one entry per phase
 tests/regression.test.mjs  # npm test — the regressions that have actually bitten us
 package.json          # dev-only: jsdom + `npm test`. No build step, nothing ships from it.
 ```
+
+### Demo seed and reset (dev-only)
+
+`supabase/reset-demo.sql` clears every app table in dependency order — orders
+before products before trips, and `trip_settings` before `couriers` because of
+`default_courier` — and unhides bank accounts before deleting them because
+`guard_bank_account_delete()` refuses a ranked row. It never touches
+`auth.users` or `public.admins`, so `admin-test@example.com` stays an admin and
+`user01@example.com` stays a plain user. It also restarts the two identity
+columns (`order_events`, `order_edits`).
+
+`supabase/seed.sql` then builds the showcase: five trips (active Bali/WITA,
+upcoming Tokyo/JST, closed Kupang/WIT, archived Bandung/WIB, archived
+Surabaya/WIB), 21 products across all four categories (full/low/sold-out
+quotas, active and archived rows), and 12 orders covering every status, FULL
+and DP, settled and unsettled balances, regular and manual couriers, tracking,
+fees, all eight `order_edits` kinds, status events, consent and receipts. It is
+idempotent: it deactivates the active trip before upserting the demo set,
+upserts trips/products/settings by fixed id, replaces only its own orders by
+fixed id, and reads `admin-test@example.com` from `auth.users` (a missing
+account leaves `settled_by`/actor null rather than failing). The staging admin
+is ensured with `on conflict (user_id) do nothing`; no auth row is created or
+deleted. `npm test` asserts the seed covers every status/feature and that
+neither file touches the auth roster. Run the reset first when you want a
+clean slate, then the seed; the seed alone is safe to re-run.
 
 `CHANGELOG.md` is the release-facing record. Add an entry under `[Unreleased]`
 as work lands, and move it into a new version block when a phase is finished —

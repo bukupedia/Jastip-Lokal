@@ -49,7 +49,14 @@ and Font Awesome from CDN, Supabase JS v2 from CDN.
    `0.30.0-branding-theme.sql` (the `trip_settings.branding` bundle behind the
    Tampilan tab). `0.28.0` and `0.31.0` are frontend-only: the Produk filters
    and the Tampilan/invoice polish need no SQL.
-2. Optional demo data: `supabase/seed.sql`.
+2. Optional demo data: run `supabase/reset-demo.sql` first if you want a clean
+   slate (it clears app/demo rows but keeps `auth.users` and `public.admins`),
+   then run `supabase/seed.sql`. The seed builds five trips (active, upcoming,
+   closed and archived, across WIB/WITA/WIT/JST), 21 products with active and
+   archived rows, and 12 orders covering every status, FULL and DP schemes,
+   settled and unsettled balances, regular and manual couriers, tracking,
+   additional fees, edits, events, consent and receipts. Both files are
+   idempotent; the seed alone is safe to re-run.
 3. Authentication → Users → *Add user*: create the admin account with
    email + password. There is no public sign-up form, and none should be added.
 4. Promote that account to admin, in the SQL editor:

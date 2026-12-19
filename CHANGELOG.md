@@ -42,6 +42,21 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Comprehensive demo seed and a demo reset (dev-only).** `supabase/seed.sql`
+  now builds a full showcase dataset: five trips (active Bali/WITA, upcoming
+  Tokyo/JST, closed Kupang/WIT, archived Bandung/WIB, archived Surabaya/WIB),
+  21 products across all four categories with full/low/sold-out quotas and
+  active/archived rows, and 12 orders covering every status, FULL and DP
+  schemes, settled and unsettled balances, regular and manual couriers,
+  tracking, additional fees, all eight `order_edits` kinds, status events,
+  terms consent and both receipt types. The new `supabase/reset-demo.sql`
+  clears app/demo rows in dependency order (including the bank-rank guard)
+  while leaving `auth.users` and `public.admins` untouched, so the staging
+  accounts survive. The seed is idempotent: it upserts trips/products/settings,
+  replaces only its own orders by fixed id, and tolerates a missing staging
+  admin account. `npm test` now checks the seed covers every status/feature and
+  that neither file touches the auth roster.
+
 - **Crimson and Forest colour presets.** The Tampilan palette now offers eight
   presets instead of six: `crimson` (rich ruby red, distinct from earthy
   terracotta and purple-leaning berry) and `forest` (botanical green, distinct
