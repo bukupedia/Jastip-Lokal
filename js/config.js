@@ -18,7 +18,8 @@
  * MESSAGE_TOKENS, MESSAGE_TEMPLATES, CUSTOM_MESSAGE_ID, findMessageTemplate,
  * messageTemplateBody, renderMessageTemplate, messageTemplateFor,
  * messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder,
- * unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl,
+ * unknownMessageTokens, hasOutstandingBalance, paymentState, PAYMENT_STATE_LABELS,
+ * hasAdditionalFees, feeReceiptUrl,
  * MESSAGE_RENDER_MAX,
  * termsVersion,
  * THEMES, DEFAULT_THEME, THEME_ALIASES, BRANDING_LIMITS, DEFAULT_BRANDING,
@@ -1201,16 +1202,25 @@ function invoiceSummary(order, options = {}) {
   const feesTotal = sumAdditionalFees(feeLines);
   const storedTotal = Math.max(0, Math.trunc(Number(order?.total_amount) || 0));
   const total = priced ? itemsTotal + jastipTotal + feesTotal : storedTotal;
-  const paid = Math.max(0, Math.trunc(Number(order?.dp_amount) || 0));
-  const remaining = order?.remaining_amount === undefined || order?.remaining_amount === null
-    ? Math.max(0, total - paid)
-    : Math.max(0, Math.trunc(Number(order.remaining_amount) || 0));
-  const showRemaining = hasOutstandingBalance({ status, remaining_amount: remaining });
-  const paidLabel = status === 'PENDING_DP'
-    ? (scheme === PAYMENT.FULL ? 'Tagihan penuh' : 'Tagihan DP')
-    : status === 'CANCELLED'
-      ? (scheme === PAYMENT.FULL ? 'Nilai pembayaran' : 'Nilai DP')
-      : (scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)');
+  // Settlement collects the balance, so a settled bill reads as fully paid even
+  // though dp_amount still records only the deposit.
+  const settled = order?.settled === true || Boolean(order?.settled_at);
+  const paid = settled ? total : Math.max(0, Math.trunc(Number(order?.dp_amount) || 0));
+  const remaining = settled
+    ? 0
+    : order?.remaining_amount === undefined || order?.remaining_amount === null
+      ? Math.max(0, total - paid)
+      : Math.max(0, Math.trunc(Number(order.remaining_amount) || 0));
+  const showRemaining = hasOutstandingBalance({
+    status, remaining_amount: remaining, settled,
+  });
+  const paidLabel = settled
+    ? 'Dibayar (lunas)'
+    : status === 'PENDING_DP'
+      ? (scheme === PAYMENT.FULL ? 'Tagihan penuh' : 'Tagihan DP')
+      : status === 'CANCELLED'
+        ? (scheme === PAYMENT.FULL ? 'Nilai pembayaran' : 'Nilai DP')
+        : (scheme === PAYMENT.FULL ? 'Dibayar (lunas)' : 'Dibayar (DP)');
 
   return {
     code: String(order?.order_code ?? ''),
@@ -1240,6 +1250,8 @@ function invoiceSummary(order, options = {}) {
     paidLabel,
     showRemaining,
     remaining,
+    settled,
+    settledAt: order?.settled_at ?? null,
   };
 }
 
@@ -1284,6 +1296,9 @@ function invoiceText(summary) {
   out.push(`Total: ${formatRupiah(summary.total)}`);
   out.push(`Metode: ${summary.schemeText}`);
   out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
+  if (summary.settled && summary.settledAt) {
+    out.push(`Lunas pada: ${formatDateTimeId(summary.settledAt)}`);
+  }
   if (summary.showRemaining) out.push(`Sisa: ${formatRupiah(summary.remaining)}`);
   // The status is left off on purpose: the bill shows what is owed, not the
   // workflow. A voided order still needs to say so.
@@ -1365,9 +1380,10 @@ function statusTargets(status) {
  * this — an operator needs the workflow, a customer needs the next action.
  * @param {string} status
  * @param {string} scheme
+ * @param {boolean} [settled] the balance has been confirmed collected
  * @returns {string}
  */
-function statusHint(status, scheme) {
+function statusHint(status, scheme, settled = false) {
   const isFull = scheme === 'FULL';
   switch (status) {
     case 'PENDING_DP':
@@ -1375,7 +1391,7 @@ function statusHint(status, scheme) {
         ? 'Pesanan sudah kami terima. Mohon transfer lunas, lalu kirim bukti transfernya ke admin lewat WhatsApp.'
         : 'Pesanan sudah kami terima. Mohon transfer DP, lalu kirim bukti transfernya ke admin lewat WhatsApp.';
     case 'DP_PAID':
-      return isFull
+      return isFull || settled === true
         ? 'Pembayaran lunas sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan.'
         : 'DP sudah diterima. Barang akan dibelikan saat admin tiba di lokasi tujuan, sisa pelunasan dibayar setelah barang tiba.';
     case 'PURCHASED':
@@ -1598,14 +1614,38 @@ const renderMessageTemplate = (body, vars) => {
 };
 
 /**
+ * Payment state for the badge and the buyer hints. Orthogonal to the workflow
+ * status: a DP order can be `PURCHASED` (workflow) and `BALANCE_DUE` (money).
+ * `settled_at` (admin row) and `settled` (lookup payload) both mean collected.
+ * @param {object} order
+ * @returns {'UNPAID'|'BALANCE_DUE'|'SETTLED'|null} null for a cancelled order
+ */
+function paymentState(order) {
+  const status = String(order?.status ?? '').trim().toUpperCase();
+  if (status === 'CANCELLED') return null;
+  if (status === 'PENDING_DP') return 'UNPAID';
+  const settled = order?.settled === true || Boolean(order?.settled_at);
+  const remaining = Math.max(0, Math.trunc(Number(order?.remaining_amount) || 0));
+  return settled || remaining <= 0 ? 'SETTLED' : 'BALANCE_DUE';
+}
+
+const PAYMENT_STATE_LABELS = Object.freeze({
+  UNPAID: 'Belum bayar',
+  BALANCE_DUE: 'Belum lunas',
+  SETTLED: 'Lunas',
+});
+
+/**
  * True when the order still has a balance the buyer could be asked to pay.
- * A cancelled order owes nothing, and a zero remainder has nothing to collect.
+ * A cancelled order owes nothing, a settled one has been collected, and a zero
+ * remainder has nothing to collect.
  * @param {object} order
  * @returns {boolean}
  */
 function hasOutstandingBalance(order) {
   const status = String(order?.status ?? '').trim().toUpperCase();
   if (status === 'CANCELLED') return false;
+  if (order?.settled === true || order?.settled_at) return false;
   return Math.max(0, Math.trunc(Number(order?.remaining_amount) || 0)) > 0;
 }
 

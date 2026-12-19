@@ -189,7 +189,10 @@
             <p class="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">Kode pesanan</p>
             <p id="result-code" class="mt-0.5 break-all font-mono text-lg font-extrabold text-slate-900"></p>
           </div>
-          <span id="result-badge" class="badge" data-tone="active"></span>
+          <div class="flex flex-wrap items-center justify-end gap-1.5">
+            <span id="result-pay-badge" class="hidden rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1"></span>
+            <span id="result-badge" class="badge" data-tone="active"></span>
+          </div>
         </div>
 
         <div class="space-y-5 p-5">
@@ -217,6 +220,7 @@
               <dt class="text-slate-500">Sisa pelunasan</dt>
               <dd id="result-remaining" class="font-semibold text-slate-800"></dd>
             </div>
+            <p id="result-settled" class="hidden pt-1 text-xs font-semibold text-emerald-700"></p>
           </dl>
 
           <div id="result-tracking" class="hidden rounded-xl border border-brand-100 bg-brand-50/60 p-4 text-sm">

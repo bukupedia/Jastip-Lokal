@@ -595,6 +595,78 @@ signed-in click-through (type a tagline, save, watch the preview and the footer)
 was not repeated in that session — it needs the staging admin password — but the
 save path is the same `PATCH` + `fetchTrip()` the tab already used.
 
+### Settlement is a money event, not a status (0.32.0)
+
+A DP order can owe money while its workflow has already moved on. The status
+enum stays the seven values it had: `orders.settled_at` (timestamptz) and
+`orders.settled_by` (uuid) record that the remaining balance was collected, when
+and by whom. `dp_amount` is still the deposit, `remaining_amount` is still the
+billed balance, and `orders_amount_sum_chk` is untouched. A pre-0.32 order has
+`settled_at is null`, which reads as "not settled" — no backfill.
+
+`paymentState(order)` in `config.js` is the one display rule:
+`CANCELLED → null`, `PENDING_DP → UNPAID`, `settled_at`/`settled` or
+`remaining_amount <= 0 → SETTLED`, otherwise `BALANCE_DUE`. Its labels are
+`Belum bayar`, `Belum lunas`, `Lunas`. `hasOutstandingBalance()` returns false
+for a cancelled or settled order, so the balance-reminder template and the
+`Sisa` row disappear together.
+
+`admin_settle_order(p_order_id)` is the only write path. It is
+`SECURITY DEFINER`, calls `assert_admin()`, locks the order, writes one
+`order_edits` row of kind `SETTLEMENT`, and is idempotent: an already-settled
+order or a zero balance returns `{ changed: false }` and writes nothing. It
+refuses `PENDING_DP` (`PAYMENT_PENDING` — there is no balance before the
+deposit) and `CANCELLED` (`ORDER_FINAL`). It is deliberately allowed on an
+archived trip: it records money already received and does not move the bill.
+Granted to `authenticated` only; `anon` and `service_role` hold no execute.
+
+`freeze_settled_amounts()` is a `before update` trigger on `orders` that refuses
+any change to `total_amount`, `dp_amount` or `remaining_amount` once
+`settled_at` is set (`ORDER_SETTLED`). A trigger, not two function bodies,
+because `admin_update_order_items()` and `admin_set_order_fees()` both
+re-derive `remaining_amount` from `total - dp`, and a later RPC would have to
+remember the rule too. `admin_settle_order()` only writes `settled_at` /
+`settled_by`, so it passes.
+
+The `Dikirim` guard lives in `apply_order_status()`, which gains a sixth
+argument `p_allow_unpaid boolean default false`. It refuses `SHIPPED` when the
+order is `DP`, `settled_at is null` and `remaining_amount > 0`, answering
+`P0006` / `BALANCE_OUTSTANDING`. The override is an explicit operator decision
+and writes an `UNPAID_SHIP` `order_edits` row with the balance and the override
+flag. `admin_set_order_status()` gains the same fifth argument and re-raises
+`P0006`; `release_expired_orders()` still calls `apply_order_status()`
+positionally with three arguments, which resolves to the new form. The migration
+drops the old five-argument `apply_order_status` and four-argument
+`admin_set_order_status` first, or PostgREST would answer `PGRST203`.
+
+The panel probes `admin_settle_order` with a sentinel id (`supportsSettlement()`)
+and adds `settled_at, settled_by` as a fifth optional select pair
+(`ORDER_SELECT_SETTLEMENT`, tri-state like the receipt pair). The row badge and
+the **Tandai lunas** button are driven by `paymentState(order)`; the button only
+shows while `BALANCE_DUE` and the RPC exists. The shipping dialog shows the
+outstanding amount and the *Kirim tanpa pelunasan* checkbox only when
+`supportsSettlement()` and `hasOutstandingBalance(order)`; `setOrderStatus()`
+sends `p_allow_unpaid` only after the probe, because a pre-0.32 function would
+answer `PGRST202` and break every status change. A frontend-first deploy is
+safe: the badge still reads from `remaining_amount`, the settle action and the
+override are hidden, and `cek.html` treats a missing `settled` key as not
+settled.
+
+`lookup_order()` returns `settled` (boolean) and `settled_at`; still no
+`customer_name`, `shipping_address` or `customer_wa`. `invoiceSummary()` sets
+`paid = total` and `remaining = 0` when settled (the deposit column is not
+rewritten), `invoiceText()` adds `Lunas pada …`, and both printed sheets use the
+same model. `cek.html` hides the `Sisa` row, prints `Lunas pada …`, and its hint
+comes from `statusHint(status, scheme, settled)`.
+
+Apply `supabase/migrations/0.32.0-order-settlement.sql` before the frontend.
+`npm test` covers `paymentState`, the settled invoice math, the template and
+lookup gating, the migration/schema agreement, and the admin/lookup wiring.
+PGlite checks (22) covered `schema.sql` twice, 0.32.0 twice, a DP order settled
+after `DP_PAID`, the frozen amounts, `SETTLEMENT`/`UNPAID_SHIP` audit rows, the
+blocked and overridden `SHIPPED`, the `PENDING_DP`/`CANCELLED` refusals,
+`lookup_order()` state with no PII, and `anon` refused.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
@@ -1276,7 +1348,8 @@ Run these in order, and all of them are safe to re-run:
    `0.26.1-order-receipts-storage.sql`,
    `0.27.0-order-purchase-receipts.sql`,
    `0.29.0-manual-couriers.sql`,
-   `0.30.0-branding-theme.sql`) — an existing project needs these even
+   `0.30.0-branding-theme.sql`,
+   `0.32.0-order-settlement.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

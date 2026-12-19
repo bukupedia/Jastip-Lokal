@@ -119,9 +119,9 @@ const LookupUI = (() => {
     const ids = [
       'lookup-form', 'lookup-code', 'lookup-wa', 'lookup-code-error', 'lookup-wa-error',
       'lookup-submit', 'lookup-spinner', 'lookup-label', 'lookup-error',
-      'lookup-result', 'result-code', 'result-badge', 'result-hint', 'result-steps',
+      'lookup-result', 'result-code', 'result-badge', 'result-pay-badge', 'result-hint', 'result-steps',
       'result-total', 'result-paid', 'result-paid-label', 'result-remaining',
-      'result-remaining-row',
+      'result-remaining-row', 'result-settled',
       'result-items', 'result-meta', 'result-wa', 'lookup-again',
       'result-tracking', 'result-tracking-number', 'result-tracking-link',
       'result-fees', 'result-fees-list', 'result-print', 'result-share',
@@ -392,6 +392,9 @@ const LookupUI = (() => {
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.settled && summary.settledAt) {
+      totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
+    }
     if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
     sheet.append(totals);
 
@@ -435,25 +438,49 @@ const LookupUI = (() => {
     const status = String(order?.status ?? '');
     const scheme = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
     const code = String(order?.order_code ?? '');
+    const invoiceModel = renderInvoiceSheet(order);
 
     if (els.resultCode) els.resultCode.textContent = code || '—';
     if (els.resultBadge) {
       els.resultBadge.textContent = statusLabel(status, scheme);
       els.resultBadge.dataset.tone = STATUS_TONE[status] ?? 'active';
     }
-    if (els.resultHint) els.resultHint.textContent = statusHint(status, scheme);
+    const payState = paymentState(order);
+    if (els.resultPayBadge) {
+      els.resultPayBadge.textContent = payState ? PAYMENT_STATE_LABELS[payState] : '';
+      els.resultPayBadge.classList.toggle('hidden', !payState);
+      els.resultPayBadge.dataset.state = payState ?? '';
+      els.resultPayBadge.classList.remove(
+        'bg-emerald-50', 'text-emerald-700', 'ring-emerald-200',
+        'bg-amber-50', 'text-amber-700', 'ring-amber-200',
+        'bg-slate-50', 'text-slate-600', 'ring-slate-200'
+      );
+      const tone = payState === 'SETTLED'
+        ? ['bg-emerald-50', 'text-emerald-700', 'ring-emerald-200']
+        : payState === 'BALANCE_DUE'
+          ? ['bg-amber-50', 'text-amber-700', 'ring-amber-200']
+          : ['bg-slate-50', 'text-slate-600', 'ring-slate-200'];
+      els.resultPayBadge.classList.add(...tone);
+    }
+    if (els.resultHint) els.resultHint.textContent = statusHint(status, scheme, Boolean(invoiceModel?.settled));
 
     renderSteps(status);
 
-    const invoiceModel = renderInvoiceSheet(order);
     if (els.resultTotal) els.resultTotal.textContent = formatRupiah(order?.total_amount);
-    if (els.resultPaid) els.resultPaid.textContent = formatRupiah(order?.dp_amount);
+    if (els.resultPaid) els.resultPaid.textContent = formatRupiah(invoiceModel.paid);
     if (els.resultPaidLabel) els.resultPaidLabel.textContent = invoiceModel.paidLabel;
     // A cancelled order owes nothing, and a settled one has nothing left to
     // pay: showing "Sisa Rp 19.000" next to a Dibatalkan badge reads as a bill.
     const owes = hasOutstandingBalance(order);
     if (els.resultRemaining) els.resultRemaining.textContent = formatRupiah(order?.remaining_amount);
     els.resultRemainingRow?.classList.toggle('hidden', !owes);
+    if (els.resultSettled) {
+      const settledAt = invoiceModel.settled ? invoiceModel.settledAt : null;
+      els.resultSettled.textContent = settledAt
+        ? `Lunas pada ${formatDateTimeId(settledAt)}`
+        : '';
+      els.resultSettled.classList.toggle('hidden', !settledAt);
+    }
 
     renderTracking(order);
     renderItems(order?.items);

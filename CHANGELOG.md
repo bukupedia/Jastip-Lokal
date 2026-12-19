@@ -11,6 +11,31 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Tandai lunas and the Dikirim payment guard (0.32.0).** Settlement is a
+  money event, not a workflow status: `orders.settled_at` / `orders.settled_by`
+  record when and by whom the remaining balance was collected, `dp_amount`
+  still records the deposit, and `remaining_amount` stays the billed balance.
+  A new admin-only, audited `admin_settle_order(p_order_id)` writes one
+  `order_edits` row of kind `SETTLEMENT`; it is idempotent, refuses
+  `PENDING_DP` (`PAYMENT_PENDING`) and `CANCELLED` (`ORDER_FINAL`), and is
+  allowed on an archived trip because it only records money already received.
+  A `freeze_settled_amounts()` trigger refuses any later change to
+  `total_amount` / `dp_amount` / `remaining_amount` once settled
+  (`ORDER_SETTLED`), so an item or fee edit cannot move a bill the buyer has
+  already paid. `apply_order_status()` refuses `SHIPPED` on a DP order with
+  `remaining_amount > 0` unless the caller passes `p_allow_unpaid = true`; the
+  override is recorded as an `UNPAID_SHIP` audit row. `admin_set_order_status()`
+  gains the same fifth argument, and `release_expired_orders()` still resolves
+  to the new signature. The admin row shows a `Belum bayar` / `Belum lunas` /
+  `Lunas` badge and a **Tandai lunas** action only while a balance is due; the
+  shipping dialog explains the balance and carries the explicit
+  *Kirim tanpa pelunasan* checkbox. The buyer page (`cek.html`) shows the same
+  badge and a `Lunas pada …` line, hides the `Sisa` row, prints the collected
+  total, and the balance-reminder template stops being offered. `lookup_order()`
+  returns `settled` / `settled_at` and still no customer PII. Apply
+  `supabase/migrations/0.32.0-order-settlement.sql` before the frontend; a
+  frontend-first deploy hides the settle action and the override behind the
+  feature probe.
 - **Tampilan polish and invoice branding (0.31.0).** The **Tampilan** tab is now
   grouped into *Identitas & SEO*, *Ikon & logo*, *Banner trip*, *Footer &
   invoice* and *Skema warna*, so a long form reads as five short ones on a

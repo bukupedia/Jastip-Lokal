@@ -49,7 +49,7 @@ const configCtx = vm.createContext({
   window: { location: { href: 'https://example.test/' } },
 });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, paymentState, PAYMENT_STATE_LABELS, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS };`,
   configCtx
 );
 const {
@@ -68,7 +68,7 @@ const {
   timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
   timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
   formatBankAccount, formatBankAccounts, debounce, tripCode,
-  sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah,
+  sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, paymentState, PAYMENT_STATE_LABELS,
   normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref,
   hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS,
 } = configCtx.__c;
@@ -94,6 +94,7 @@ const migration0261 = read('supabase/migrations/0.26.1-order-receipts-storage.sq
 const migration027 = read('supabase/migrations/0.27.0-order-purchase-receipts.sql');
 const migration029 = read('supabase/migrations/0.29.0-manual-couriers.sql');
 const migration030 = read('supabase/migrations/0.30.0-branding-theme.sql');
+const migration032 = read('supabase/migrations/0.32.0-order-settlement.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -683,13 +684,13 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.27.0 redefined lookup_order (purchase receipt links), so that delta — not
-  // the 0.26.0 one it supersedes — is what schema.sql has to agree with.
+  // 0.32.0 redefined lookup_order (settlement state), so that delta — not the
+  // 0.27.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration027,
+    migration032,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.27.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.32.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -995,7 +996,7 @@ check('the order list sorts in the query, not on the page', () => {
   assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
   // Re-sorting the loaded rows would order 25 of N; the request must do it.
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {');
   assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
@@ -1018,7 +1019,7 @@ check('the courier filter narrows the query', () => {
   assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {');
   assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
     'the filter must narrow the request, not the rows on screen');
   assert.ok(/const courier = String\(query\.courier \|\| 'ALL'\)/.test(adminSrc), 'read from the query');
@@ -1218,18 +1219,19 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   );
   assert.match(
     adminSrc,
-    /addAttempt\(withTrip, withTracking, withFees, withReceipts\)/,
-    'the attempt builder must carry the receipt pair'
+    /addAttempt\(withTrip, withTracking, withFees, withReceipts, withSettlement\)/,
+    'the attempt builder must carry the receipt and settlement pairs'
   );
   assert.match(adminSrc, /const feeOptions = !canFees/, 'the fallback ladder must include the oldest shape');
   assert.match(
     adminSrc,
-    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(chosen\.withTrip, chosen\.withTracking, chosen\.withFees, chosen\.withReceipts\)/,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(\s*chosen\.withTrip, chosen\.withTracking,\s*chosen\.withFees, chosen\.withReceipts, chosen\.withSettlement\s*\)/,
     'a missing column must retry, not blank the panel'
   );
   assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
   assert.match(adminSrc, /feesColumns = chosen\.withFees/, 'the fee shape is remembered');
   assert.match(adminSrc, /feeReceiptColumns = chosen\.withReceipts/, 'the receipt shape is remembered');
+  assert.match(adminSrc, /settlementColumns = chosen\.withSettlement/, 'the settlement shape is remembered');
   assert.match(adminSrc, /order_fee_receipts: receipt \? \[receipt\] : \[\]/, 'the one-to-one embed is normalised to an array');
   assert.match(adminSrc, /\.map\(normalizeOrderFees\)/, 'the order page normalises receipt embeds on read');
   assert.match(adminSrc, /attribution: tripAttribution !== false/);
@@ -3162,8 +3164,8 @@ check('cek.html shows fees and can print the invoice', () => {
 });
 
 check('the lookup invoice payload adds prices, fees and receipts, never PII', () => {
-  const fn = sqlBlock(migration027, 'create or replace function public.lookup_order');
-  for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'", "'purchase_receipts'"]) {
+  const fn = sqlBlock(migration032, 'create or replace function public.lookup_order');
+  for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'", "'purchase_receipts'", "'settled'", "'settled_at'"]) {
     assert.ok(fn.includes(key), `missing ${key}`);
   }
   for (const field of ['customer_name', 'shipping_address', 'customer_wa']) {
@@ -3196,7 +3198,12 @@ check('purchase receipts are optional, capped at ten and admin-only', () => {
     assert.match(src, /ORDER_CANCELLED/, `${name}: a cancelled order cannot be documented`);
   }
   assert.match(migration027, /kind in \('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT'\)/);
-  assert.match(schemaSrc, /kind in \('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT'\)/);
+  // 0.32.0 adds SETTLEMENT and UNPAID_SHIP, so the schema's final constraint
+  // is a superset of the 0.27.0 list.
+  assert.match(
+    schemaSrc,
+    /kind in \('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT',\s*'SETTLEMENT', 'UNPAID_SHIP'\)/
+  );
 });
 
 check('the purchase receipt RPCs are the only write path and audit every change', () => {
@@ -3217,6 +3224,153 @@ check('the purchase receipt RPCs are the only write path and audit every change'
   const addFn = sqlBlock(migration027, 'create or replace function public.admin_add_order_purchase_receipt');
   assert.match(addFn, /v_path not like 'orders\/' \|\| p_order_id::text \|\| '\/purchases\/%'/, 'the object path is pinned to the order');
   assert.match(addFn, /p_signed_url_expires_at <= now\(\)/, 'a dead link is refused');
+});
+
+section('order settlement (0.32.0)');
+
+check('payment state separates the bill from the workflow', () => {
+  assert.equal(
+    paymentState({ status: 'PENDING_DP', remaining_amount: 19000, payment_scheme: 'DP' }),
+    'UNPAID'
+  );
+  assert.equal(
+    paymentState({ status: 'DP_PAID', remaining_amount: 19000, payment_scheme: 'DP' }),
+    'BALANCE_DUE'
+  );
+  assert.equal(
+    paymentState({ status: 'PURCHASED', remaining_amount: 19000, payment_scheme: 'DP' }),
+    'BALANCE_DUE'
+  );
+  assert.equal(
+    paymentState({
+      status: 'PURCHASED', remaining_amount: 19000, payment_scheme: 'DP',
+      settled_at: '2026-12-19T03:00:00Z',
+    }),
+    'SETTLED'
+  );
+  assert.equal(
+    paymentState({ status: 'PURCHASED', remaining_amount: 0, payment_scheme: 'FULL' }),
+    'SETTLED'
+  );
+  assert.equal(paymentState({ status: 'CANCELLED', remaining_amount: 19000 }), null);
+  assert.equal(PAYMENT_STATE_LABELS.BALANCE_DUE, 'Belum lunas');
+  assert.equal(PAYMENT_STATE_LABELS.SETTLED, 'Lunas');
+});
+
+check('a settled invoice reads fully paid without rewriting dp_amount', () => {
+  const order = {
+    order_code: 'JL261219-AAAAAA', status: 'PURCHASED', payment_scheme: 'DP',
+    total_amount: 38000, dp_amount: 19000, remaining_amount: 19000,
+    settled_at: '2026-12-19T03:00:00Z',
+  };
+  const items = [{ name: 'Keripik', quantity: 1, price: 38000, fee: 0 }];
+
+  const settled = invoiceSummary(order, { items });
+  assert.equal(settled.paid, 38000, 'the collected balance is part of what was paid');
+  assert.equal(settled.remaining, 0);
+  assert.equal(settled.showRemaining, false, 'a settled bill must not print a Sisa row');
+  assert.equal(settled.settled, true);
+  assert.equal(settled.settledAt, order.settled_at);
+  assert.match(invoiceText(settled), /Lunas pada/);
+
+  // The stored deposit is a record of money received; settlement is separate.
+  assert.equal(order.dp_amount, 19000);
+  assert.equal(order.remaining_amount, 19000);
+
+  const unsettled = invoiceSummary({ ...order, settled_at: null }, { items });
+  assert.equal(unsettled.paid, 19000);
+  assert.equal(unsettled.remaining, 19000);
+  assert.equal(unsettled.showRemaining, true);
+});
+
+check('a settled order has nothing outstanding and stops asking for a balance', () => {
+  assert.equal(
+    hasOutstandingBalance({ status: 'PURCHASED', remaining_amount: 19000, settled_at: '2026-12-19T00:00:00Z' }),
+    false
+  );
+  assert.equal(
+    hasOutstandingBalance({ status: 'PURCHASED', remaining_amount: 19000, settled: true }),
+    false
+  );
+  assert.equal(hasOutstandingBalance({ status: 'PURCHASED', remaining_amount: 19000 }), true);
+  assert.match(statusHint('DP_PAID', 'DP', true), /lunas/);
+  assert.match(statusHint('DP_PAID', 'DP', false), /sisa pelunasan/);
+});
+
+check('0.32.0 adds settlement without a new status', () => {
+  for (const [name, src] of [['schema.sql', schemaSrc], ['0.32.0', migration032]]) {
+    assert.match(src, /add column if not exists settled_at timestamptz/, `${name}: settled_at`);
+    assert.match(src, /add column if not exists settled_by uuid/, `${name}: settled_by`);
+    assert.match(src, /create or replace function public\.admin_settle_order\(p_order_id uuid\)/, `${name}: RPC`);
+    assert.match(src, /create trigger orders_freeze_settled/, `${name}: freeze trigger`);
+    assert.match(src, /hint = 'PAYMENT_PENDING'/, `${name}: no balance before the deposit`);
+    assert.match(src, /hint = 'ORDER_FINAL'/, `${name}: a cancelled order owes nothing`);
+    assert.match(src, /hint = 'ORDER_SETTLED'/, `${name}: settled amounts are frozen`);
+    assert.match(src, /'SETTLEMENT'/, `${name}: audited`);
+    assert.match(src, /grant execute on function public\.admin_settle_order\(uuid\) to authenticated/, `${name}: admins only`);
+    assert.doesNotMatch(src, /grant execute on function public\.admin_settle_order\(uuid\)[^;]*anon/, `${name}: anon may not settle`);
+  }
+  // The workflow enum is untouched: settlement is a money event, not a status.
+  assert.doesNotMatch(migration032, /alter table[^;]*orders_status_chk/, 'no new status value');
+  assert.equal(
+    sqlBlock(schemaSrc, 'create or replace function public.admin_settle_order'),
+    sqlBlock(migration032, 'create or replace function public.admin_settle_order'),
+    'schema.sql and the delta must agree'
+  );
+});
+
+check('the server refuses Dikirim on an unpaid DP order unless overridden', () => {
+  const fn = sqlBlock(migration032, 'create or replace function public.apply_order_status');
+  assert.ok(fn, 'missing apply_order_status in 0.32.0');
+  assert.match(fn, /v_status = 'SHIPPED'/);
+  assert.match(fn, /v_order\.payment_scheme = 'DP'/);
+  assert.match(fn, /v_order\.settled_at is null/);
+  assert.match(fn, /v_order\.remaining_amount > 0/);
+  assert.match(fn, /p_allow_unpaid/);
+  assert.match(fn, /hint = 'BALANCE_OUTSTANDING'/, 'the block is named');
+  assert.match(fn, /'UNPAID_SHIP'/, 'the override is audited');
+  assert.equal(
+    sqlBlock(schemaSrc, 'create or replace function public.apply_order_status'), fn,
+    'schema.sql and the delta must agree'
+  );
+});
+
+check('Tandai Lunas is admin-only, idempotent and audited', () => {
+  const fn = sqlBlock(migration032, 'create or replace function public.admin_settle_order');
+  assert.ok(fn, 'missing admin_settle_order');
+  assert.match(fn, /public\.assert_admin\(\)/, 'admin only');
+  assert.match(fn, /for update/, 'locks the order');
+  assert.match(fn, /v_order\.status = 'PENDING_DP'/, 'refused before the first payment');
+  assert.match(fn, /v_order\.status = 'CANCELLED'/, 'refused on a void order');
+  assert.match(fn, /v_order\.settled_at is not null or v_order\.remaining_amount <= 0/, 'idempotent');
+  assert.match(fn, /'changed', false/, 'a repeat is a no-op');
+  assert.match(fn, /set settled_at = now\(\)/, 'records when');
+  assert.match(fn, /settled_by = v_actor/, 'records who');
+  assert.match(fn, /'SETTLEMENT'/, 'audit row');
+  assert.doesNotMatch(fn, /TRIP_ARCHIVED/, 'settling money is allowed on an archived trip');
+  assert.doesNotMatch(fn, /update public\.orders\s+set\s+total_amount/, 'the bill is not rewritten');
+});
+
+check('the admin panel and lookup page surface settlement', () => {
+  assert.match(adminSrc, /const ORDER_SELECT_SETTLEMENT = ', settled_at, settled_by'/);
+  assert.match(adminSrc, /rpc\('admin_settle_order', \{ p_order_id: id \}\)/, 'the panel calls the RPC');
+  assert.match(adminSrc, /hasRpc\('admin_settle_order'/, 'the feature is probed');
+  assert.match(adminSrc, /params\.p_allow_unpaid = tracking\?\.allow_unpaid === true/, 'the override is explicit');
+  assert.match(adminSrc, /supportsSettlement\(\)/, 'the flag gates the override and the button');
+  assert.match(adminSrc, /const applySettlementLocally = /, 'the row updates in place');
+  assert.match(adminSrc, /paymentState\(order\) !== 'BALANCE_DUE'/, 'Tandai Lunas only on a due balance');
+
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  const rowTemplate = adminDoc.getElementById('tpl-order-row')?.content;
+  assert.ok(rowTemplate?.querySelector('[data-pay-badge]'), 'the row carries a payment badge');
+  assert.ok(rowTemplate?.querySelector('[data-settle]'), 'the row carries Tandai Lunas');
+  assert.ok(adminDoc.getElementById('tracking-allow-unpaid'), 'the override checkbox is in the shipping dialog');
+  assert.ok(adminDoc.getElementById('settle-dialog'), 'the confirmation dialog exists');
+
+  assert.match(cekSrc, /result-pay-badge/);
+  assert.match(cekSrc, /paymentState\(order\)/);
+  assert.match(cekSrc, /invoiceModel\.paid/, 'a settled order shows the collected total');
+  assert.match(cekSrc, /Lunas pada/, 'the settlement date is shown');
 });
 
 check('the receipts table is admin-read-only and never leaks to anon', () => {

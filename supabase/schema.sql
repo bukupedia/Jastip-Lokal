@@ -599,6 +599,9 @@ create table if not exists public.orders (
   -- Consent evidence: set only when the buyer ticked the terms checkbox.
   terms_accepted_at timestamptz,
   terms_version     text,
+  -- 0.32.0 settlement: when/whom confirmed the remaining balance collected.
+  settled_at        timestamptz,
+  settled_by        uuid,
   created_at        timestamptz not null default now(),
   updated_at        timestamptz not null default now(),
   constraint orders_code_len_chk  check (length(order_code) between 6 and 40),
@@ -762,6 +765,16 @@ comment on table public.order_fees is
 -- column is added explicitly. Backfills `now()` for pre-existing rows.
 alter table public.orders add column if not exists updated_at timestamptz not null default now();
 
+-- 0.32.0 settlement. Nullable and un-backfilled: `settled_at is null` means
+-- "not settled", which is the correct reading of every pre-0.32 order.
+alter table public.orders add column if not exists settled_at timestamptz;
+alter table public.orders add column if not exists settled_by uuid;
+
+comment on column public.orders.settled_at is
+  'When the remaining balance was confirmed collected (Tandai Lunas). Null means not settled; remaining_amount still reads as the billed balance.';
+comment on column public.orders.settled_by is
+  'auth.uid() of the admin who confirmed settlement. Plain uuid, like order_edits.actor.';
+
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -777,6 +790,35 @@ drop trigger if exists orders_set_updated_at on public.orders;
 create trigger orders_set_updated_at
   before update on public.orders
   for each row execute function public.set_updated_at();
+
+-- 0.32.0: once the balance is settled, no later item/fee edit may move the
+-- money columns. A trigger enforces this for every write path instead of
+-- trusting admin_update_order_items()/admin_set_order_fees() to remember.
+-- admin_settle_order() only writes settled_at/settled_by, so it passes.
+create or replace function public.freeze_settled_amounts()
+returns trigger
+language plpgsql
+set search_path = ''
+as $fn$
+begin
+  if old.settled_at is not null
+     and (new.total_amount     is distinct from old.total_amount
+          or new.dp_amount        is distinct from old.dp_amount
+          or new.remaining_amount is distinct from old.remaining_amount) then
+    raise exception 'Pesanan yang sudah lunas tidak bisa diubah nominalnya.'
+      using errcode = '22023', hint = 'ORDER_SETTLED';
+  end if;
+  return new;
+end;
+$fn$;
+
+comment on function public.freeze_settled_amounts() is
+  'BEFORE UPDATE guard on orders: refuses a total/dp/remaining change once settled_at is set. Internal.';
+
+drop trigger if exists orders_freeze_settled on public.orders;
+create trigger orders_freeze_settled
+  before update on public.orders
+  for each row execute function public.freeze_settled_amounts();
 
 -- ----------------------------------------------------------------------------
 -- 3b. order_events — append-only status history
@@ -1661,6 +1703,7 @@ grant execute on function public.submit_jastip_order(jsonb) to anon, authenticat
 -- ----------------------------------------------------------------------------
 drop function if exists public.admin_set_order_status(uuid, text);
 drop function if exists public.apply_order_status(uuid, text, uuid);
+drop function if exists public.apply_order_status(uuid, text, uuid, text, text);
 
 create or replace function public.order_status_rank(p_status text)
 returns int
@@ -1686,8 +1729,9 @@ create or replace function public.apply_order_status(
   p_order_id        uuid,
   p_status          text,
   p_actor           uuid,
-  p_tracking_number text default null,
-  p_tracking_url    text default null
+  p_tracking_number text    default null,
+  p_tracking_url    text    default null,
+  p_allow_unpaid    boolean default false
 )
 returns jsonb
 language plpgsql
@@ -1745,7 +1789,8 @@ begin
   end if;
 
   -- Same status, new tracking: an operator fixing a typo should not have to
-  -- move the order backwards to do it.
+  -- move the order backwards to do it. Returned before the payment guard so
+  -- re-saving a resi on an already-shipped order never trips it.
   if v_order.status = v_status then
     if v_tracking is null and v_url is null then
       return jsonb_build_object('status', v_order.status, 'previous', v_order.status, 'changed', false);
@@ -1780,6 +1825,34 @@ begin
       raise exception 'Status pesanan hanya bisa maju. Pilih langkah berikutnya atau batalkan pesanan.'
         using errcode = '22023', hint = 'INVALID_TRANSITION';
     end if;
+  end if;
+
+  -- ---- Dikirim payment guard ------------------------------------------------
+  -- A DP order may not ship while it still owes money. FULL orders never reach
+  -- this branch (their remaining_amount is 0 by construction). The override is
+  -- an explicit operator decision and is recorded, so "why did this ship
+  -- unpaid?" is answerable later.
+  if v_status = 'SHIPPED'
+     and v_order.payment_scheme = 'DP'
+     and v_order.settled_at is null
+     and v_order.remaining_amount > 0 then
+    if not coalesce(p_allow_unpaid, false) then
+      raise exception 'Sisa pelunasan % belum lunas. Tandai lunas dulu, atau centang kirim tanpa pelunasan.',
+                      to_char(v_order.remaining_amount, 'FM999G999G999G999')
+        using errcode = 'P0006', hint = 'BALANCE_OUTSTANDING';
+    end if;
+
+    insert into public.order_edits (order_id, actor, kind, before, after)
+    values (
+      p_order_id, p_actor, 'UNPAID_SHIP',
+      jsonb_build_object('status', v_order.status,
+                         'remaining_amount', v_order.remaining_amount,
+                         'settled_at', v_order.settled_at),
+      jsonb_build_object('status', v_status,
+                         'remaining_amount', v_order.remaining_amount,
+                         'settled_at', v_order.settled_at,
+                         'override', true)
+    );
   end if;
 
   -- ---- quota compensation ---------------------------------------------------
@@ -1840,17 +1913,24 @@ begin
 end;
 $fn$;
 
-comment on function public.apply_order_status(uuid, text, uuid, text, text) is
-  'Internal: forward-only status move + tracking + quota compensation + audit row. No authorisation of its own.';
+comment on function public.apply_order_status(uuid, text, uuid, text, text, boolean) is
+  'Internal: forward-only status move + tracking + quota compensation + audit row. Refuses SHIPPED on an unpaid DP order unless p_allow_unpaid. No authorisation of its own.';
 
-revoke all on function public.apply_order_status(uuid, text, uuid, text, text)
+revoke all on function public.apply_order_status(uuid, text, uuid, text, text, boolean)
   from public, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 5. admin_set_order_status — same public shape plus the override flag.
+--    The old 4-argument function is dropped so no ambiguous overload remains.
+-- ----------------------------------------------------------------------------
+drop function if exists public.admin_set_order_status(uuid, text, text, text);
 
 create or replace function public.admin_set_order_status(
   p_order_id        uuid,
   p_status          text,
-  p_tracking_number text default null,
-  p_tracking_url    text default null
+  p_tracking_number text    default null,
+  p_tracking_url    text    default null,
+  p_allow_unpaid    boolean default false
 )
 returns jsonb
 language plpgsql
@@ -1861,12 +1941,13 @@ begin
   -- assert_admin() raises 42501 unless the caller is on the roster, and hands
   -- back the id to record as the event actor.
   return public.apply_order_status(
-    p_order_id, p_status, public.assert_admin(), p_tracking_number, p_tracking_url
+    p_order_id, p_status, public.assert_admin(),
+    p_tracking_number, p_tracking_url, p_allow_unpaid
   );
 
 exception
   when others then
-    if sqlstate in ('22023', 'P0002', 'P0003', '42501') then
+    if sqlstate in ('22023', 'P0002', 'P0003', 'P0006', '42501') then
       raise;
     end if;
     raise warning 'admin_set_order_status failed [%]: %', sqlstate, sqlerrm;
@@ -1875,13 +1956,120 @@ exception
 end;
 $fn$;
 
-comment on function public.admin_set_order_status(uuid, text, text, text) is
-  'Moves an order status, stores tracking when given, compensates product quota and records an audit event. Admins only.';
+comment on function public.admin_set_order_status(uuid, text, text, text, boolean) is
+  'Moves an order status, stores tracking when given, compensates product quota and records an audit event. Refuses SHIPPED on an unpaid DP order unless p_allow_unpaid. Admins only.';
 
-revoke all on function public.admin_set_order_status(uuid, text, text, text)
+revoke all on function public.admin_set_order_status(uuid, text, text, text, boolean)
   from public, anon, authenticated, service_role;
-grant execute on function public.admin_set_order_status(uuid, text, text, text) to authenticated;
+grant execute on function public.admin_set_order_status(uuid, text, text, text, boolean) to authenticated;
 
+-- ----------------------------------------------------------------------------
+-- 6. admin_settle_order — record that the remaining balance was collected.
+--
+--    Not a status change: the workflow stays where it is, the money record
+--    moves. `dp_amount` is untouched (it is the deposit), and
+--    remaining_amount stays the billed balance; settled_at says it is paid.
+--
+--    Refused:
+--      * PENDING_DP  — there is no balance before the first payment
+--                      (22023 / PAYMENT_PENDING);
+--      * CANCELLED   — a void order owes nothing (22023 / ORDER_FINAL).
+--    Idempotent: already settled, or remaining_amount = 0, returns
+--    { changed: false } and writes nothing.
+--
+--    Allowed on an archived trip on purpose: this records money already
+--    collected and does not change the bill, so it is the one money action that
+--    must still work after the catalogue is archived.
+--
+--    Returns { changed, settled_at, settled_by, remaining_amount }.
+--    Error codes: 22023 PAYMENT_PENDING / ORDER_FINAL, P0002 ORDER_NOT_FOUND,
+--                 42501 FORBIDDEN, P0001 internal.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_settle_order(p_order_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_actor       uuid := public.assert_admin();
+  v_order       public.orders;
+  v_settled_at  timestamptz;
+  v_before      jsonb;
+  v_after       jsonb;
+begin
+  select * into v_order
+    from public.orders
+   where id = p_order_id
+     for update;
+
+  if not found then
+    raise exception 'Pesanan tidak ditemukan.'
+      using errcode = 'P0002', hint = 'ORDER_NOT_FOUND';
+  end if;
+
+  if v_order.status = 'PENDING_DP' then
+    raise exception 'Pesanan belum menerima pembayaran pertama.'
+      using errcode = '22023', hint = 'PAYMENT_PENDING';
+  end if;
+
+  if v_order.status = 'CANCELLED' then
+    raise exception 'Pesanan yang sudah dibatalkan tidak punya sisa tagihan.'
+      using errcode = '22023', hint = 'ORDER_FINAL';
+  end if;
+
+  -- Idempotent: nothing to record.
+  if v_order.settled_at is not null or v_order.remaining_amount <= 0 then
+    return jsonb_build_object(
+      'changed', false,
+      'settled_at', v_order.settled_at,
+      'settled_by', v_order.settled_by,
+      'remaining_amount', v_order.remaining_amount
+    );
+  end if;
+
+  v_before := jsonb_build_object(
+    'settled_at', null,
+    'remaining_amount', v_order.remaining_amount
+  );
+
+  update public.orders
+     set settled_at = now(),
+         settled_by = v_actor
+   where id = p_order_id
+  returning settled_at into v_settled_at;
+
+  v_after := jsonb_build_object(
+    'settled_at', v_settled_at,
+    'remaining_amount', v_order.remaining_amount
+  );
+
+  insert into public.order_edits (order_id, actor, kind, before, after)
+  values (p_order_id, v_actor, 'SETTLEMENT', v_before, v_after);
+
+  return jsonb_build_object(
+    'changed', true,
+    'settled_at', v_settled_at,
+    'settled_by', v_actor,
+    'remaining_amount', v_order.remaining_amount
+  );
+exception
+  when others then
+    if sqlstate in ('22023', 'P0002', '42501') then
+      raise;
+    end if;
+    raise warning 'admin_settle_order failed [%]: %', sqlstate, sqlerrm;
+    raise exception 'Gagal menandai lunas. Silakan coba lagi.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+end;
+$fn$;
+
+comment on function public.admin_settle_order(uuid) is
+  'Records the remaining balance as collected (settled_at/settled_by) and writes an order_edits row of kind SETTLEMENT. Idempotent; refused before the first payment and on a cancelled order. Admins only.';
+
+revoke all on function public.admin_settle_order(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_settle_order(uuid) to authenticated;
 -- ----------------------------------------------------------------------------
 -- 6a2. admin_update_order_details(order_id uuid, patch jsonb)
 --
@@ -3516,6 +3704,10 @@ begin
     'total_amount',     v_order.total_amount,
     'dp_amount',        v_order.dp_amount,
     'remaining_amount', v_order.remaining_amount,
+    -- Settlement: remaining_amount stays the billed balance; settled says it
+    -- has been collected, so the page can hide the Sisa row and print the date.
+    'settled',          v_order.settled_at is not null,
+    'settled_at',       v_order.settled_at,
     'courier',          v_order.courier,
     'tracking_number',  v_order.tracking_number,
     'tracking_url',     v_order.tracking_url,
@@ -3588,7 +3780,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, item names/prices, additional fees and purchase receipts with their optional live links, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, settlement state, item names/prices, additional fees and purchase receipts with their optional live links, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;
@@ -4007,7 +4199,8 @@ grant select on table public.order_purchase_receipts to authenticated;
 
 alter table public.order_edits drop constraint if exists order_edits_kind_chk;
 alter table public.order_edits add constraint order_edits_kind_chk
-  check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT'));
+  check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT', 'PURCHASE_RECEIPT',
+                  'SETTLEMENT', 'UNPAID_SHIP'));
 
 create or replace function public.admin_add_order_purchase_receipt(
   p_order_id              uuid,

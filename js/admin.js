@@ -126,7 +126,7 @@ const AdminApi = (() => {
   // 0.23.x order edits are functions, not columns, so they are probed by calling
   // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
   // answer means the function exists (P0002 for the sentinel).
-  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false, receipts: false, purchaseReceipts: false };
+  let orderEditFeatures = { details: false, scheme: false, items: false, fees: false, receipts: false, purchaseReceipts: false, settlement: false };
   // The probe is one signal; the order select is the other. Once the select has
   // answered, trust it over a transient probe failure.
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
@@ -139,6 +139,7 @@ const AdminApi = (() => {
   const supportsOrderFees = () => orderEditFeatures.fees;
   const supportsFeeReceipts = () => orderEditFeatures.receipts;
   const supportsPurchaseReceipts = () => orderEditFeatures.purchaseReceipts;
+  const supportsSettlement = () => orderEditFeatures.settlement;
 
   const probeFeatures = async () => {
     const client = getClient();
@@ -159,7 +160,7 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts, purchaseReceipts] = await Promise.all([
+    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts, purchaseReceipts, settlement] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
@@ -185,9 +186,10 @@ const AdminApi = (() => {
         p_signed_url: 'https://example.com/probe',
         p_signed_url_expires_at: '2999-01-01T00:00:00Z',
       }),
+      hasRpc('admin_settle_order', { p_order_id: sentinel }),
     ]);
     features = { tracking, templates, taxonomy, banks };
-    orderEditFeatures = { details, scheme, items, fees, receipts, purchaseReceipts };
+    orderEditFeatures = { details, scheme, items, fees, receipts, purchaseReceipts, settlement };
     return { ...features, orderEdits: orderEditFeatures };
   };
 
@@ -713,12 +715,15 @@ const AdminApi = (() => {
   const ORDER_SELECT_FEES_BASE = ', order_fees(id, label, amount)';
   /** 0.26.0 fee receipts, embedded as a one-element relation. */
   const ORDER_SELECT_FEES = ', order_fees(id, label, amount, order_fee_receipts(id, object_path, mime_type, byte_size, signed_url, signed_url_expires_at))';
+  /** 0.32.0 settlement, asked for separately so a pre-migration database still lists orders. */
+  const ORDER_SELECT_SETTLEMENT = ', settled_at, settled_by';
 
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
   let trackingColumns = null;
   let feesColumns = null;
   let feeReceiptColumns = null;
+  let settlementColumns = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 25;
@@ -777,11 +782,12 @@ const AdminApi = (() => {
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip, withTracking, withFees, withReceipts) => {
+    const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {
       const feeSelect = !withFees ? '' : withReceipts ? ORDER_SELECT_FEES : ORDER_SELECT_FEES_BASE;
       const columns = ORDER_SELECT_BASE
         + (withTracking ? ORDER_SELECT_TRACKING : '')
         + (withTrip ? ORDER_SELECT_TRIP : '')
+        + (withSettlement ? ORDER_SELECT_SETTLEMENT : '')
         + feeSelect;
       let request = client.from('orders').select(columns, { count: 'exact' });
       if (status !== 'ALL') request = request.eq('status', status);
@@ -816,10 +822,10 @@ const AdminApi = (() => {
     // shape first, then drop whichever pair the database rejects, so an older
     // project still lists orders instead of blanking the tab.
     const attempts = [];
-    const addAttempt = (withTrip, withTracking, withFees, withReceipts) => {
-      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}`;
+    const addAttempt = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {
+      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}${withSettlement ? 1 : 0}`;
       if (!attempts.some((attempt) => attempt.key === key)) {
-        attempts.push({ key, withTrip, withTracking, withFees, withReceipts });
+        attempts.push({ key, withTrip, withTracking, withFees, withReceipts, withSettlement });
       }
     };
     const canFees = feesColumns !== false;
@@ -831,16 +837,22 @@ const AdminApi = (() => {
         : [[true, false]];
     const tripOptions = tripAttribution === false ? [false] : [true, false];
     const trackingOptions = trackingColumns === false ? [false] : [true, false];
+    const settlementOptions = settlementColumns === false ? [false] : [true, false];
     tripOptions.forEach((withTrip) => {
       trackingOptions.forEach((withTracking) => {
         feeOptions.forEach(([withFees, withReceipts]) => {
-          addAttempt(withTrip, withTracking, withFees, withReceipts);
+          settlementOptions.forEach((withSettlement) => {
+            addAttempt(withTrip, withTracking, withFees, withReceipts, withSettlement);
+          });
         });
       });
     });
 
     const [firstPage, pendingResult] = await Promise.all([
-      buildPage(attempts[0].withTrip, attempts[0].withTracking, attempts[0].withFees, attempts[0].withReceipts),
+      buildPage(
+        attempts[0].withTrip, attempts[0].withTracking,
+        attempts[0].withFees, attempts[0].withReceipts, attempts[0].withSettlement
+      ),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
@@ -850,7 +862,10 @@ const AdminApi = (() => {
     let chosen = attempts[0];
     for (let index = 1; index < attempts.length && pageResult.error && isMissingSchema(pageResult.error); index += 1) {
       chosen = attempts[index];
-      pageResult = await buildPage(chosen.withTrip, chosen.withTracking, chosen.withFees, chosen.withReceipts);
+      pageResult = await buildPage(
+        chosen.withTrip, chosen.withTracking,
+        chosen.withFees, chosen.withReceipts, chosen.withSettlement
+      );
     }
 
     if (!pageResult.error) {
@@ -858,6 +873,7 @@ const AdminApi = (() => {
       trackingColumns = chosen.withTracking;
       feesColumns = chosen.withFees;
       feeReceiptColumns = chosen.withReceipts;
+      settlementColumns = chosen.withSettlement;
     }
 
     if (pageResult.error) throw pageResult.error;
@@ -897,8 +913,20 @@ const AdminApi = (() => {
       params.p_tracking_number = normalizeTrackingNumber(tracking?.tracking_number);
       params.p_tracking_url = normalizeTrackingUrl(tracking?.tracking_url);
     }
+    // 0.32.0 added the fifth argument. Sending it to a pre-0.32 function is
+    // PGRST202, so it is gated on the same probe that enables Tandai Lunas.
+    if (supportsSettlement()) {
+      params.p_allow_unpaid = tracking?.allow_unpaid === true;
+    }
 
     const { data, error } = await getClient().rpc('admin_set_order_status', params);
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /* 0.32.0: record the remaining balance as collected. Not a status change. */
+  const settleOrder = async (id) => {
+    const { data, error } = await getClient().rpc('admin_settle_order', { p_order_id: id });
     if (error) throw error;
     return data ?? null;
   };
@@ -1262,6 +1290,7 @@ const AdminApi = (() => {
     supportsPurchaseReceipts, uploadPurchaseReceipt, fetchPurchaseReceipts,
     addOrderPurchaseReceipt, refreshOrderPurchaseReceipt, clearOrderPurchaseReceipt,
     removePurchaseReceiptObject, signPurchaseReceipt, PURCHASE_RECEIPT_LIMIT,
+    supportsSettlement, settleOrder,
     RECEIPT_BUCKET, RECEIPT_MAX_BYTES, RECEIPT_MIME, RECEIPT_URL_TTL_SECONDS,
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
@@ -1447,6 +1476,9 @@ const AdminUI = (() => {
       'tracking-dialog', 'tracking-form', 'tracking-order-code', 'tracking-number',
       'tracking-manual-hint', 'tracking-url', 'tracking-error', 'tracking-cancel', 'tracking-save',
       'tracking-spinner', 'tracking-save-label',
+      'tracking-unpaid-block', 'tracking-unpaid-amount', 'tracking-allow-unpaid',
+      'settle-dialog', 'settle-form', 'settle-code', 'settle-amount', 'settle-error',
+      'settle-cancel', 'settle-save', 'settle-spinner', 'settle-save-label',
       'order-edit-dialog', 'order-edit-form', 'order-edit-code', 'order-edit-wa',
       'order-edit-address', 'order-edit-courier', 'order-edit-error',
       'order-edit-cancel', 'order-edit-save', 'order-edit-spinner', 'order-edit-save-label',
@@ -2133,6 +2165,10 @@ const AdminUI = (() => {
     const feesTotal = feeRows ? sumAdditionalFees(feeRows) : null;
     const totalAmount = Math.max(0, Math.trunc(Number(order?.total_amount) || 0));
     const subtotal = Math.max(0, totalAmount - (feesTotal ?? 0));
+    // A settled order has collected the balance, so {{dibayar}} is the total and
+    // {{sisa}} is 0 even though remaining_amount still records what was billed.
+    const settledOrder = order?.settled === true || Boolean(order?.settled_at);
+    const outstanding = hasOutstandingBalance(order);
 
     // One line per fee; the receipt link is included only when the stored URL
     // is still valid. The buyer-facing message must never carry a dead link.
@@ -2152,8 +2188,8 @@ const AdminUI = (() => {
         subtotal: formatRupiah(subtotal),
         biaya_tambahan: feeRows ? formatRupiah(feesTotal) : '—',
         rincian_biaya: feeRows ? (feeBreakdown || '—') : '—',
-        dibayar: formatRupiah(order?.dp_amount),
-        sisa: formatRupiah(order?.remaining_amount),
+        dibayar: formatRupiah(settledOrder ? totalAmount : order?.dp_amount),
+        sisa: formatRupiah(outstanding ? order?.remaining_amount : 0),
         akun_bank: formatBankAccounts(banks),
         akun_bank_1: bankLabels[0] ?? '',
         akun_bank_2: bankLabels[1] ?? '',
@@ -2286,6 +2322,35 @@ const AdminUI = (() => {
     row.querySelector('[data-status-label]')?.setAttribute('for', select.id);
 
     syncStatusAction(row, scheme);
+
+    // Payment state is orthogonal to the workflow: a PURCHASED row can still
+    // owe the DP balance. The badge is what stops an operator shipping it.
+    const payBadge = row.querySelector('[data-pay-badge]');
+    if (payBadge) {
+      const state = paymentState(order);
+      payBadge.textContent = state ? PAYMENT_STATE_LABELS[state] : '';
+      payBadge.classList.toggle('hidden', !state);
+      payBadge.dataset.state = state ?? '';
+      payBadge.classList.remove(
+        'bg-emerald-50', 'text-emerald-700', 'ring-emerald-200',
+        'bg-amber-50', 'text-amber-700', 'ring-amber-200',
+        'bg-slate-50', 'text-slate-600', 'ring-slate-200'
+      );
+      const tone = state === 'SETTLED'
+        ? ['bg-emerald-50', 'text-emerald-700', 'ring-emerald-200']
+        : state === 'BALANCE_DUE'
+          ? ['bg-amber-50', 'text-amber-700', 'ring-amber-200']
+          : ['bg-slate-50', 'text-slate-600', 'ring-slate-200'];
+      payBadge.classList.add(...tone);
+    }
+
+    const settleButton = row.querySelector('[data-settle]');
+    if (settleButton) {
+      settleButton.classList.toggle(
+        'hidden',
+        !AdminApi.supportsSettlement() || paymentState(order) !== 'BALANCE_DUE'
+      );
+    }
 
     const contact = row.querySelector('[data-contact]');
     contact.href = buildContactLink(order, digits);
@@ -3342,6 +3407,7 @@ const AdminUI = (() => {
     if (els.trackingSave) els.trackingSave.disabled = busy;
     if (els.trackingNumber) els.trackingNumber.disabled = busy;
     if (els.trackingUrl) els.trackingUrl.disabled = busy;
+    if (els.trackingAllowUnpaid) els.trackingAllowUnpaid.disabled = busy;
     if (els.trackingCancel) els.trackingCancel.disabled = busy;
     els.trackingSpinner?.classList.toggle('hidden', !busy);
     if (els.trackingSaveLabel) els.trackingSaveLabel.textContent = busy ? 'Menyimpan…' : 'Simpan & kirim';
@@ -3362,6 +3428,15 @@ const AdminUI = (() => {
       els.trackingManualHint.classList.toggle('hidden', !manualLabel);
     }
     if (els.trackingUrl) els.trackingUrl.value = String(order?.tracking_url ?? '');
+    // Only a DP order with a balance still owed gets the override. The server
+    // refuses SHIPPED in that state, so the dialog explains the two ways out:
+    // settle first, or tick the audited override.
+    const owes = AdminApi.supportsSettlement() && hasOutstandingBalance(order);
+    if (els.trackingUnpaidBlock) els.trackingUnpaidBlock.classList.toggle('hidden', !owes);
+    if (els.trackingUnpaidAmount) {
+      els.trackingUnpaidAmount.textContent = owes ? formatRupiah(order?.remaining_amount) : '';
+    }
+    if (els.trackingAllowUnpaid) els.trackingAllowUnpaid.checked = false;
     showTrackingError('');
     setTrackingBusy(false);
     els.trackingDialog.showModal();
@@ -3376,7 +3451,36 @@ const AdminUI = (() => {
   const trackingValues = () => ({
     tracking_number: String(els.trackingNumber?.value ?? '').trim(),
     tracking_url: String(els.trackingUrl?.value ?? '').trim(),
+    allow_unpaid: els.trackingAllowUnpaid?.checked === true,
   });
+
+  /* --------------------------------------------------- settle dialog */
+  const showSettleError = (message) => {
+    if (!els.settleError) return;
+    els.settleError.textContent = String(message ?? '');
+    els.settleError.classList.toggle('hidden', !message);
+  };
+
+  const setSettleBusy = (busy) => {
+    if (els.settleSave) els.settleSave.disabled = busy;
+    if (els.settleCancel) els.settleCancel.disabled = busy;
+    els.settleSpinner?.classList.toggle('hidden', !busy);
+    if (els.settleSaveLabel) els.settleSaveLabel.textContent = busy ? 'Menyimpan…' : 'Tandai lunas';
+  };
+
+  const openSettleDialog = (order) => {
+    if (!els.settleDialog?.showModal) return false;
+    if (els.settleCode) els.settleCode.textContent = String(order?.order_code ?? '');
+    if (els.settleAmount) els.settleAmount.textContent = formatRupiah(order?.remaining_amount);
+    showSettleError('');
+    setSettleBusy(false);
+    els.settleDialog.showModal();
+    return true;
+  };
+
+  const closeSettleDialog = () => {
+    els.settleDialog?.close?.();
+  };
 
   /* --------------------------------------------------- order edit dialog */
   const showOrderEditError = (message) => {
@@ -4034,6 +4138,9 @@ const AdminUI = (() => {
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.settled && summary.settledAt) {
+      totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
+    }
     if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
     sheet.append(totals);
 
@@ -4387,6 +4494,10 @@ const AdminUI = (() => {
     trackingValues,
     setTrackingBusy,
     showTrackingError,
+    openSettleDialog,
+    closeSettleDialog,
+    setSettleBusy,
+    showSettleError,
     openOrderEditDialog,
     closeOrderEditDialog,
     orderEditValues,
@@ -4465,6 +4576,7 @@ const AdminApp = (() => {
   let ordersReloadQueued = false;
   let ordersRevision = 0;
   const trackingRequest = { orderId: '', control: null };
+  const settleRequest = { orderId: '' };
   const orderEditRequest = { orderId: '' };
   const itemsRequest = { orderId: '', order: null, lines: [], products: [] };
   const feesRequest = { orderId: '', order: null, lines: [], removed: [] };
@@ -4588,6 +4700,11 @@ const AdminApp = (() => {
     if (error?.hint === 'OUT_OF_STOCK') return message || 'Stok produk tidak mencukupi.';
     if (error?.hint === 'ORDER_NOT_FOUND') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (error?.hint === 'FEE_NOT_FOUND') return 'Biaya tambahan sudah tidak ada. Muat ulang daftar pesanan.';
+    if (error?.hint === 'BALANCE_OUTSTANDING') {
+      return 'Sisa pelunasan belum lunas. Tandai lunas dulu, atau centang "Kirim tanpa pelunasan".';
+    }
+    if (error?.hint === 'PAYMENT_PENDING') return 'Pesanan belum menerima pembayaran pertama, belum ada sisa yang bisa dilunasi.';
+    if (error?.hint === 'ORDER_SETTLED') return 'Pesanan sudah lunas; nominalnya tidak bisa diubah lagi.';
     if (code === 'P0002') return 'Pesanan sudah tidak ada. Muat ulang daftar pesanan.';
     if (code === 'P0003') {
       return message || 'Stok produk ini sudah habis, pesanan tidak bisa diaktifkan lagi.';
@@ -5054,6 +5171,21 @@ const AdminApp = (() => {
     AdminStore.set({ orders });
   };
 
+  /** Reflects a Tandai Lunas write in the loaded page (badge + button). */
+  const applySettlementLocally = (orderId, result) => {
+    const orders = AdminStore.get().orders.map((order) => (
+      order.id === orderId
+        ? {
+          ...order,
+          settled_at: result?.settled_at ?? order.settled_at,
+          settled_by: result?.settled_by ?? order.settled_by,
+        }
+        : order
+    ));
+    ordersRevision += 1;
+    AdminStore.set({ orders });
+  };
+
   /** Reflects a contact/courier edit in the loaded page. */
   const applyDetailsLocally = (orderId, result) => {
     const orders = AdminStore.get().orders.map((order) => (
@@ -5300,6 +5432,8 @@ const AdminApp = (() => {
         if (event === 'SIGNED_OUT' || !session) {
           trackingRequest.orderId = '';
           trackingRequest.control = null;
+          settleRequest.orderId = '';
+          AdminUI.closeSettleDialog();
           orderEditRequest.orderId = '';
           AdminUI.closeOrderEditDialog();
           itemsRequest.orderId = '';
@@ -6673,6 +6807,7 @@ const AdminApp = (() => {
     const ok = await applyStatus(orderId, 'SHIPPED', control, {
       tracking_number: resi ?? '',
       tracking_url: url,
+      allow_unpaid: values.allow_unpaid === true,
     });
 
     AdminUI.setTrackingBusy(false);
@@ -6680,6 +6815,38 @@ const AdminApp = (() => {
       AdminUI.closeTrackingDialog();
       trackingRequest.orderId = '';
       trackingRequest.control = null;
+    }
+  };
+
+  const submitSettle = async (event) => {
+    event.preventDefault();
+    const orderId = settleRequest.orderId;
+    if (!orderId) return;
+
+    const session = AdminStore.get().session;
+    if (!session) return;
+
+    AdminUI.showSettleError('');
+    AdminUI.setSettleBusy(true);
+    try {
+      const result = await AdminApi.settleOrder(orderId);
+      if (AdminStore.get().session !== session) return;
+      if (result?.changed === false) {
+        AdminUI.showToast('Pesanan ini sudah lunas, tidak ada yang berubah.', 'info');
+      } else {
+        applySettlementLocally(orderId, result);
+        AdminUI.showToast(
+          `Ditandai lunas: ${formatRupiah(result?.remaining_amount ?? 0)}.`,
+          'success'
+        );
+      }
+      AdminUI.closeSettleDialog();
+      settleRequest.orderId = '';
+    } catch (error) {
+      console.error('[Admin] settleOrder failed', error);
+      AdminUI.showSettleError(mapDbError(error));
+    } finally {
+      AdminUI.setSettleBusy(false);
     }
   };
 
@@ -7357,6 +7524,20 @@ const AdminApp = (() => {
         return;
       }
 
+      const settleButton = event.target.closest('[data-settle]');
+      if (settleButton) {
+        const orderId = settleButton.closest('[data-id]')?.dataset.id;
+        const order = AdminStore.get().orders.find((item) => item.id === orderId);
+        if (!order) return;
+        if (!AdminApi.supportsSettlement()) {
+          AdminUI.showToast('Fitur Tandai Lunas belum tersedia. Jalankan migration 0.32.0 dulu.', 'error');
+          return;
+        }
+        settleRequest.orderId = orderId;
+        AdminUI.openSettleDialog(order);
+        return;
+      }
+
       const invoiceButton = event.target.closest('[data-invoice]');
       if (invoiceButton) {
         const orderId = invoiceButton.closest('[data-id]')?.dataset.id;
@@ -7427,6 +7608,12 @@ const AdminApp = (() => {
     els.trackingDialog?.addEventListener('cancel', () => {
       trackingRequest.orderId = '';
       trackingRequest.control = null;
+    });
+
+    els.settleForm?.addEventListener('submit', submitSettle);
+    els.settleCancel?.addEventListener('click', () => AdminUI.closeSettleDialog());
+    els.settleDialog?.addEventListener('cancel', () => {
+      settleRequest.orderId = '';
     });
 
     els.orderEditForm?.addEventListener('submit', submitOrderEdit);
