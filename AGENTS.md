@@ -497,6 +497,13 @@ old record keeps a warm palette. Every preset still has to clear AA contrast
 for white text at `500`/`600`/`700` — the test loops `THEMES`, so a new preset
 cannot land unchecked.
 
+Verified live on 2026-12-19 against staging and Pages (`main` at `1515ac6`):
+the Tampilan grid rendered all eight swatches in 2×4, selecting `Crimson` and
+then `Forest` repainted the in-form preview, **Simpan tampilan** stored each
+theme, and both the storefront and `cek.html` painted the matching ramp on
+reload. The bundle was then restored to `charcoal` through the same save; the
+anon read matched the pre-test object exactly, tagline included.
+
 `branding.invoice_note` (≤ 500 chars) is the multi-line footer of the invoice.
 It is an *optional* field: an explicit blank clears it and hides the paragraph,
 while a bundle without the key gets `DEFAULT_BRANDING.invoice_note` (the
