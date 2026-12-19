@@ -1941,6 +1941,17 @@ search itself works on every schema.
 in jsdom (with an `AdminApi` stub) to check the first row, the live filter, the
 empty state, the focus-on-open and the "selected trip keeps its label" rule.
 
+Verified live on 2026-12-19 against `main` at `f41bfe3` (Pages built): signed in
+as the staging admin, the Pesanan combobox opened with `#orders-trip-search`
+focused; `ban` narrowed the list to `BAN-2026-12` while the button still read
+`Semua trip`; `zzz` showed "Tidak ada trip yang cocok."; selecting
+`BAN-2026-12` set the full label and filtered the table to 31 orders; reopening
+restored the full list with that row marked selected; `Escape` closed the panel
+and returned focus to the button; a click outside closed it as well. Under a
+375×812 mobile emulation the 288 px panel sat at x=33–321 inside the visual
+viewport, so it was not clipped. Read-only: no order, trip or setting data was
+changed.
+
 ### Order status updates
 
 `applyStatus(orderId, status, control)` returns a `Promise<boolean>` — `true`
