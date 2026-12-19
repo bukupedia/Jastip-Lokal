@@ -687,6 +687,18 @@ row are left alone; a re-run on the new text is a no-op. The migration is a
 `do` block, not an RPC, so it is run once from the SQL editor and needs no
 grant.
 
+Pasting the delta into the Supabase SQL Editor can store `terms_text` with
+CRLF line breaks: the row then reports 4,958 characters instead of 4,913
+(45 line breaks, one extra `\r` each). That is a line-ending artifact, not a
+wording change, and the migration guard normalises whitespace, so a re-run
+still reports "already up to date". `termsVersion()` hashes the exact stored
+string, though, so saving once in **Setting → Syarat & Ketentuan** converts
+the row to LF and changes the consent token, prompting buyers to accept the
+same wording again. To keep the row byte-identical to `schema.sql`, run
+`update public.trip_settings set terms_text = replace(terms_text, E'\r\n', E'\n')
+where id = 1;`. Verified live on 2026-12-19: that normalisation left the row at
+4,913/LF, identical to the default.
+
 ### The footer line is site copy (0.13.0)
 
 `trip_settings` is the settings singleton, not just the trip mirror: the banner
