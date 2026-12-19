@@ -1900,6 +1900,47 @@ panel was concerned.
   the fee RPC is missing; it stays visible on `SHIPPED`. **Invoice** is always
   available and never writes.
 
+### Searchable trip filter (0.34.0)
+
+The Pesanan trip filter is a combobox, not a `<select>` with a search box above
+it. `#orders-trip` is still the native select and still holds the value; it is
+just `hidden` now, so `renderOrderQuery()`, `clearSensitive()`,
+`setOrdersBusy()` and the one `change` listener (`applyOrderFilters`) keep
+working. `#orders-trip-button` shows the selected label
+(`#orders-trip-label`), and `#orders-trip-panel` holds
+`#orders-trip-search` plus the `role="listbox"` `#orders-trip-options`.
+
+`renderTripFilterOptions()` still rebuilds the select from one page of trips and
+still keeps a selected trip that fell outside that page — it now captures that
+row's label before replacing the options (`selectedTrip` is not always known).
+It then paints the list from the same entries. `filterTripOptionList()` is a
+*view* filter over a snapshot (`tripFilterSource`), so typing never removes the
+selected `<option>` and never blanks the value; it matches `entry.city` — the
+same field `admin_list_trips()` searches with `ilike` — so a code or date match
+cannot appear locally and then vanish when the debounced RPC answers. The local
+filter is instant and the 300 ms `queueTripFilterSearch()` then refreshes the
+page through `admin_list_trips()`. On a pre-0.22 database `tripScalingMissing()`
+short-circuits that refresh, and the local filter works over the fallback read.
+The store's `tripOptions` deliberately keeps the unfiltered page, because
+closing the panel restores it from there.
+
+The panel is `absolute left-0 top-full z-20` inside the `relative`
+`#orders-trip-field`; `z-20` keeps it under the `z-30` sticky header, and
+`max-w-[calc(100vw-3rem)]` stops the `w-72` panel from leaving a narrow
+viewport. `setTripFilterOpen()` focuses the search, resets the term and marks
+the selected row; `setTripFilterActive()` paints `data-active` (focus stays in
+the search input, with `aria-activedescendant`) instead of moving DOM focus.
+`moveTripFilterActive()` and `activeTripFilterValue()` back ArrowUp/ArrowDown
+and Enter; Escape and a document-level click outside close it. Selecting an
+option sets the hidden select and dispatches `change`, so there is still one
+write path. `clearSensitive()` closes the panel and empties the list, and
+`setTripAttributionAvailable(false)` closes it without hiding the search: the
+search itself works on every schema.
+
+`tests/regression.test.mjs` parses the markup and runs the real `AdminUI` IIFE
+in jsdom (with an `AdminApi` stub) to check the first row, the live filter, the
+empty state, the focus-on-open and the "selected trip keeps its label" rule.
+
 ### Order status updates
 
 `applyStatus(orderId, status, control)` returns a `Promise<boolean>` — `true`

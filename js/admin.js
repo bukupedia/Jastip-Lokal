@@ -1405,6 +1405,10 @@ const AdminUI = (() => {
   let editingKey = '';
   let lastFocused = null;
   let lastOrdersRender = null;
+  // The combobox list is a view over the native select's options, so local
+  // filtering never mutates the value holder.
+  let tripFilterSource = [];
+  let tripFilterActive = -1;
 
   const TOAST_STYLES = {
     success: 'fa-circle-check text-emerald-600',
@@ -1434,6 +1438,8 @@ const AdminUI = (() => {
       'products-sort', 'products-filter-clear',
       'panel-pesanan', 'orders-refresh', 'orders-error', 'orders-error-text',
       'orders-status', 'orders-trip', 'orders-trip-field', 'orders-trip-note', 'orders-trip-search',
+      'orders-trip-button', 'orders-trip-label', 'orders-trip-caret', 'orders-trip-panel',
+      'orders-trip-options', 'orders-trip-empty',
       'orders-kurir', 'orders-sort',
       'orders-search', 'orders-search-clear', 'orders-summary',
       'orders-prev', 'orders-next', 'orders-page-info',
@@ -2594,35 +2600,153 @@ const AdminUI = (() => {
    * selected trip that is not in the new page is kept as an extra option
    * instead of silently resetting the order filter to "Semua trip".
    */
-  const renderTripFilterOptions = (trips, { selected = ORDER_FILTER_ALL, selectedTrip = null, scalingSupported = false } = {}) => {
+  const renderTripFilterOptions = (trips, { selected = ORDER_FILTER_ALL, selectedTrip = null } = {}) => {
     if (!els.ordersTrip) return;
     const list = Array.isArray(trips) ? trips : [];
     const previous = String(selected ?? '') || els.ordersTrip.value || ORDER_FILTER_ALL;
+    // The search replaces the options, so capture the current row's label
+    // before the select is rebuilt: a trip outside the new page keeps it.
+    const previousLabel = previous !== ORDER_FILTER_ALL
+      ? (Array.from(els.ordersTrip.options).find((option) => option.value === previous)?.textContent ?? '')
+      : '';
 
-    const all = document.createElement('option');
-    all.value = ORDER_FILTER_ALL;
-    all.textContent = 'Semua trip';
+    // `city` is what the server searches (admin_list_trips uses ilike on
+    // trips.city), so the local filter narrows the same field and cannot show
+    // a code match that the debounced RPC is about to erase.
+    const entries = [{ value: ORDER_FILTER_ALL, label: 'Semua trip', city: '' }];
+    list.forEach((trip) => {
+      entries.push({
+        value: String(trip?.id ?? ''),
+        label: tripOptionLabel(trip),
+        city: String(trip?.city ?? ''),
+      });
+    });
+    if (previous !== ORDER_FILTER_ALL && !entries.some((entry) => entry.value === previous)
+      && (selectedTrip || previousLabel)) {
+      entries.push({
+        value: previous,
+        label: selectedTrip ? tripOptionLabel(selectedTrip) : previousLabel,
+        city: String(selectedTrip?.city ?? ''),
+      });
+    }
 
     const fragment = document.createDocumentFragment();
-    fragment.append(all);
-    list.forEach((trip) => {
+    entries.forEach((entry) => {
       const option = document.createElement('option');
-      option.value = String(trip?.id ?? '');
-      option.textContent = tripOptionLabel(trip);
+      option.value = entry.value;
+      option.textContent = entry.label;
       fragment.append(option);
     });
-
-    const values = [ORDER_FILTER_ALL, ...list.map((trip) => String(trip?.id ?? ''))];
-    if (previous !== ORDER_FILTER_ALL && !values.includes(previous) && selectedTrip) {
-      const option = document.createElement('option');
-      option.value = previous;
-      option.textContent = tripOptionLabel(selectedTrip);
-      fragment.append(option);
-      values.push(previous);
-    }
     els.ordersTrip.replaceChildren(fragment);
-    els.ordersTrip.value = values.includes(previous) ? previous : ORDER_FILTER_ALL;
-    els.ordersTripSearch?.classList.toggle('hidden', !(scalingSupported || AdminApi.supportsTripScaling()));
+    els.ordersTrip.value = entries.some((entry) => entry.value === previous) ? previous : ORDER_FILTER_ALL;
+    // Local search works on every schema; only the server refresh needs 0.22.0.
+    if (els.ordersTripSearch) {
+      els.ordersTripSearch.disabled = Boolean(els.ordersTrip?.disabled)
+        || Boolean(els.ordersTripField?.classList.contains('hidden'));
+    }
+    tripFilterSource = entries;
+    paintTripOptionList(tripFilterSource);
+  };
+
+  /** Mirrors the select into the visible button label and list selection. */
+  const syncTripFilterLabel = () => {
+    const current = String(els.ordersTrip?.value || ORDER_FILTER_ALL);
+    if (els.ordersTripLabel) {
+      els.ordersTripLabel.textContent = els.ordersTrip?.selectedOptions?.[0]?.textContent || 'Semua trip';
+    }
+    Array.from(els.ordersTripOptions?.querySelectorAll('[role="option"]') ?? []).forEach((item) => {
+      item.setAttribute('aria-selected', String(item.dataset.value === current));
+    });
+  };
+
+  const tripFilterOptionNodes = () => Array.from(els.ordersTripOptions?.querySelectorAll('[role="option"]') ?? []);
+
+  /** Focus stays in the search input, so the active row is a data flag. */
+  const setTripFilterActive = (index) => {
+    const nodes = tripFilterOptionNodes();
+    tripFilterActive = nodes.length ? Math.max(0, Math.min(Number(index) || 0, nodes.length - 1)) : -1;
+    nodes.forEach((node, position) => {
+      node.dataset.active = String(position === tripFilterActive);
+    });
+    const active = nodes[tripFilterActive];
+    if (active) {
+      els.ordersTripSearch?.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView?.({ block: 'nearest' });
+    } else {
+      els.ordersTripSearch?.removeAttribute('aria-activedescendant');
+    }
+    return active ?? null;
+  };
+
+  const moveTripFilterActive = (delta) => {
+    const nodes = tripFilterOptionNodes();
+    if (!nodes.length) return null;
+    const from = tripFilterActive < 0 ? 0 : tripFilterActive;
+    setTripFilterActive(from + (Number(delta) || 0));
+    return activeTripFilterValue();
+  };
+
+  const activeTripFilterValue = () => {
+    const active = tripFilterOptionNodes()[tripFilterActive];
+    return active ? String(active.dataset.value ?? '') : '';
+  };
+
+  const showTripFilterStatus = (message) => {
+    const text = String(message ?? '').trim();
+    if (!els.ordersTripEmpty) return;
+    els.ordersTripEmpty.textContent = text || 'Tidak ada trip yang cocok.';
+    els.ordersTripEmpty.classList.toggle('hidden', !text);
+  };
+
+  /** Paints one list page from the snapshot; the search filters this view only. */
+  const paintTripOptionList = (options) => {
+    if (!els.ordersTripOptions) return;
+    const current = String(els.ordersTrip?.value || ORDER_FILTER_ALL);
+    const fragment = document.createDocumentFragment();
+    options.forEach((entry, index) => {
+      const item = document.createElement('li');
+      item.id = `orders-trip-opt-${index}`;
+      item.setAttribute('role', 'option');
+      item.dataset.value = entry.value;
+      item.setAttribute('aria-selected', String(entry.value === current));
+      item.textContent = entry.label;
+      fragment.append(item);
+    });
+    els.ordersTripOptions.replaceChildren(fragment);
+    showTripFilterStatus(options.length ? '' : 'Tidak ada trip yang cocok.');
+    syncTripFilterLabel();
+    const selectedIndex = options.findIndex((entry) => entry.value === current);
+    setTripFilterActive(selectedIndex >= 0 ? selectedIndex : 0);
+  };
+
+  /** Local, instant narrowing; the debounced RPC refreshes the page behind it. */
+  const filterTripOptionList = (term) => {
+    const needle = String(term ?? '').trim().toLocaleLowerCase();
+    const options = needle
+      ? tripFilterSource.filter((entry) => (entry.city || entry.label).toLocaleLowerCase().includes(needle))
+      : tripFilterSource;
+    paintTripOptionList(options);
+    return options.length;
+  };
+
+  const setTripFilterOpen = (open) => {
+    const isOpen = Boolean(open);
+    els.ordersTripPanel?.classList.toggle('hidden', !isOpen);
+    els.ordersTripButton?.setAttribute('aria-expanded', String(isOpen));
+    els.ordersTripSearch?.setAttribute('aria-expanded', String(isOpen));
+    els.ordersTripCaret?.classList.toggle('rotate-180', isOpen);
+    if (!isOpen) {
+      tripFilterActive = -1;
+      tripFilterOptionNodes().forEach((node) => { node.dataset.active = 'false'; });
+      els.ordersTripSearch?.removeAttribute('aria-activedescendant');
+      return;
+    }
+    if (els.ordersTripSearch) {
+      els.ordersTripSearch.value = '';
+      els.ordersTripSearch.disabled = Boolean(els.ordersTrip?.disabled);
+      els.ordersTripSearch.focus({ preventScroll: true });
+    }
+    paintTripOptionList(tripFilterSource);
   };
 
   const buildTripRow = (trip) => {
@@ -2692,7 +2816,10 @@ const AdminUI = (() => {
   const setTripAttributionAvailable = (available) => {
     els.ordersTripField?.classList.toggle('hidden', !available);
     setMigrationNote(els.ordersTripNote, els.tplOrdersTripNote, !available);
-    els.ordersTripSearch?.classList.toggle('hidden', !available || !AdminApi.supportsTripScaling());
+    // The search lives inside the panel and filters locally on any schema, so
+    // it is never hidden; only the server refresh needs 0.22.0.
+    if (!available) setTripFilterOpen(false);
+    if (els.ordersTripSearch) els.ordersTripSearch.disabled = !available;
   };
 
   /** Without 0.13.0 the tagline column is missing: lock just that field. */
@@ -2814,6 +2941,7 @@ const AdminUI = (() => {
     const sort = AdminApi.normalizeOrderSort(query.sort);
     if (els.ordersStatus) els.ordersStatus.value = status;
     if (els.ordersTrip) els.ordersTrip.value = trip;
+    syncTripFilterLabel();
     if (els.ordersKurir) els.ordersKurir.value = courier;
     if (els.ordersSort) els.ordersSort.value = sort;
     if (els.ordersSearch && document.activeElement !== els.ordersSearch) {
@@ -2848,6 +2976,8 @@ const AdminUI = (() => {
     // request runs is queued by loadOrders().
     if (els.ordersStatus) els.ordersStatus.disabled = busy;
     if (els.ordersTrip) els.ordersTrip.disabled = busy;
+    if (els.ordersTripButton) els.ordersTripButton.disabled = busy;
+    if (els.ordersTripSearch) els.ordersTripSearch.disabled = busy;
     if (els.ordersKurir) els.ordersKurir.disabled = busy;
     if (els.ordersSort) els.ordersSort.disabled = busy;
     els.ordersBody?.setAttribute('aria-busy', String(busy));
@@ -2902,11 +3032,15 @@ const AdminUI = (() => {
     showCourierDefaultError('');
     els.ordersCount?.classList.add('hidden');
     if (els.ordersCount) els.ordersCount.textContent = '';
-    [els.ordersStatus, els.ordersTrip, els.ordersKurir, els.ordersSort, els.ordersRefresh]
+    [els.ordersStatus, els.ordersTrip, els.ordersTripButton, els.ordersTripSearch, els.ordersKurir, els.ordersSort, els.ordersRefresh]
       .forEach((node) => { if (node) node.disabled = false; });
     if (els.ordersStatus) els.ordersStatus.value = ORDER_FILTER_ALL;
     if (els.ordersSearch) els.ordersSearch.value = '';
     if (els.ordersTrip) els.ordersTrip.value = ORDER_FILTER_ALL;
+    setTripFilterOpen(false);
+    tripFilterSource = [];
+    els.ordersTripOptions?.replaceChildren();
+    syncTripFilterLabel();
     if (els.ordersKurir) els.ordersKurir.value = ORDER_FILTER_ALL;
     if (els.ordersSort) els.ordersSort.value = AdminApi.ORDER_SORT_DEFAULT;
     els.ordersSearchClear?.classList.add('hidden');
@@ -4551,6 +4685,12 @@ const AdminUI = (() => {
     renderOrderSortOptions,
     renderOrderFilterOptions,
     renderTripFilterOptions,
+    filterTripOptionList,
+    setTripFilterOpen,
+    setTripFilterActive,
+    moveTripFilterActive,
+    activeTripFilterValue,
+    showTripFilterStatus,
     setTripAttributionAvailable,
     setTaglineAvailable,
     setTermsAvailable,
@@ -4834,7 +4974,6 @@ const AdminApp = (() => {
       AdminUI.renderTripFilterOptions(tripOptions.rows, {
         selected,
         selectedTrip: tripOptions.rows.find((item) => item.id === selected) ?? null,
-        scalingSupported: Boolean(trips.scaling || tripOptions.scaling),
       });
     }
 
@@ -5002,7 +5141,6 @@ const AdminApp = (() => {
       AdminUI.renderTripFilterOptions(options.rows, {
         selected,
         selectedTrip: options.rows.find((item) => item.id === selected) ?? null,
-        scalingSupported,
       });
       AdminUI.setTripAttributionAvailable(true);
       return list.rows;
@@ -5100,31 +5238,83 @@ const AdminApp = (() => {
   /** Typing should cost one request, not one per key. */
   const queueOrderSearch = debounce(applyOrderFilters, 300);
 
-  /** The trip filter is a search over one page of trips, not the whole table. */
+  const tripFilterSelected = () => String(els.ordersTrip?.value || 'ALL');
+
+  /** Restores the unfiltered page of options; used on open and on close. */
+  const restoreTripFilterOptions = () => {
+    const selected = tripFilterSelected();
+    const options = AdminStore.get().tripOptions ?? [];
+    AdminUI.renderTripFilterOptions(options, {
+      selected,
+      selectedTrip: options.find((item) => item.id === selected) ?? null,
+    });
+  };
+
+  const openTripFilter = () => {
+    if (!els.ordersTripButton || els.ordersTripButton.disabled) return;
+    restoreTripFilterOptions();
+    AdminUI.setTripFilterOpen(true);
+  };
+
+  const closeTripFilter = ({ restore = true, focusButton = false } = {}) => {
+    if (els.ordersTripPanel?.classList.contains('hidden')) return;
+    queueTripFilterSearch.cancel();
+    // Drop the narrowed view so the next open starts from the full page.
+    if (restore) restoreTripFilterOptions();
+    AdminUI.setTripFilterOpen(false);
+    if (focusButton) els.ordersTripButton?.focus({ preventScroll: true });
+  };
+
+  /** The change listener on the hidden select is the one write path. */
+  const selectTripFilterValue = (value) => {
+    const select = els.ordersTrip;
+    if (!select) return;
+    const next = String(value ?? '');
+    const changed = Boolean(next) && select.value !== next;
+    closeTripFilter({ restore: false, focusButton: true });
+    if (!changed) {
+      AdminUI.syncTripFilterLabel();
+      return;
+    }
+    select.value = next;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  /**
+   * The trip filter is a search over one page of trips, not the whole table.
+   * The store keeps the unfiltered page, so closing the panel restores it.
+   */
   const queueTripFilterSearch = debounce(async (term) => {
     const session = AdminStore.get().session;
     if (!session) return;
+    // Pre-0.22 has no server search; the local filter has already run.
+    if (AdminApi.tripScalingMissing()) return;
     try {
+      if (!(els.ordersTripOptions?.children.length)) AdminUI.showTripFilterStatus('Mencari…');
       const { rows } = await AdminApi.fetchTrips({
         search: String(term ?? '').trim(),
         limit: AdminApi.TRIP_OPTION_LIMIT,
         includeArchived: true,
       });
       if (AdminStore.get().session !== session) return;
-      const selected = AdminStore.get().ordersQuery.trip;
+      // Closed while the request ran: closeTripFilter() already restored the
+      // full page, so a late response must not narrow it again.
+      if (els.ordersTripPanel?.classList.contains('hidden')) return;
+      const selected = tripFilterSelected();
       // Keep the current filter visible when the search no longer matches it.
       const selectedTrip = rows.find((item) => item.id === selected)
-        ?? AdminStore.get().tripOptions.find((item) => item.id === selected)
+        ?? (AdminStore.get().tripOptions ?? []).find((item) => item.id === selected)
         ?? null;
-      AdminStore.set({ tripOptions: rows });
       AdminUI.renderTripFilterOptions(rows, {
         selected,
         selectedTrip,
-        scalingSupported: true,
       });
+      // The operator may have typed again while the request ran.
+      AdminUI.filterTripOptionList(els.ordersTripSearch?.value ?? '');
     } catch (error) {
       if (AdminStore.get().session !== session) return;
       if (!AdminApi.isMissingSchema(error)) console.error('[Admin] trip filter search failed', error);
+      if (!(els.ordersTripOptions?.children.length)) AdminUI.showTripFilterStatus('Gagal memuat trip.');
     }
   }, 300);
 
@@ -5585,7 +5775,6 @@ const AdminApp = (() => {
       AdminUI.renderTripFilterOptions(options, {
         selected,
         selectedTrip: options.find((item) => item.id === selected) ?? null,
-        scalingSupported: AdminStore.get().tripScalingSupported,
       });
       AdminUI.setSettingsSavedAt(new Date());
       AdminUI.showToast('Pengaturan toko disimpan.', 'success');
@@ -7560,7 +7749,65 @@ const AdminApp = (() => {
 
     els.ordersStatus?.addEventListener('change', applyOrderFilters);
     els.ordersTrip?.addEventListener('change', applyOrderFilters);
-    els.ordersTripSearch?.addEventListener('input', () => queueTripFilterSearch(els.ordersTripSearch.value));
+    els.ordersTripButton?.addEventListener('click', () => {
+      if (els.ordersTripPanel?.classList.contains('hidden')) openTripFilter();
+      else closeTripFilter({ focusButton: true });
+    });
+    els.ordersTripOptions?.addEventListener('click', (event) => {
+      const option = event.target.closest('[role="option"]');
+      if (option) selectTripFilterValue(option.dataset.value);
+    });
+    els.ordersTripOptions?.addEventListener('mouseover', (event) => {
+      const option = event.target.closest('[role="option"]');
+      if (!option) return;
+      const index = Array.from(els.ordersTripOptions.children).indexOf(option);
+      if (index >= 0) AdminUI.setTripFilterActive(index);
+    });
+    els.ordersTripSearch?.addEventListener('input', () => {
+      const term = els.ordersTripSearch.value;
+      // Clearing the box restores the full page from the store instead of
+      // leaving the last server page on screen.
+      if (!term.trim()) {
+        queueTripFilterSearch.cancel();
+        restoreTripFilterOptions();
+        return;
+      }
+      // Local narrowing paints immediately; the RPC refreshes the page behind it.
+      const matches = AdminUI.filterTripOptionList(term);
+      if (!matches && !AdminApi.tripScalingMissing()) AdminUI.showTripFilterStatus('Mencari…');
+      queueTripFilterSearch(term);
+    });
+    els.ordersTripSearch?.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        AdminUI.moveTripFilterActive(event.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const value = AdminUI.activeTripFilterValue();
+        if (value) selectTripFilterValue(value);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeTripFilter({ focusButton: true });
+        return;
+      }
+      if (event.key === 'Tab') closeTripFilter();
+    });
+    els.ordersTripPanel?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      closeTripFilter({ focusButton: true });
+    });
+    // Click anywhere outside the field closes the panel. The button lives
+    // inside the field, so its own click still toggles.
+    document.addEventListener('click', (event) => {
+      if (els.ordersTripField?.contains(event.target)) return;
+      closeTripFilter();
+    });
     els.ordersKurir?.addEventListener('change', applyOrderFilters);
     els.ordersSort?.addEventListener('change', applyOrderFilters);
     // 300 ms of quiet, so a six-letter name is one request, not six.

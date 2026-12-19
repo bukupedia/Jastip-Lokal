@@ -11,6 +11,22 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- **The Pesanan trip filter is a searchable combobox (0.34.0).** The search
+  input now lives inside the dropdown panel instead of sitting above the
+  `<select>`, Select2-style: clicking **Trip** opens a panel with an
+  auto-focused search box, **Semua trip** stays the first row (no `----------`
+  separator), and typing narrows the list live. The narrowing is instant and
+  local, then a 300 ms debounce refreshes the page through the existing
+  `admin_list_trips()` search; a pre-0.22 database keeps the local filter over
+  its unbounded `trips` read and never calls the missing RPC. The native
+  `<select>` stays in the DOM as the hidden value holder, so
+  `renderOrderQuery()`, `clearSensitive()` and the single `change` listener
+  keep working unchanged. Click-outside and `Escape` close the panel;
+  `ArrowUp`/`ArrowDown`/`Enter` move and choose the highlighted row. Frontend
+  only — no migration. `tests/regression.test.mjs` now parses the panel and
+  runs `AdminUI` in jsdom to cover the live filter, the empty state and the
+  "keep the selected trip" rule.
+
 - **Settlement-aware terms (0.33.0).** The buyer-facing
   `trip_settings.terms_text` default now states the 1x24-hour remaining-balance
   deadline, the `DP hangus` / item-becomes-admin's-property rule for a missed

@@ -1260,6 +1260,93 @@ check('orders can be filtered by trip', () => {
   assert.match(adminSrc, /els\.ordersTripField\?\.classList\.toggle\('hidden', !available\)/);
 });
 
+check('the trip filter is a combobox with the search inside its panel', () => {
+  const tripDoc = new JSDOM(adminHtml).window.document;
+  const field = tripDoc.getElementById('orders-trip-field');
+  const panel = tripDoc.getElementById('orders-trip-panel');
+  const search = tripDoc.getElementById('orders-trip-search');
+  const button = tripDoc.getElementById('orders-trip-button');
+  const select = tripDoc.getElementById('orders-trip');
+
+  assert.ok(field && panel && search && button && select, 'the combobox parts all exist');
+  assert.ok(field.contains(panel), 'the panel is anchored inside the field');
+  assert.ok(panel.contains(search), 'the search input sits inside the open panel');
+  assert.equal(search.getAttribute('role'), 'combobox');
+  assert.equal(search.getAttribute('aria-controls'), 'orders-trip-options');
+  assert.equal(button.getAttribute('aria-haspopup'), 'listbox');
+  assert.equal(button.getAttribute('aria-controls'), 'orders-trip-panel');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.ok(tripDoc.getElementById('orders-trip-label'), 'the button carries the selected label');
+  assert.ok(select.classList.contains('hidden'), 'the native select is the hidden value holder');
+  assert.equal(select.getAttribute('aria-hidden'), 'true');
+  assert.ok(tripDoc.querySelector('#orders-trip-options[role="listbox"]'));
+  assert.ok(tripDoc.getElementById('orders-trip-empty'));
+  assert.doesNotMatch(adminHtml, /<option[^>]*>\s*-{3,}/, 'no ---------- separator row');
+
+  assert.match(adminSrc, /const selectTripFilterValue = /, 'one selection path');
+  assert.match(adminSrc, /const moveTripFilterActive = /);
+  assert.match(adminSrc, /event\.key === 'Escape'/);
+  assert.match(adminSrc, /document\.addEventListener\('click'[\s\S]{0,160}contains\(event\.target\)/,
+    'a click outside closes the panel');
+});
+
+check('the combobox filters live and keeps the selected trip label', () => {
+  const dom = new JSDOM(adminHtml);
+  const document = dom.window.document;
+  const uiBody = blockAt(adminSrc, 'const AdminUI = (() => {');
+  assert.ok(uiBody, 'AdminUI is where the tests expect it');
+  const ctx = vm.createContext({
+    console,
+    document,
+    window: dom.window,
+    AdminApi: { supportsTripScaling: () => true, tripScalingMissing: () => false },
+    AdminStore: { get: () => ({}) },
+  });
+  vm.runInContext(`${configSrc}\n${uiBody})();\nglobalThis.__ui = AdminUI;`, ctx);
+  const ui = ctx.__ui;
+  ui.cacheElements();
+
+  const trips = [
+    { id: 't1', city: 'Jastip Bangkok', close_date: '2027-01-10T00:00:00Z', is_active: true },
+    { id: 't2', city: 'Jastip China', close_date: '2026-12-01T00:00:00Z' },
+  ];
+  const options = () => [...document.querySelectorAll('#orders-trip-options [role="option"]')];
+  const panel = document.getElementById('orders-trip-panel');
+  const label = document.getElementById('orders-trip-label');
+
+  ui.renderTripFilterOptions(trips, { selected: 'ALL' });
+  assert.deepEqual(options().map((item) => item.dataset.value), ['ALL', 't1', 't2']);
+  assert.equal(options()[0].textContent, 'Semua trip', '"Semua trip" stays first');
+  assert.equal(label.textContent, 'Semua trip');
+
+  ui.setTripFilterOpen(true);
+  assert.equal(panel.classList.contains('hidden'), false, 'opening shows the panel');
+  assert.equal(document.getElementById('orders-trip-button').getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement, document.getElementById('orders-trip-search'), 'the search is focused on open');
+
+  ui.filterTripOptionList('china');
+  assert.deepEqual(options().map((item) => item.dataset.value), ['t2'], 'typing narrows the visible list');
+  assert.equal(document.getElementById('orders-trip-empty').classList.contains('hidden'), true);
+
+  ui.filterTripOptionList('zzz');
+  assert.equal(options().length, 0);
+  assert.equal(document.getElementById('orders-trip-empty').classList.contains('hidden'), false);
+  assert.match(document.getElementById('orders-trip-empty').textContent, /Tidak ada trip/);
+
+  // A selected trip outside the new page keeps its label instead of resetting.
+  ui.renderTripFilterOptions([trips[1]], { selected: 't1' });
+  assert.equal(document.getElementById('orders-trip').value, 't1');
+  assert.match(label.textContent, /Jastip Bangkok/);
+
+  // The list is a view: filtering never rewrites the value holder.
+  ui.filterTripOptionList('china');
+  assert.equal(document.getElementById('orders-trip').value, 't1');
+
+  ui.setTripFilterOpen(false);
+  assert.equal(panel.classList.contains('hidden'), true);
+  assert.equal(document.getElementById('orders-trip-button').getAttribute('aria-expanded'), 'false');
+});
+
 check('the customer lookup learns nothing about trips', () => {
   const fn = sqlBlock(sql, 'create or replace function public.lookup_order');
   assert.ok(!/trip_id|trip_city/.test(fn), 'the public lookup must not expose trip internals');

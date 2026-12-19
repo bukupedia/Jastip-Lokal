@@ -64,6 +64,12 @@
        as "save this" once the operator picks something other than the stored
        status. Attribute selector, so it wins over the utility classes above. */
     [data-next][data-pending="1"] { @apply border-brand-600 bg-brand-600 text-white hover:bg-brand-700; }
+    /* Searchable trip combobox: the option list keeps focus in the search input,
+       so the active row is painted from data-active instead of :focus. */
+    [role="option"] { @apply flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-700; }
+    [role="option"][data-active="true"] { @apply bg-brand-50 text-brand-800; }
+    [role="option"][aria-selected="true"] { @apply font-semibold text-brand-700; }
+    [role="option"][aria-selected="true"][data-active="true"] { @apply bg-brand-100; }
     /* Invoice printing: #invoice-print is the only direct body child shown.
        It stays out of the flow on screen so the dialog can be the preview. */
     .invoice-print-only { display: none; }
@@ -541,12 +547,28 @@
                 <label class="label" for="orders-status">Status</label>
                 <select id="orders-status" class="field"></select>
               </div>
-              <!-- 0.11.0: shown by js/admin.js once it knows trips are attributable. -->
-              <div id="orders-trip-field" class="w-56 hidden">
-                <label class="label" for="orders-trip">Trip</label>
-                <input id="orders-trip-search" type="search" class="field mb-1" placeholder="Cari trip…"
-                       autocomplete="off" autocapitalize="none" spellcheck="false" />
-                <select id="orders-trip" class="field"></select>
+              <!-- 0.34.0: searchable trip combobox. The native <select> stays as
+                   the value holder so every reader (renderOrderQuery,
+                   clearSensitive, the change listener) keeps working; the button
+                   and panel are the visible UI. Shown by js/admin.js once it
+                   knows trips are attributable. -->
+              <div id="orders-trip-field" class="relative w-56 hidden">
+                <label class="label" for="orders-trip-button">Trip</label>
+                <select id="orders-trip" class="hidden" tabindex="-1" aria-hidden="true"></select>
+                <button id="orders-trip-button" type="button" class="field flex items-center justify-between gap-2 text-left"
+                        aria-haspopup="listbox" aria-expanded="false" aria-controls="orders-trip-panel">
+                  <span id="orders-trip-label" class="truncate">Semua trip</span>
+                  <i id="orders-trip-caret" class="fa-solid fa-chevron-down shrink-0 text-[10px] text-slate-400" aria-hidden="true"></i>
+                </button>
+                <div id="orders-trip-panel" role="group" aria-label="Filter trip"
+                     class="absolute left-0 top-full z-20 mt-1 hidden w-72 max-w-[calc(100vw-3rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
+                  <input id="orders-trip-search" type="search" class="field" placeholder="Cari trip…"
+                         autocomplete="off" autocapitalize="none" spellcheck="false"
+                         role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="orders-trip-options" />
+                  <ul id="orders-trip-options" role="listbox" aria-label="Daftar trip"
+                      class="mt-2 max-h-64 overflow-y-auto"></ul>
+                  <p id="orders-trip-empty" class="hidden px-2 py-4 text-center text-xs text-slate-500">Tidak ada trip yang cocok.</p>
+                </div>
               </div>
               <div class="w-44">
                 <label class="label" for="orders-kurir">Kurir</label>
