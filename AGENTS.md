@@ -2012,6 +2012,28 @@ signed in as the staging admin) at 320, 375, 414, 768 and 1024:
 - The tallest order card was 648px at 375 and 766px at 320 (eight visible
   actions); an active trip card lost its empty Aksi block (189px → 151px).
 
+Verified live on 2026-12-19 against staging and Pages (`main` at `f4713c5`,
+build success). The deployed `admin.html` carries `table-cards` and
+`grid-cols-5`, and the deployed `admin.js` carries the bank labels and the
+empty-trip flag. Signed in as `admin-test@example.com` at 375px and reloaded
+at 320, 414, 768 and 1024:
+
+- 320/375/414: `innerWidth === documentElement.scrollWidth` at all three
+  widths, two tab rows with all nine tabs visible and no tab scroll, rows
+  `display: block`, `thead` 1px clipped, `min-width: 0`, and no action button
+  outside the viewport.
+- 768/1024: table layout (`table-row`, `min-width: 900px`) inside the card's
+  horizontal scroll; the tab strip is the one-row scroll strip (7 of 9 tabs
+  visible at 768, all 9 at 1024). No page-level overflow at either width.
+- Produk (245px), Trip (151px) and Bank (195px) cards rendered at 375 with
+  their action grids; the active trip's empty Aksi cell was hidden.
+- The 0.34.0 trip combobox still opens with the search focused, filters `Yog`
+  down to `YOG-2027-01`, and closes on `Escape`.
+- The invoice dialog measured 337×747 inside the 375×812 viewport, and the
+  console stayed clean.
+
+Read-only: no order, trip, product, bank or setting was changed.
+
 ### Order status updates
 
 `applyStatus(orderId, status, control)` returns a `Promise<boolean>` — `true`
