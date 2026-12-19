@@ -406,9 +406,9 @@ the old "Jastip {city} — …" title still appears for an active trip and the
 generic title when there is none. `app.js` passes the city from the trip, and
 `cek.html` sets its own "Cek Pesanan — {site}" title with `title: false`.
 
-**Colour presets are data, not code.** `THEMES` in `config.js` carries six
-full 50–900 ramps (teal default, terracotta, navy, berry, indigo, charcoal —
-0.31.0 dropped amber). Buyer pages map
+**Colour presets are data, not code.** `THEMES` in `config.js` carries eight
+full 50–900 ramps (teal default, terracotta, navy, berry, indigo, charcoal,
+crimson, forest — 0.31.0 dropped amber). Buyer pages map
 `brand-N` to `rgb(var(--brand-N) / <alpha-value>)`, which keeps the opacity
 utilities (`bg-brand-700/90`, `ring-brand-500/20`, `shadow-brand-900/10`) working
 where a plain `var(--brand-600)` would drop the alpha. `applyTheme()` sets the
@@ -483,14 +483,15 @@ still validated because a bad URL would break the `<img>` and the favicon.
 **Colour presets are a swatch grid, not a select.** `#brand-theme` is a
 `<div>` filled once from `THEMES` by `renderBrandingThemeOptions()`; each preset
 is a radio (`name="theme"`) with `peer` styling so `peer-checked:` marks the
-active chip. The grid is `grid-cols-2` on mobile and `sm:grid-cols-3` on
-desktop (2×3 / 3×2). `renderBrandingThemeOptions()` only re-checks the current
+active chip. The grid is `grid-cols-2` on mobile and `sm:grid-cols-4` on
+desktop (2×4 / 4×2). `renderBrandingThemeOptions()` only re-checks the current
 radio on later calls, so filling the form cannot discard a tap, and
 `selectedBrandingTheme()` / `setBrandingTheme()` are the only readers/writers
 (`AdminApp` calls them through `AdminUI`, same rule as `categoryList()`).
 
-Six presets: Teal (default), Terracotta, Navy, Berry, Indigo, Charcoal. `Amber`
-was dropped because it read too close to Terracotta. A stored `amber` is not an
+Eight presets: Teal (default), Terracotta, Navy, Berry, Indigo, Charcoal,
+Crimson, Forest. `Amber` was dropped because it read too close to Terracotta. A
+stored `amber` is not an
 error: `normalizeTheme()` maps it through `THEME_ALIASES` to `terracotta`, so an
 old record keeps a warm palette. Every preset still has to clear AA contrast
 for white text at `500`/`600`/`700` — the test loops `THEMES`, so a new preset

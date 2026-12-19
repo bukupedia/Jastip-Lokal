@@ -781,6 +781,24 @@ const THEMES = Object.freeze({
       800: '#0f172a', 900: '#020617',
     },
   },
+  crimson: {
+    label: 'Crimson',
+    hint: 'Merah ruby, tegas dan berani',
+    colors: {
+      50: '#fef2f2', 100: '#fee2e2', 200: '#fecaca', 300: '#fca5a5',
+      400: '#e04747', 500: '#c81e1e', 600: '#b01717', 700: '#991212',
+      800: '#7f1111', 900: '#650e0e',
+    },
+  },
+  forest: {
+    label: 'Forest',
+    hint: 'Hijau botani, segar dan alami',
+    colors: {
+      50: '#f0fdf4', 100: '#dcfce7', 200: '#bbf7d0', 300: '#86efac',
+      400: '#2fa85f', 500: '#15803d', 600: '#0f6b34', 700: '#0b5629',
+      800: '#084a24', 900: '#06391c',
+    },
+  },
 });
 
 const DEFAULT_THEME = 'teal';

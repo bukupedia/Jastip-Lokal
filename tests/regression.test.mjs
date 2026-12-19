@@ -3617,10 +3617,10 @@ check('normalizeTheme keeps known presets and falls back on unknown', () => {
   }
 });
 
-check('the palette offers six distinct presets and keeps amber readable', () => {
+check('the palette offers eight distinct presets and keeps amber readable', () => {
   const keys = Object.keys(THEMES);
-  assert.equal(keys.length, 6, 'six presets fill the 2x3 swatch grid');
-  ['teal', 'terracotta', 'navy', 'berry', 'indigo', 'charcoal'].forEach((key) => {
+  assert.equal(keys.length, 8, 'eight presets fill the 2x4 swatch grid');
+  ['teal', 'terracotta', 'navy', 'berry', 'indigo', 'charcoal', 'crimson', 'forest'].forEach((key) => {
     assert.ok(keys.includes(key), `${key} is offered`);
   });
   assert.ok(!keys.includes('amber'), 'amber was dropped: too close to terracotta');
@@ -3796,6 +3796,7 @@ check('the Tampilan tab groups identity, icons, banner, footer/invoice and colou
   assert.match(bannerGroup.textContent, /fa-solid fa-plane-departure/, 'the helper names the default icon');
 
   assert.equal(adminDoc.getElementById('brand-theme').tagName, 'DIV', 'the palette is a swatch grid, not a select');
+  assert.match(adminHtml, /id="brand-theme"[^>]*grid-cols-2[^>]*sm:grid-cols-4/, 'the grid is 2x4, symmetrical at both breakpoints');
   assert.match(adminSrc, /peer-checked:border-slate-900/, 'the chosen swatch is marked');
   assert.match(adminSrc, /input\.name = 'theme'/, 'each swatch is a radio input');
   assert.doesNotMatch(adminSrc, /brandTheme\.value/, 'nothing reads the old select value');

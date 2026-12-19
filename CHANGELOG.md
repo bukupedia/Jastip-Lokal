@@ -26,6 +26,14 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Crimson and Forest colour presets.** The Tampilan palette now offers eight
+  presets instead of six: `crimson` (rich ruby red, distinct from earthy
+  terracotta and purple-leaning berry) and `forest` (botanical green, distinct
+  from blue-leaning teal) join the existing set. Both are full 50–900 ramps
+  inside the `branding` jsonb, so no migration is needed. The swatch grid is
+  `grid-cols-2 sm:grid-cols-4` (2×4 / 4×2) and every preset's `500`/`600`/`700`
+  still clears AA contrast for white text.
+
 - **Tandai lunas and the Dikirim payment guard (0.32.0).** Settlement is a
   money event, not a workflow status: `orders.settled_at` / `orders.settled_by`
   record when and by whom the remaining balance was collected, `dp_amount`
