@@ -694,6 +694,27 @@ with no PII, an `anon` direct insert refused with `42501`, and RLS actually
 enabled (the first draft forgot `enable row level security`, which the test
 caught). `npm test` covers the admin tab markup and the storefront template.
 
+Live on 2026-12-25 against the staging project and Pages (`main` at `0fe7194`):
+the **Metode** tab listed BCA (default), Mandiri and an inactive BNI; the
+storefront checkout headed the two choices **Skema Pembayaran** and **Metode
+Pembayaran**, selected BCA by default, and switched to Mandiri or QRIS on a tap.
+A 68-byte PNG uploaded to `payment-assets/qris/e2e-*.png` answered 200, the
+public URL returned `image/png` with matching bytes, and the QRIS row rendered
+`Gambar QRIS tersedia`. A QRIS checkout produced `JL261226-04A0FC` with the
+snapshot and a wa.me message naming `QRIS E2E Staging`; `cek.html` showed
+`Metode QRIS E2E Staging` and the DP invoice. Anon reads returned only BCA and
+Mandiri, never BNI or the inactive QRIS, while the admin read returned all four.
+The test order was cancelled (quota restored) and the QRIS row deactivated; it
+cannot be deleted because `admin_delete_payment_channel()` refuses a channel
+that an order still references (`CHANNEL_IN_USE`), which is why the cancelled
+order and inactive QRIS row remain as staging residue.
+
+A `select`/`delete` policy regression is easy to reintroduce here: the first
+draft enabled policies but not RLS, so one `alter table ... enable row level
+security` is now asserted by the DB suite. The bucket is public on purpose
+(buyers render the image) and every write policy pins `qris/%` plus
+`is_admin()`.
+
 ### Settlement is a money event, not a status (0.32.0)
 
 A DP order can owe money while its workflow has already moved on. The status
