@@ -73,6 +73,22 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **`lookup_order()` rate limiting (0.36.0).** The public lookup now keeps a
+  sliding-window attempt per normalized phone (plus a best-effort hashed IP) in
+  the private `lookup_attempts` table; `lookup_rate_config` holds the per-install
+  hash seed and the tunable limits (default 20 phone / 100 IP per 15 minutes,
+  24 h retention). Keys are `hashtextextended()` hashes — no raw phone, IP or
+  code — and clients have no grants on either table. The guard locks per phone
+  then per IP, prunes that key's expired rows, and checks **before** the order
+  query, so an over-limit caller never reaches `orders`. A successful lookup
+  clears the phone's window. Over-limit answers are `PT429` / `RATE_LIMITED`
+  (HTTP 429 via PostgREST) with `retry_after_seconds` in the JSON detail; there
+  is no `pg_sleep`. `cek.html` shows an accessible amber countdown, disables the
+  submit, keeps the typed values and never retries in a loop; editing the phone
+  clears the client timer. Apply
+  `supabase/migrations/0.36.0-lookup-rate-limit.sql` before the frontend;
+  frontend-first is safe.
+
 - **Admin "Ringkasan" dashboard (0.35.0).** `public.admin_dashboard(p_trip_id)`
   is a read-only, admin-only aggregate for a new first tab: awaiting payment
   (count + Rp), balance due (count + Rp) with `outstanding_total`, all seven

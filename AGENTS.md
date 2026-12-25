@@ -101,7 +101,9 @@ before products before trips, and `trip_settings` before `couriers` because of
 `guard_bank_account_delete()` refuses a ranked row. It never touches
 `auth.users` or `public.admins`, so `admin-test@example.com` stays an admin and
 `user01@example.com` stays a plain user. It also restarts the two identity
-columns (`order_events`, `order_edits`).
+columns (`order_events`, `order_edits`) and deletes the ephemeral
+`lookup_attempts` rows; the `lookup_rate_config` row (hash seed and tuned limits)
+stays.
 
 `supabase/seed.sql` then builds the showcase: five trips (active Bali/WITA,
 upcoming Tokyo/JST, closed Kupang/WIT, archived Bandung/WIB, archived
@@ -1460,7 +1462,8 @@ Run these in order, and all of them are safe to re-run:
    `0.30.0-branding-theme.sql`,
    `0.32.0-order-settlement.sql`,
    `0.33.0-terms-settlement-update.sql`,
-   `0.35.0-admin-dashboard.sql`) — an existing project needs these even
+   `0.35.0-admin-dashboard.sql`,
+   `0.36.0-lookup-rate-limit.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
@@ -2081,6 +2084,66 @@ gate, both money buckets, status counts, aging (including the disabled window),
 stock/archive exclusion, trip scoping, recent events and the migration re-run.
 The web suite checks the tab order, the schema/migration agreement, the
 fallback note and the renderer in jsdom.
+
+### Lookup rate limiting (0.36.0)
+
+`lookup_order()` is the only public endpoint that returns order details, so it
+now runs a sliding-window guard before it touches `orders`. Two private tables
+back it: `lookup_rate_config` (one row: the hash seed plus `phone_limit`,
+`ip_limit`, `window_seconds`, `retention_hours`) and `lookup_attempts`
+(`phone_hash`, nullable `ip_hash`, `attempted_at`). Both have RLS enabled, no
+policies and **no grants** to `public`/`anon`/`authenticated`/`service_role`;
+only the SECURITY DEFINER helpers write them. No raw phone, IP or order code is
+stored.
+
+Keys are `hashtextextended(normalized_phone, seed)`; the seed is generated at
+install and `on conflict do nothing`, so a re-run never rotates it. The phone,
+not code+phone, is the primary key: keying by the pair would let an attacker
+change the code on every request. IP is a higher-limit backstop from
+`request.headers` (`cf-connecting-ip`, then `x-real-ip`, then the last
+`x-forwarded-for` token); absent/malformed headers fall back to phone-only.
+PGlite has no `pgcrypto`, which is why the built-in `hashtextextended()` is used
+rather than HMAC-SHA256.
+
+Defaults are 20 phone / 100 IP attempts per 15 minutes, 24 h retention.
+`lookup_rate_guard()` locks per phone then per IP (`pg_advisory_xact_lock`), deletes
+that key's expired rows, counts the window, raises when over, otherwise inserts
+one attempt. It checks **before** the order query: an over-limit caller never
+reaches `orders`, even with a correct pair. A hit calls `lookup_rate_reset()` and
+clears the phone's window; IP rows stay. There is no `pg_sleep`.
+
+Over-limit answers use `errcode = 'PT429'`, `hint = 'RATE_LIMITED'`, and a JSON
+`detail` with `scope` (`phone`/`ip`/`phone+ip`), `retry_after_seconds`,
+`window_seconds` and the triggering `limit`. PostgREST maps `PTxxx` to HTTP 429.
+Raw PostgreSQL/PGlite exposes the payload as `error.detail`; PostgREST/Supabase
+JS exposes it as `error.details`. `cek.js` reads both. An old client against the
+new database shows its generic error on a 429; a new client against an old
+database never sees one.
+
+`cek.html` adds `#lookup-rate` (amber, `role="status"`, `aria-live="polite"`) with
+a static sentence and an `aria-hidden` per-second countdown. `LookupUI` keeps
+`rateLimitUntil`/`rateLimitTimer`; `syncControls()` ORs `busy`, the config lock
+and the rate limit for the submit (inputs stay editable). A rate-limit catch
+hides the normal error/result, keeps the typed values, disables the submit and
+starts the countdown; expiry says "Silakan coba lagi." and re-enables it, with
+no auto-retry. Editing the phone clears the client timer (the server remains
+authoritative); editing the code does not. The guard's response is not logged
+with PII.
+
+`prune_lookup_attempts()` deletes rows older than `retention_hours`; schedule it
+daily with pg_cron (`select cron.schedule('prune-lookup-attempts', '17 3 * * *',
+$$select public.prune_lookup_attempts()$$);`) or run it from the SQL Editor.
+Per-key deletes keep the hot rows bounded; a flood of unique keys is bounded by
+retention and Supabase's edge/API limits.
+
+Apply `supabase/migrations/0.36.0-lookup-rate-limit.sql` before the frontend for
+the countdown UI; frontend-first is safe (the old function never raises 429).
+The DB suite covers the phone key (08…/628…), sliding expiry, the IP backstop,
+`ip_limit = 0`, pre-check blocking a correct pair, success reset, the error
+detail, table privacy/revokes, retention prune and the migration re-run. The web
+suite runs `cek.js` in jsdom for the 429 panel, the short-circuited second
+submit, phone-edit reset, expiry, the missing-detail fallback and the unchanged
+normal miss/error paths. Nothing in the admin panel changes; tuning is SQL-only.
 
 ### Order status updates
 

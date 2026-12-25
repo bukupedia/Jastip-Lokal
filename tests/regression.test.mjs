@@ -33,6 +33,17 @@ const check = (name, fn) => {
   }
 };
 
+const checkAsync = async (name, fn) => {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ok  ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.log(`FAIL  ${name}\n      ${error.message}`);
+  }
+};
+
 const section = (title) => console.log(`\n${title}`);
 
 /* ==========================================================================
@@ -97,6 +108,7 @@ const migration029 = read('supabase/migrations/0.29.0-manual-couriers.sql');
 const migration030 = read('supabase/migrations/0.30.0-branding-theme.sql');
 const migration032 = read('supabase/migrations/0.32.0-order-settlement.sql');
 const migration033 = read('supabase/migrations/0.33.0-terms-settlement-update.sql');
+const migration036 = read('supabase/migrations/0.36.0-lookup-rate-limit.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -686,13 +698,13 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.32.0 redefined lookup_order (settlement state), so that delta — not the
-  // 0.27.0 one it supersedes — is what schema.sql has to agree with.
+  // 0.36.0 redefined lookup_order (rate limiting), so that delta — not the
+  // 0.32.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration032,
+    migration036,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.32.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.36.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -3299,7 +3311,7 @@ check('cek.html shows fees and can print the invoice', () => {
 });
 
 check('the lookup invoice payload adds prices, fees and receipts, never PII', () => {
-  const fn = sqlBlock(migration032, 'create or replace function public.lookup_order');
+  const fn = sqlBlock(migration036, 'create or replace function public.lookup_order');
   for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'", "'purchase_receipts'", "'settled'", "'settled_at'"]) {
     assert.ok(fn.includes(key), `missing ${key}`);
   }
@@ -3962,6 +3974,9 @@ check('the reset SQL clears app data but not accounts', () => {
   assert.doesNotMatch(resetSql, /delete from auth\.users/i);
   assert.doesNotMatch(resetSql, /delete from public\.admins/i);
   assert.doesNotMatch(resetSql, /truncate/i);
+  assert.match(resetSql, /delete from public\.lookup_attempts/, 'rate-limit rows are ephemeral demo data');
+  assert.doesNotMatch(resetSql, /delete from public\.lookup_rate_config/,
+    'the hash seed and tuned limits survive a reset');
   const at = (table) => resetSql.indexOf(`delete from public.${table}`);
   assert.ok(at('orders') >= 0 && at('orders') < at('products'), 'orders go before products');
   assert.ok(at('products') < at('trips'), 'products go before trips');
@@ -4122,6 +4137,167 @@ check('the Ringkasan renderer paints KPIs, all seven statuses and every recovery
   assert.equal(document.getElementById('dash-aging-empty').classList.contains('hidden'), false);
   assert.equal(document.getElementById('dash-stock-empty').classList.contains('hidden'), false);
   assert.equal(document.getElementById('dash-events-empty').classList.contains('hidden'), false);
+});
+
+/* ==========================================================================
+ * Lookup rate limiting (0.36.0)
+ * ==========================================================================*/
+
+check('the lookup rate panel is accessible and the client reads both detail shapes', () => {
+  const doc = new JSDOM(cekHtml).window.document;
+  const panel = doc.getElementById('lookup-rate');
+  assert.ok(panel, 'the rate panel exists');
+  assert.equal(panel.getAttribute('role'), 'status');
+  assert.equal(panel.getAttribute('aria-live'), 'polite');
+  assert.ok(panel.classList.contains('hidden'), 'starts hidden');
+  assert.equal(doc.getElementById('lookup-rate-count')?.getAttribute('aria-hidden'), 'true',
+    'the per-second countdown is not announced');
+  assert.ok(doc.getElementById('lookup-rate-sr')?.classList.contains('sr-only'),
+    'the live region gets a complete sentence');
+  assert.match(doc.getElementById('lookup-rate-sr')?.textContent ?? '', /beberapa saat lagi/);
+
+  assert.match(cekSrc, /const rateLimitFrom = /);
+  assert.match(cekSrc, /error\?\.details \?\? error\?\.detail/, 'PostgREST and raw PostgreSQL shapes');
+  assert.match(cekSrc, /hint !== 'RATE_LIMITED'/);
+  assert.match(cekSrc, /code !== 'PT429'/);
+  assert.match(cekSrc, /LookupUI\.isRateLimited\(\)/, 'submit short-circuits while limited');
+  assert.doesNotMatch(cekSrc, /\.innerHTML\s*=/, 'still no innerHTML');
+
+  assert.match(sql, /create table if not exists public\.lookup_attempts/);
+  assert.match(sql, /create table if not exists public\.lookup_rate_config/);
+  assert.match(migration036, /create table if not exists public\.lookup_attempts/);
+  assert.match(migration036, /create table if not exists public\.lookup_rate_config/);
+  assert.equal(
+    sqlBlock(sql, 'create or replace function public.lookup_rate_guard'),
+    sqlBlock(migration036, 'create or replace function public.lookup_rate_guard'),
+    'the guard body matches the migration',
+  );
+  assert.doesNotMatch(sqlBlock(sql, 'create or replace function public.lookup_rate_guard'), /pg_sleep/i,
+    'rate limiting never sleeps a connection');
+});
+
+const makeLookupHarness = () => {
+  const dom = new JSDOM(cekHtml, { url: 'https://example.test/cek.html' });
+  const { window } = dom;
+  const fakeClient = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: null, error: null }),
+        }),
+      }),
+    }),
+  };
+  const ctx = vm.createContext({
+    console,
+    document: window.document,
+    window,
+    navigator: window.navigator,
+    localStorage: window.localStorage,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    supabase: { createClient: () => fakeClient },
+  });
+  vm.runInContext(
+    `${configSrc}\n${cekSrc}\nglobalThis.__lookup = { LookupApi, LookupUI, LookupApp };`,
+    ctx,
+  );
+  const { LookupApi, LookupUI } = ctx.__lookup;
+  LookupApi.fetchFooterTagline = async () => null;
+  LookupApi.fetchBranding = async () => null;
+  const state = { calls: 0, impl: async () => null };
+  LookupApi.lookup = async (...args) => {
+    state.calls += 1;
+    return state.impl(...args);
+  };
+
+  const code = window.document.getElementById('lookup-code');
+  const wa = window.document.getElementById('lookup-wa');
+  const form = window.document.getElementById('lookup-form');
+  const submit = async (phone = '08123456789') => {
+    code.value = 'JL261225-AAAAAA';
+    wa.value = phone;
+    form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  };
+  return { window, document: window.document, ui: LookupUI, state, submit };
+};
+
+await checkAsync('a rate-limited lookup shows the amber countdown and blocks a second RPC', async () => {
+  const h = makeLookupHarness();
+  h.state.impl = async () => {
+    const error = new Error('rate limited');
+    error.code = 'PT429';
+    error.hint = 'RATE_LIMITED';
+    error.details = JSON.stringify({
+      scope: 'phone',
+      retry_after_seconds: 1,
+      window_seconds: 60,
+      limit: 2,
+    });
+    throw error;
+  };
+
+  await h.submit();
+  const { document, ui, state } = h;
+  const panel = document.getElementById('lookup-rate');
+  assert.equal(state.calls, 1);
+  assert.equal(panel.classList.contains('hidden'), false);
+  assert.match(document.getElementById('lookup-rate-text').textContent, /Terlalu banyak/);
+  assert.match(document.getElementById('lookup-rate-count').textContent, /^0:0[01]$/);
+  assert.equal(document.getElementById('lookup-submit').disabled, true);
+  assert.equal(document.getElementById('lookup-code').value, 'JL261225-AAAAAA');
+  assert.equal(document.getElementById('lookup-wa').value, '08123456789');
+
+  await h.submit();
+  assert.equal(state.calls, 1, 'a second submit while limited does not call the RPC');
+
+  const wa = document.getElementById('lookup-wa');
+  wa.value = '08123456780';
+  wa.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+  assert.equal(ui.isRateLimited(), false, 'editing the phone clears the client timer');
+  assert.equal(document.getElementById('lookup-submit').disabled, false);
+
+  ui.showRateLimit(1);
+  assert.equal(ui.isRateLimited(), true);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(ui.isRateLimited(), false);
+  assert.match(document.getElementById('lookup-rate-text').textContent, /Silakan coba lagi/);
+  assert.equal(document.getElementById('lookup-rate-sr').textContent, '');
+  assert.equal(document.getElementById('lookup-submit').disabled, false);
+  ui.clearRateLimit();
+});
+
+await checkAsync('a normal miss or error keeps the old copy and never shows the rate panel', async () => {
+  const h = makeLookupHarness();
+  h.state.impl = async () => null;
+  await h.submit();
+  const { document, ui } = h;
+  const rate = document.getElementById('lookup-rate');
+  assert.equal(rate.classList.contains('hidden'), true);
+  assert.equal(document.getElementById('lookup-error').classList.contains('hidden'), false);
+  assert.match(document.getElementById('lookup-error').textContent, /tidak ditemukan/);
+
+  h.state.impl = async () => {
+    throw Object.assign(new Error('boom'), { code: '500' });
+  };
+  await h.submit();
+  assert.equal(rate.classList.contains('hidden'), true);
+  assert.match(document.getElementById('lookup-error').textContent, /Gagal memeriksa/);
+
+  // Missing detail falls back to a minute, never to an immediate retry loop.
+  h.state.impl = async () => {
+    throw Object.assign(new Error('rate'), { code: 'PT429', hint: 'RATE_LIMITED' });
+  };
+  await h.submit();
+  assert.equal(rate.classList.contains('hidden'), false);
+  assert.match(document.getElementById('lookup-rate-count').textContent, /^(0:5[89]|1:00)$/);
+  assert.equal(document.getElementById('lookup-submit').disabled, true);
+  ui.clearRateLimit();
 });
 
 /* ==========================================================================

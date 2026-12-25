@@ -19,6 +19,10 @@ const dashboardMigration = readFileSync(
   new URL('../supabase/migrations/0.35.0-admin-dashboard.sql', import.meta.url),
   'utf8',
 );
+const lookupRateMigration = readFileSync(
+  new URL('../supabase/migrations/0.36.0-lookup-rate-limit.sql', import.meta.url),
+  'utf8',
+);
 const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
@@ -191,6 +195,22 @@ async function lookup(code, wa = WA) {
   const r = await callAs('anon', null, 'select public.lookup_order($1::text,$2::text) as d', [code, wa]);
   return r.rows[0].d == null ? null : asObj(r.rows[0].d);
 }
+async function lookupError(code, wa = WA) {
+  return errorFrom('anon', null, 'select public.lookup_order($1::text,$2::text)', [code, wa]);
+}
+async function lookupAttemptCount() {
+  return (await pg('select count(*)::int c from public.lookup_attempts')).rows[0].c;
+}
+async function resetLookupRate({ phone = 20, ip = 100, window = 900, retention = 24 } = {}) {
+  await pg('delete from public.lookup_attempts');
+  await pg(
+    `update public.lookup_rate_config
+        set phone_limit = $1, ip_limit = $2, window_seconds = $3, retention_hours = $4
+      where id = 1`,
+    [phone, ip, window, retention],
+  );
+  await pg("select set_config('request.headers', '', false)");
+}
 async function adminDashboard(tripId = null) {
   const r = await callAs('authenticated', ADMIN_ID, 'select public.admin_dashboard($1::uuid) as d', [tripId]);
   return asObj(r.rows[0].d);
@@ -207,9 +227,10 @@ await test('schema.sql applies and is re-runnable', async () => {
       where table_schema = 'public'
         and table_name in ('orders','order_items','order_events','order_edits',
                            'order_fees','order_fee_receipts','order_purchase_receipts',
-                           'trip_settings','products','trips','admins','bank_accounts')`,
+                           'trip_settings','products','trips','admins','bank_accounts',
+                           'lookup_rate_config','lookup_attempts')`,
   );
-  assert.equal(rows.rows[0].c, 12);
+  assert.equal(rows.rows[0].c, 14);
 });
 
 let O_DP;
@@ -537,17 +558,152 @@ await test('a settled DP order may ship without the unpaid override', async () =
 await test('re-running schema.sql keeps the data it created', async () => {
   const beforeOrders = (await pg('select count(*)::int c from public.orders')).rows[0].c;
   const beforeQuota = await quota(P1);
+  const beforeSeed = String((await pg('select seed from public.lookup_rate_config where id = 1')).rows[0].seed);
 
   await db.exec(schema);
 
   assert.equal((await pg('select count(*)::int c from public.orders')).rows[0].c, beforeOrders);
   assert.equal(await quota(P1), beforeQuota);
+  assert.equal(
+    String((await pg('select seed from public.lookup_rate_config where id = 1')).rows[0].seed),
+    beforeSeed,
+    'a schema re-run never rotates the rate-limit seed',
+  );
   const order = (await pg('select status, settled_at from public.orders where id = $1', [O_SETTLE.order_id])).rows[0];
   assert.equal(order.status, 'SHIPPED');
   assert.ok(order.settled_at);
   const receipts = (await pg('select count(*)::int c from public.order_purchase_receipts where order_id = $1', [O_SETTLE.order_id])).rows[0].c;
   assert.equal(receipts, 1);
   assert.equal((await pg('select is_open from public.trip_settings where id = 1')).rows[0].is_open, true);
+});
+
+await test('lookup rate limiting is phone-keyed, sliding and stores hashes only', async () => {
+  await resetLookupRate({ phone: 2, ip: 0, window: 60 });
+
+  const phone = '089900000001';
+  assert.equal(await lookup('JL000000-RATE01', phone), null);
+  assert.equal(await lookup('JL000000-RATE01', '6289900000001'), null,
+    '08… and 628… share the normalized phone key');
+
+  const denied = await lookupError('JL000000-RATE01', phone);
+  assert.equal(denied?.code, 'PT429');
+  assert.equal(denied?.hint, 'RATE_LIMITED');
+  const detail = JSON.parse(denied.detail);
+  assert.equal(detail.scope, 'phone');
+  assert.equal(detail.limit, 2);
+  assert.ok(detail.retry_after_seconds >= 1 && detail.retry_after_seconds <= 60);
+  assert.equal(await lookupAttemptCount(), 2, 'the blocked attempt is not stored');
+
+  const columns = (await pg(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'lookup_attempts'`,
+  )).rows.map((row) => row.column_name).sort();
+  assert.deepEqual(columns, ['attempted_at', 'id', 'ip_hash', 'phone_hash'],
+    'the table stores only hashes, timestamps and an id');
+
+  const row = (await pg('select phone_hash, ip_hash from public.lookup_attempts limit 1')).rows[0];
+  assert.notEqual(row.phone_hash, null);
+  assert.equal(row.ip_hash, null, 'no request header means phone-only');
+
+  await pg("update public.lookup_attempts set attempted_at = now() - interval '61 seconds'");
+  assert.equal(await lookup('JL000000-RATE01', phone), null, 'the sliding window expires old attempts');
+  assert.equal(await lookupAttemptCount(), 1);
+
+  await resetLookupRate();
+});
+
+await test('lookup rate limiting enforces the IP backstop from request.headers', async () => {
+  await resetLookupRate({ phone: 100, ip: 2, window: 60 });
+  await pg("select set_config('request.headers', $1, false)", [
+    JSON.stringify({ 'x-forwarded-for': '203.0.113.5, 198.51.100.7' }),
+  ]);
+  assert.equal(
+    (await pg('select public.lookup_client_ip() as ip')).rows[0].ip,
+    '198.51.100.7',
+    'the last x-forwarded-for token is the proxy-observed client',
+  );
+
+  assert.equal(await lookup('JL000000-RATE01', '089900000011'), null);
+  assert.equal(await lookup('JL000000-RATE01', '089900000012'), null);
+  const denied = await lookupError('JL000000-RATE01', '089900000013');
+  assert.equal(denied?.code, 'PT429');
+  assert.equal(JSON.parse(denied.detail).scope, 'ip');
+  assert.equal(JSON.parse(denied.detail).limit, 2);
+
+  await pg("select set_config('request.headers', $1, false)", [
+    JSON.stringify({ 'x-forwarded-for': '203.0.113.99' }),
+  ]);
+  assert.equal(await lookup('JL000000-RATE01', '089900000014'), null,
+    'a different IP gets its own window');
+
+  await pg("select set_config('request.headers', $1, false)", [
+    JSON.stringify({ 'x-forwarded-for': '203.0.113.5, 198.51.100.7' }),
+  ]);
+  await pg('update public.lookup_rate_config set ip_limit = 0 where id = 1');
+  assert.equal(await lookup('JL000000-RATE01', '089900000015'), null,
+    'ip_limit = 0 disables the IP backstop');
+
+  await resetLookupRate();
+});
+
+await test('a successful lookup clears the phone window and prune honours retention', async () => {
+  await resetLookupRate({ phone: 2, ip: 0, window: 60 });
+
+  assert.equal(await lookup('JL000000-RATE01', WA), null);
+  assert.equal(await lookup('JL000000-RATE01', WA), null);
+  const blocked = await lookupError(O_DP.order_code, WA);
+  assert.equal(blocked?.code, 'PT429', 'pre-check blocks even a correct pair');
+  assert.equal(await lookupAttemptCount(), 2);
+
+  await pg("update public.lookup_attempts set attempted_at = now() - interval '61 seconds'");
+  const found = await lookup(O_DP.order_code, WA);
+  assert.ok(found, 'the correct pair works after the window');
+  assert.equal(await lookupAttemptCount(), 0, 'a hit clears the phone window');
+
+  await pg(`insert into public.lookup_attempts (phone_hash, ip_hash, attempted_at)
+            values (12345, null, now() - interval '25 hours')`);
+  const pruned = (await pg('select public.prune_lookup_attempts() as n')).rows[0].n;
+  assert.ok(n(pruned) >= 1, 'the retention prune deletes the old row');
+  assert.equal(await lookupAttemptCount(), 0);
+
+  await resetLookupRate();
+});
+
+await test('lookup rate tables are private, helpers are revoked, and the migration re-runs', async () => {
+  assert.equal(
+    (await errorFrom('anon', null, 'select count(*) from public.lookup_attempts'))?.code,
+    '42501',
+  );
+  assert.equal(
+    (await errorFrom('authenticated', USER_ID, 'select count(*) from public.lookup_rate_config'))?.code,
+    '42501',
+  );
+  assert.equal(
+    (await errorFrom('anon', null, 'select public.lookup_rate_guard($1::text,$2::text)', [WA_DIGITS, null]))?.code,
+    '42501',
+  );
+  assert.equal(
+    (await errorFrom('anon', null, 'select public.lookup_client_ip()'))?.code,
+    '42501',
+  );
+  assert.equal(
+    (await errorFrom('anon', null, 'select public.lookup_rate_reset($1::bigint)', [1]))?.code,
+    '42501',
+  );
+  assert.equal(
+    (await errorFrom('anon', null, 'select public.prune_lookup_attempts()'))?.code,
+    '42501',
+  );
+
+  const seedBefore = String((await pg('select seed from public.lookup_rate_config where id = 1')).rows[0].seed);
+  await db.exec(lookupRateMigration);
+  await db.exec(lookupRateMigration);
+  const config = (await pg(
+    'select count(*)::int c, min(seed) s from public.lookup_rate_config',
+  )).rows[0];
+  assert.equal(config.c, 1);
+  assert.equal(String(config.s), seedBefore, 'a re-run never rotates the hash seed');
+  assert.ok(await lookup(O_DP.order_code, WA), 'lookup_order still works after the re-run');
 });
 
 await test('admin_dashboard is admin-only and splits awaiting DP from the balance due', async () => {

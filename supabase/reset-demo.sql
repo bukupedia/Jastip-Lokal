@@ -13,6 +13,10 @@
 
 begin;
 
+-- Rate-limit attempts are ephemeral demo data. The lookup_rate_config row stays
+-- so the per-install hash seed (and any tuned limits) survive a reset.
+delete from public.lookup_attempts;
+
 -- Receipts and audit history first (the FK cascades would handle them, but an
 -- explicit order makes a partial run easy to reason about).
 delete from public.order_fee_receipts;

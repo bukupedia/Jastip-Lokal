@@ -17,6 +17,9 @@
  *     footer and the site branding, and nothing else.
  *   - Both factors are required by the RPC, so a leaked code alone reveals
  *     nothing.
+ *   - lookup_order() is rate-limited server-side (0.36.0). A PT429 /
+ *     RATE_LIMITED answer becomes an accessible countdown; the page never
+ *     retries in a loop or shortens the server's window.
  *   - Every value from the database is written with textContent. No innerHTML.
  * ==========================================================================*/
 
@@ -96,6 +99,11 @@ const LookupUI = (() => {
   const els = {};
   let invoice = null;
   let lastOrder = null;
+  let busy = false;
+  let configDisabled = false;
+  let rateLimitUntil = 0;
+  let rateLimitTimer = null;
+  let rateLimitExpiryTimer = null;
   // The lookup payload carries no branding (it is trip config, not order data),
   // so the page reads it separately and keeps the normalised bundle here for
   // the invoice heading and footer note.
@@ -119,6 +127,7 @@ const LookupUI = (() => {
     const ids = [
       'lookup-form', 'lookup-code', 'lookup-wa', 'lookup-code-error', 'lookup-wa-error',
       'lookup-submit', 'lookup-spinner', 'lookup-label', 'lookup-error',
+      'lookup-rate', 'lookup-rate-text', 'lookup-rate-count', 'lookup-rate-sr',
       'lookup-result', 'result-code', 'result-badge', 'result-pay-badge', 'result-hint', 'result-steps',
       'result-total', 'result-paid', 'result-paid-label', 'result-remaining',
       'result-remaining-row', 'result-settled',
@@ -137,19 +146,29 @@ const LookupUI = (() => {
     els.tplPurchase = document.getElementById('tpl-purchase');
   };
 
-  const setBusy = (busy) => {
-    if (els.lookupSubmit) els.lookupSubmit.disabled = busy;
-    if (els.lookupCode) els.lookupCode.disabled = busy;
-    if (els.lookupWa) els.lookupWa.disabled = busy;
+  const isRateLimited = () => Date.now() < rateLimitUntil;
+
+  const syncControls = () => {
+    const locked = busy || configDisabled;
+    const limited = isRateLimited();
+    if (els.lookupSubmit) els.lookupSubmit.disabled = locked || limited;
+    if (els.lookupCode) els.lookupCode.disabled = locked;
+    if (els.lookupWa) els.lookupWa.disabled = locked;
     els.lookupSpinner?.classList.toggle('hidden', !busy);
-    if (els.lookupLabel) els.lookupLabel.textContent = busy ? 'Memeriksa…' : 'Cek pesanan';
+    if (els.lookupLabel) {
+      els.lookupLabel.textContent = busy ? 'Memeriksa…' : (limited ? 'Tunggu…' : 'Cek pesanan');
+    }
+  };
+
+  const setBusy = (value) => {
+    busy = Boolean(value);
+    syncControls();
   };
 
   /** Disables the form without claiming a lookup is running. */
-  const setDisabled = (disabled) => {
-    [els.lookupSubmit, els.lookupCode, els.lookupWa].forEach((node) => {
-      if (node) node.disabled = disabled;
-    });
+  const setDisabled = (value) => {
+    configDisabled = Boolean(value);
+    syncControls();
   };
 
   const clearError = () => {
@@ -518,6 +537,70 @@ const LookupUI = (() => {
     setActionNote('');
   };
 
+  const formatRetry = (ms) => {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${minutes}:${String(seconds).padStart(2, '0')}`;
+  };
+
+  const paintRateLimit = () => {
+    if (!rateLimitUntil) return;
+    const remaining = rateLimitUntil - Date.now();
+    if (remaining <= 0) {
+      if (rateLimitTimer) {
+        clearInterval(rateLimitTimer);
+        rateLimitTimer = null;
+      }
+      if (rateLimitExpiryTimer) {
+        clearTimeout(rateLimitExpiryTimer);
+        rateLimitExpiryTimer = null;
+      }
+      rateLimitUntil = 0;
+      if (els.lookupRateText) els.lookupRateText.textContent = 'Silakan coba lagi.';
+      if (els.lookupRateCount) els.lookupRateCount.textContent = '';
+      if (els.lookupRateSr) els.lookupRateSr.textContent = '';
+      syncControls();
+      return;
+    }
+    if (els.lookupRateCount) els.lookupRateCount.textContent = formatRetry(remaining);
+  };
+
+  const clearRateLimit = () => {
+    if (rateLimitTimer) {
+      clearInterval(rateLimitTimer);
+      rateLimitTimer = null;
+    }
+    if (rateLimitExpiryTimer) {
+      clearTimeout(rateLimitExpiryTimer);
+      rateLimitExpiryTimer = null;
+    }
+    rateLimitUntil = 0;
+    els.lookupRate?.classList.add('hidden');
+    if (els.lookupRateText) els.lookupRateText.textContent = 'Terlalu banyak percobaan. Coba lagi dalam ';
+    if (els.lookupRateCount) els.lookupRateCount.textContent = '';
+    if (els.lookupRateSr) els.lookupRateSr.textContent = 'beberapa saat lagi.';
+    syncControls();
+  };
+
+  const showRateLimit = (seconds) => {
+    const wait = Math.max(1, Math.floor(Number(seconds) || 60));
+    clearError();
+    hideResult();
+    rateLimitUntil = Date.now() + wait * 1000;
+    if (els.lookupRateText) els.lookupRateText.textContent = 'Terlalu banyak percobaan. Coba lagi dalam ';
+    if (els.lookupRateSr) els.lookupRateSr.textContent = 'beberapa saat lagi.';
+    els.lookupRate?.classList.remove('hidden');
+    paintRateLimit();
+    if (rateLimitTimer) clearInterval(rateLimitTimer);
+    if (rateLimitExpiryTimer) clearTimeout(rateLimitExpiryTimer);
+    rateLimitTimer = setInterval(paintRateLimit, 1000);
+    // The interval can fire a few ms before the deadline; this exact timer
+    // makes the button available on time instead of one tick late.
+    rateLimitExpiryTimer = setTimeout(paintRateLimit, wait * 1000 + 50);
+    syncControls();
+  };
+
   return {
     els,
     cacheElements,
@@ -529,6 +612,10 @@ const LookupUI = (() => {
     clearFieldErrors,
     renderResult,
     hideResult,
+    isRateLimited,
+    showRateLimit,
+    clearRateLimit,
+    refreshRateLimit: paintRateLimit,
     currentInvoice,
     setBranding,
     setActionNote,
@@ -544,6 +631,9 @@ const LookupApp = (() => {
   /** Server errors arrive with a stable code; the copy stays ours. */
   const messageFor = (error) => {
     const code = String(error?.code ?? '');
+    if (String(error?.hint ?? '') === 'RATE_LIMITED' || code === 'PT429') {
+      return 'Terlalu banyak percobaan. Coba lagi beberapa saat lagi.';
+    }
     // lookup_order() returns null on a miss; a project that has not re-run the
     // 0.10.0 delta yet still raises this, so keep answering it.
     if (code === 'P0006') return NOT_FOUND;
@@ -552,6 +642,33 @@ const LookupApp = (() => {
       return 'Layanan cek pesanan belum aktif. Hubungi admin lewat WhatsApp dulu ya.';
     }
     return 'Gagal memeriksa pesanan. Periksa koneksi internet lalu coba lagi.';
+  };
+
+  /**
+   * PT429 / RATE_LIMITED carries retry_after_seconds in the detail JSON.
+   * PostgREST exposes it as `details`; raw PostgreSQL/PGlite uses `detail`.
+   * Missing or malformed detail falls back to a minute, never to a retry loop.
+   */
+  const rateLimitFrom = (error) => {
+    const code = String(error?.code ?? '');
+    const hint = String(error?.hint ?? '');
+    if (code !== 'PT429' && hint !== 'RATE_LIMITED') return null;
+
+    let data = {};
+    const raw = error?.details ?? error?.detail;
+    if (typeof raw === 'string') {
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = {};
+      }
+    } else if (raw && typeof raw === 'object') {
+      data = raw;
+    }
+
+    const window = Math.max(1, Number(data.window_seconds) || 900);
+    const seconds = Math.min(Math.max(1, Math.floor(Number(data.retry_after_seconds) || 60)), window);
+    return { seconds, scope: String(data.scope ?? 'unknown') };
   };
 
   const readCode = () => String(LookupUI.els.lookupCode?.value ?? '').trim().toUpperCase();
@@ -588,7 +705,9 @@ const LookupApp = (() => {
   const submit = async (event) => {
     event.preventDefault();
     if (isSubmitting) return;
+    if (LookupUI.isRateLimited()) return;
     LookupUI.clearError();
+    LookupUI.clearRateLimit();
     LookupUI.hideResult();
     if (!validate()) return;
 
@@ -609,7 +728,9 @@ const LookupApp = (() => {
       LookupUI.renderResult(order);
       rememberInUrl(String(order.order_code ?? code));
     } catch (error) {
-      LookupUI.showError(messageFor(error));
+      const limited = rateLimitFrom(error);
+      if (limited) LookupUI.showRateLimit(limited.seconds);
+      else LookupUI.showError(messageFor(error));
     } finally {
       isSubmitting = false;
       LookupUI.setBusy(false);
@@ -685,14 +806,23 @@ const LookupApp = (() => {
     els.lookupWa?.addEventListener('input', () => {
       LookupUI.setFieldError('wa', '');
       LookupUI.clearError();
+      // The server key is the phone; correcting it may be a different key, so
+      // let the buyer try again. The server still enforces its window and IP.
+      LookupUI.clearRateLimit();
     });
 
     els.lookupAgain?.addEventListener('click', () => {
       LookupUI.hideResult();
       LookupUI.clearError();
+      LookupUI.clearRateLimit();
       if (els.lookupCode) els.lookupCode.value = '';
       if (els.lookupWa) els.lookupWa.value = '';
       els.lookupCode?.focus();
+    });
+
+    // A background tab gets its interval throttled; re-paint on return.
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) LookupUI.refreshRateLimit();
     });
   };
 

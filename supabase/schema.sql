@@ -3685,12 +3685,270 @@ revoke all on function public.release_expired_orders()
 grant execute on function public.release_expired_orders() to anon, authenticated;
 
 -- ----------------------------------------------------------------------------
--- lookup_order() — add each fee's receipt to the buyer payload
+-- lookup rate limiting (0.36.0)
 --
---    The signed URL is returned only after the order code and WhatsApp number
---    match. Still no customer_name, shipping_address or customer_wa. An expired
---    link is returned as url = null with expired = true so the page can say so
---    instead of showing a broken link.
+-- Two private tables back a sliding-window limiter for the public lookup:
+-- lookup_rate_config holds the per-deployment hash seed and the tunable
+-- limits; lookup_attempts holds one row per attempt, keyed by a hash of the
+-- normalized phone (and a best-effort hash of the client IP). No raw code,
+-- phone or IP is stored. Clients hold no privilege on either table; only
+-- lookup_order() (SECURITY DEFINER) writes them through the helpers below.
+-- ----------------------------------------------------------------------------
+create table if not exists public.lookup_rate_config (
+  id              smallint primary key default 1
+                  constraint lookup_rate_config_one_row_chk check (id = 1),
+  seed            bigint not null default hashtextextended(gen_random_uuid()::text, 0),
+  phone_limit     int not null default 20
+                  constraint lookup_rate_config_phone_chk check (phone_limit between 1 and 1000),
+  ip_limit        int not null default 100
+                  constraint lookup_rate_config_ip_chk check (ip_limit between 0 and 10000),
+  window_seconds  int not null default 900
+                  constraint lookup_rate_config_window_chk check (window_seconds between 30 and 86400),
+  retention_hours int not null default 24
+                  constraint lookup_rate_config_retention_chk check (retention_hours between 1 and 168),
+  constraint lookup_rate_config_retention_window_chk
+    check (retention_hours * 3600 >= window_seconds)
+);
+
+insert into public.lookup_rate_config (id) values (1)
+on conflict (id) do nothing;
+
+create table if not exists public.lookup_attempts (
+  id           bigint generated always as identity primary key,
+  phone_hash   bigint not null,
+  ip_hash      bigint,
+  attempted_at timestamptz not null default now()
+);
+
+create index if not exists lookup_attempts_phone_idx
+  on public.lookup_attempts (phone_hash, attempted_at desc);
+
+create index if not exists lookup_attempts_ip_idx
+  on public.lookup_attempts (ip_hash, attempted_at desc)
+  where ip_hash is not null;
+
+create index if not exists lookup_attempts_time_idx
+  on public.lookup_attempts (attempted_at);
+
+alter table public.lookup_rate_config enable row level security;
+alter table public.lookup_attempts enable row level security;
+
+revoke all on table public.lookup_rate_config from public, anon, authenticated, service_role;
+revoke all on table public.lookup_attempts from public, anon, authenticated, service_role;
+
+comment on table public.lookup_rate_config is
+  'Private 0.36.0 rate-limit config: hash seed and phone/IP window limits for lookup_order(). No client grants.';
+comment on table public.lookup_attempts is
+  'Private 0.36.0 sliding-window attempts for lookup_order(): hashes only, no raw phone/IP/code. No client grants.';
+
+-- The client IP is best-effort: prefer the proxy-set headers, else the last
+-- x-forwarded-for token. A missing or malformed header yields null (phone-only
+-- enforcement). This is never exposed to the client.
+create or replace function public.lookup_client_ip()
+returns text
+language plpgsql
+stable
+set search_path = ''
+as $fn$
+declare
+  v_raw  text;
+  v_json jsonb;
+  v_ip   text;
+begin
+  v_raw := current_setting('request.headers', true);
+  if v_raw is null or btrim(v_raw) = '' then
+    return null;
+  end if;
+
+  begin
+    v_json := v_raw::jsonb;
+  exception
+    when others then
+      return null;
+  end;
+
+  v_ip := nullif(btrim(coalesce(v_json ->> 'cf-connecting-ip',
+                                v_json ->> 'x-real-ip')), '');
+  if v_ip is null then
+    v_ip := nullif(btrim(split_part(coalesce(v_json ->> 'x-forwarded-for', ''), ',', -1)), '');
+  end if;
+  if v_ip is null or length(v_ip) > 64 then
+    return null;
+  end if;
+  return v_ip;
+end;
+$fn$;
+
+-- The guard serializes per phone (then per IP), prunes that key's expired rows,
+-- checks the sliding window, and inserts the attempt. It raises PT429 (mapped
+-- to HTTP 429 by PostgREST) with a JSON detail carrying retry_after_seconds.
+-- It deliberately checks before the order query: an over-limit caller never
+-- reaches the order table. Returns the phone key so lookup_order() can clear
+-- the phone's window on a successful match.
+create or replace function public.lookup_rate_guard(p_wa text, p_ip text)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_cfg          public.lookup_rate_config;
+  v_phone_key    bigint;
+  v_ip_key       bigint;
+  v_window       interval;
+  v_phone_count  int;
+  v_ip_count     int;
+  v_phone_oldest timestamptz;
+  v_ip_oldest    timestamptz;
+  v_phone_retry  int := 0;
+  v_ip_retry     int := 0;
+  v_retry        int;
+  v_scope        text;
+begin
+  if p_wa is null or btrim(p_wa) = '' then
+    raise exception 'Nomor WhatsApp tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  select * into v_cfg
+    from public.lookup_rate_config
+   where id = 1;
+  if not found then
+    raise exception 'Konfigurasi pembatasan cek pesanan belum tersedia.'
+      using errcode = 'P0001', hint = 'INTERNAL_ERROR';
+  end if;
+
+  v_phone_key := hashtextextended(p_wa, v_cfg.seed);
+  v_ip_key := case
+    when p_ip is null or btrim(p_ip) = '' then null
+    else hashtextextended(btrim(p_ip), v_cfg.seed)
+  end;
+  v_window := make_interval(secs => v_cfg.window_seconds);
+
+  perform pg_advisory_xact_lock(v_phone_key);
+  if v_ip_key is not null then
+    perform pg_advisory_xact_lock(v_ip_key);
+  end if;
+
+  delete from public.lookup_attempts
+   where phone_hash = v_phone_key
+     and attempted_at <= now() - v_window;
+
+  if v_ip_key is not null then
+    delete from public.lookup_attempts
+     where ip_hash = v_ip_key
+       and attempted_at <= now() - v_window;
+  end if;
+
+  select count(*), min(attempted_at)
+    into v_phone_count, v_phone_oldest
+    from public.lookup_attempts
+   where phone_hash = v_phone_key
+     and attempted_at > now() - v_window;
+
+  if v_ip_key is not null then
+    select count(*), min(attempted_at)
+      into v_ip_count, v_ip_oldest
+      from public.lookup_attempts
+     where ip_hash = v_ip_key
+       and attempted_at > now() - v_window;
+  end if;
+
+  if v_phone_count >= v_cfg.phone_limit then
+    v_phone_retry := ceil(extract(epoch from (v_phone_oldest + v_window - now())))::int;
+  end if;
+  if v_ip_key is not null and v_cfg.ip_limit > 0 and v_ip_count >= v_cfg.ip_limit then
+    v_ip_retry := ceil(extract(epoch from (v_ip_oldest + v_window - now())))::int;
+  end if;
+
+  if v_phone_retry > 0 or v_ip_retry > 0 then
+    v_retry := least(greatest(v_phone_retry, v_ip_retry, 1), v_cfg.window_seconds);
+    v_scope := case
+      when v_phone_retry > 0 and v_ip_retry > 0 then 'phone+ip'
+      when v_phone_retry > 0 then 'phone'
+      else 'ip'
+    end;
+
+    raise exception 'Terlalu banyak percobaan. Coba lagi dalam % menit.',
+      greatest(1, ceil(v_retry / 60.0)::int)
+      using errcode = 'PT429',
+            hint = 'RATE_LIMITED',
+            detail = jsonb_build_object(
+              'scope', v_scope,
+              'retry_after_seconds', v_retry,
+              'window_seconds', v_cfg.window_seconds,
+              'limit', case when v_scope = 'ip' then v_cfg.ip_limit else v_cfg.phone_limit end
+            )::text;
+  end if;
+
+  insert into public.lookup_attempts (phone_hash, ip_hash)
+  values (v_phone_key, v_ip_key);
+
+  return v_phone_key;
+end;
+$fn$;
+
+create or replace function public.lookup_rate_reset(p_phone_key bigint)
+returns void
+language sql
+security definer
+set search_path = ''
+as $fn$
+  delete from public.lookup_attempts where phone_hash = p_phone_key;
+$fn$;
+
+create or replace function public.prune_lookup_attempts()
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_retention int;
+  v_deleted   int;
+begin
+  select retention_hours into v_retention
+    from public.lookup_rate_config
+   where id = 1;
+  if v_retention is null then
+    return 0;
+  end if;
+
+  delete from public.lookup_attempts
+   where attempted_at < now() - make_interval(hours => v_retention);
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$fn$;
+
+comment on function public.lookup_client_ip() is
+  'Best-effort client IP from PostgREST request.headers; null when absent/malformed. Internal only.';
+comment on function public.lookup_rate_guard(text, text) is
+  'Sliding-window guard for lookup_order(): hashes the phone/IP, raises PT429/RATE_LIMITED over the limit, returns the phone key. Internal only.';
+comment on function public.lookup_rate_reset(bigint) is
+  'Clears a phone key after a successful lookup. Internal only.';
+comment on function public.prune_lookup_attempts() is
+  'Deletes lookup_attempts older than lookup_rate_config.retention_hours. Run daily.';
+
+revoke all on function public.lookup_client_ip()
+  from public, anon, authenticated, service_role;
+revoke all on function public.lookup_rate_guard(text, text)
+  from public, anon, authenticated, service_role;
+revoke all on function public.lookup_rate_reset(bigint)
+  from public, anon, authenticated, service_role;
+revoke all on function public.prune_lookup_attempts()
+  from public, anon, authenticated, service_role;
+
+-- ----------------------------------------------------------------------------
+-- lookup_order() — rate-limited buyer payload
+--
+--    A sliding-window guard (0.36.0) runs before the order query and raises
+--    PT429 / RATE_LIMITED when the phone (or client IP) is over the limit. A
+--    hit clears the phone's window. The signed URL is returned only after the
+--    order code and WhatsApp number match. Still no customer_name,
+--    shipping_address or customer_wa. An expired link is returned as url =
+--    null with expired = true so the page can say so instead of showing a
+--    broken link.
 -- ----------------------------------------------------------------------------
 create or replace function public.lookup_order(p_code text, p_wa text)
 returns jsonb
@@ -3699,9 +3957,10 @@ security definer
 set search_path = ''
 as $fn$
 declare
-  v_code  text;
-  v_wa    text;
-  v_order public.orders;
+  v_code      text;
+  v_wa        text;
+  v_order     public.orders;
+  v_phone_key bigint;
 begin
   v_code := upper(btrim(coalesce(p_code, '')));
   if length(v_code) < 6 or length(v_code) > 40 then
@@ -3716,6 +3975,10 @@ begin
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
 
+  -- Rate-limit before touching the order table. The guard stores hashes only
+  -- and returns the phone key so a hit can clear this phone's window.
+  v_phone_key := public.lookup_rate_guard(v_wa, public.lookup_client_ip());
+
   select * into v_order
     from public.orders o
    where o.order_code = v_code
@@ -3729,6 +3992,10 @@ begin
   if not found then
     return null;
   end if;
+
+  -- A successful lookup clears the phone's window; IP attempts stay for the
+  -- broader abuse backstop.
+  perform public.lookup_rate_reset(v_phone_key);
 
   return jsonb_build_object(
     'order_code',       v_order.order_code,
