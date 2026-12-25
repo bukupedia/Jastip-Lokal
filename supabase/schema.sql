@@ -3880,10 +3880,13 @@ create policy order_fee_receipts_admin_read
 revoke all on table public.order_fee_receipts from anon, authenticated;
 grant select on table public.order_fee_receipts to authenticated;
 
--- The audit table gains one kind. Existing rows are untouched.
+-- The audit table gains one kind. Existing rows are untouched. NOT VALID keeps
+-- a re-run safe on a project that already has newer kinds (SETTLEMENT,
+-- UNPAID_SHIP, ...): this intermediate set must not re-check history, and the
+-- final constraint below covers every kind.
 alter table public.order_edits drop constraint if exists order_edits_kind_chk;
 alter table public.order_edits add constraint order_edits_kind_chk
-  check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT'));
+  check (kind in ('DETAILS', 'SCHEME', 'ITEMS', 'FEES', 'RECEIPT')) not valid;
 
 -- ----------------------------------------------------------------------------
 

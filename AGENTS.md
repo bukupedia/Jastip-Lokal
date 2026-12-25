@@ -87,8 +87,10 @@ cek.html              # Customer order lookup ("Cek pesanan")
 js/cek.js             # LookupApi / LookupUI / LookupApp
 supabase/migrations/  # per-version deltas for an existing project
 CHANGELOG.md          # Keep a Changelog + SemVer; one entry per phase
-tests/regression.test.mjs  # npm test — the regressions that have actually bitten us
-package.json          # dev-only: jsdom + `npm test`. No build step, nothing ships from it.
+tests/regression.test.mjs  # npm run test:web — browser regressions that have actually bitten us
+tests/db.test.mjs     # npm run test:db — PGlite: schema idempotency, RLS, RPC money/PII invariants
+.github/workflows/test.yml  # CI: `npm ci && npm test` on push to main and on PRs
+package.json          # dev-only: jsdom + @electric-sql/pglite, `npm test`. No build step.
 ```
 
 ### Demo seed and reset (dev-only)
@@ -1376,15 +1378,30 @@ curl -s -X POST "$URL/rest/v1/rpc/apply_order_status" -H "apikey: $ANON" \
 curl -s "$URL/rest/v1/admins?select=user_id" -H "apikey: $ANON"   # permission denied
 ```
 
-Browser-level regressions live in `tests/regression.test.mjs` and run with
-`npm test` (dev-only `jsdom`; `node_modules/` is ignored). Keep it focused: each
-check names a bug that shipped, so a failure is a regression and not a style
-opinion. It loads the real `config.js`, the `admin.js` constants and both HTML
-files — no mocks of our own code, and no Supabase calls.
+Browser-level regressions live in `tests/regression.test.mjs` (`npm run test:web`)
+and run under dev-only `jsdom`; keep them focused: each check names a bug that
+shipped, so a failure is a regression and not a style opinion. They load the
+real `config.js`, the `admin.js` constants and both HTML files — no mocks of our
+own code, and no Supabase calls.
 
-DB-level suites stay scratch, run by hand against a throwaway project: 23/23
-regression, 30/30 expiry, 40/40 `admin_role` (a non-admin sees no orders, cannot
-write, cannot self-promote, and `grant_admin`/`revoke_admin` round-trip).
+Database-level regressions live in `tests/db.test.mjs` (`npm run test:db`). It
+boots PGlite (PostgreSQL in WASM), creates the `anon` / `authenticated` /
+`service_role` roles plus a stub `auth.users` / `auth.uid()`, then applies the
+**real** `supabase/schema.sql` twice and drives the RPCs by switching role and a
+`test.uid` GUC. It covers schema idempotency on a populated database, the RLS
+matrix, server-side pricing and quota deduction, forward-only status moves and
+quota compensation, `Tandai lunas` + the frozen-amount trigger + the unpaid
+Dikirim guard, fees/invoice totals, both receipt types, and `lookup_order()`
+returning no customer PII. `npm test` runs both suites; CI
+(`.github/workflows/test.yml`) runs `npm ci && npm test` on every push to `main`
+and on pull requests.
+
+The DB suite caught a real re-run bug: `schema.sql` replayed the 0.26.0
+`order_edits_kind_chk` (`…, 'FEES', 'RECEIPT'`) with a plain `ADD CONSTRAINT`,
+which failed on a project that already held `SETTLEMENT` / `UNPAID_SHIP` /
+`PURCHASE_RECEIPT` rows. That intermediate constraint is now added `NOT VALID`
+(the final constraint still lists every kind and is validated), so re-running
+`schema.sql` never re-checks history.
 
 ### Bank accounts and limits (0.19.0)
 

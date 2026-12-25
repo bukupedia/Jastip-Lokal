@@ -73,6 +73,24 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Automated database regression suite and CI (dev-only).** `tests/db.test.mjs`
+  boots PGlite (PostgreSQL in WASM), creates the `anon`/`authenticated`/
+  `service_role` roles plus a stub `auth.users`/`auth.uid()`, applies the real
+  `supabase/schema.sql` twice, and drives the RPCs by role-switching and a
+  `test.uid` GUC. It covers schema idempotency on a populated database, the RLS
+  matrix, server-side pricing and quota deduction, forward-only status moves and
+  quota compensation, `Tandai lunas` + the frozen-amount trigger + the unpaid
+  Dikirim guard, fees/invoice totals, both receipt types, and `lookup_order()`
+  returning no customer PII. `npm test` now runs the browser suite
+  (`test:web`) and this one (`test:db`), and `.github/workflows/test.yml` runs
+  `npm ci && npm test` on every push to `main` and on pull requests. Writing it
+  exposed a real bug: re-running `schema.sql` on a project that already held
+  `SETTLEMENT`/`UNPAID_SHIP`/`PURCHASE_RECEIPT` audit rows failed because the
+  intermediate 0.26.0 `order_edits_kind_chk` was re-added with a plain
+  `ADD CONSTRAINT`. That constraint is now added `NOT VALID` (the final
+  constraint still lists every kind and is validated), so a re-run never
+  re-checks history. No frontend or production-SQL behaviour changed otherwise.
+
 - **Comprehensive demo seed and a demo reset (dev-only).** `supabase/seed.sql`
   now builds a full showcase dataset: five trips (active Bali/WITA, upcoming
   Tokyo/JST, closed Kupang/WIT, archived Bandung/WIB, archived Surabaya/WIB),
