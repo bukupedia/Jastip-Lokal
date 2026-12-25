@@ -193,6 +193,9 @@
 
     <div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
       <div class="flex items-center gap-1 overflow-x-auto rounded-2xl bg-slate-100/80 p-1" role="tablist" aria-label="Bagian admin">
+        <button id="tab-ringkasan" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-ringkasan" data-tab="ringkasan">
+          <i class="fa-solid fa-gauge-high mr-1.5" aria-hidden="true"></i> Ringkasan
+        </button>
         <button id="tab-trip" type="button" role="tab" class="tab" aria-selected="true" aria-controls="panel-trip" data-tab="trip">
           <i class="fa-solid fa-route mr-1.5" aria-hidden="true"></i> Trip
         </button>
@@ -224,6 +227,79 @@
       </div>
 
       <main id="admin-main" class="mt-5">
+
+        <!-- ---------------- RINGKASAN ---------------- -->
+        <section id="panel-ringkasan" role="tabpanel" aria-labelledby="tab-ringkasan" class="hidden space-y-5">
+          <div class="card p-5 sm:p-6">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="text-base font-extrabold text-slate-900">Ringkasan</h2>
+                <p class="mt-1 text-sm text-slate-500">Uang, pesanan, pembayaran, dan stok yang perlu ditindak hari ini.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="sr-only" for="dash-scope">Cakupan trip</label>
+                <select id="dash-scope" class="input !w-auto !py-1.5 text-sm">
+                  <option value="ALL">Semua trip</option>
+                  <option value="ACTIVE">Trip aktif</option>
+                </select>
+                <span id="dash-updated" class="text-xs text-slate-500"></span>
+                <button id="dash-refresh" type="button" class="btn-ghost text-xs">
+                  <i class="fa-solid fa-rotate mr-1" aria-hidden="true"></i> Segarkan
+                </button>
+              </div>
+            </div>
+            <p id="dashboard-note" class="mt-3 text-sm text-amber-700"></p>
+          </div>
+
+          <div id="dash-body" class="space-y-4">
+            <div id="dash-kpis" class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div class="card p-4">
+                <p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Menunggu pembayaran</p>
+                <p id="dash-kpi-dp" class="mt-1 text-2xl font-extrabold text-slate-900">—</p>
+                <p id="dash-kpi-dp-amount" class="text-xs text-slate-500">—</p>
+              </div>
+              <div class="card p-4">
+                <p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Sisa tagihan</p>
+                <p id="dash-kpi-due" class="mt-1 text-2xl font-extrabold text-slate-900">—</p>
+                <p id="dash-kpi-due-amount" class="text-xs text-slate-500">—</p>
+              </div>
+              <div class="card p-4">
+                <p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Pembayaran lewat batas</p>
+                <p id="dash-kpi-overdue" class="mt-1 text-2xl font-extrabold text-slate-900">—</p>
+                <p id="dash-kpi-overdue-hint" class="text-xs text-slate-500">—</p>
+              </div>
+              <div class="card p-4">
+                <p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Stok menipis</p>
+                <p id="dash-kpi-stock" class="mt-1 text-2xl font-extrabold text-slate-900">—</p>
+                <p id="dash-kpi-stock-hint" class="text-xs text-slate-500">—</p>
+              </div>
+            </div>
+
+            <div class="grid gap-4 lg:grid-cols-2">
+              <div class="card p-5">
+                <h3 class="text-sm font-bold text-slate-900">Pesanan per status</h3>
+                <ul id="dash-status-list" class="mt-3 space-y-2 text-sm"></ul>
+              </div>
+              <div class="card p-5">
+                <h3 class="text-sm font-bold text-slate-900">Pembayaran lewat batas</h3>
+                <p id="dash-aging-hint" class="mt-1 text-xs text-slate-500"></p>
+                <ul id="dash-aging-list" class="mt-3 space-y-2 text-sm"></ul>
+                <p id="dash-aging-empty" class="mt-3 hidden text-sm text-slate-500">Tidak ada pembayaran yang lewat batas.</p>
+              </div>
+              <div class="card p-5">
+                <h3 class="text-sm font-bold text-slate-900">Stok katalog aktif</h3>
+                <p class="mt-1 text-xs text-slate-500">Hanya produk yang belum diarsipkan.</p>
+                <ul id="dash-stock-list" class="mt-3 space-y-2 text-sm"></ul>
+                <p id="dash-stock-empty" class="mt-3 hidden text-sm text-slate-500">Semua produk masih punya stok.</p>
+              </div>
+              <div class="card p-5">
+                <h3 class="text-sm font-bold text-slate-900">Aktivitas terakhir</h3>
+                <ul id="dash-events-list" class="mt-3 space-y-2 text-sm"></ul>
+                <p id="dash-events-empty" class="mt-3 hidden text-sm text-slate-500">Belum ada aktivitas.</p>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <!-- ---------------- TRIP ---------------- -->
         <section id="panel-trip" role="tabpanel" aria-labelledby="tab-trip">
@@ -1242,6 +1318,45 @@
 
   <template id="tpl-branding-note">
     Kolom <code>branding</code> belum ada di database. Jalankan <code>supabase/migrations/0.30.0-branding-theme.sql</code>.
+  </template>
+
+  <template id="tpl-dashboard-note">
+    Ringkasan belum aktif. Jalankan <code>supabase/migrations/0.35.0-admin-dashboard.sql</code>
+    (atau <code>supabase/schema.sql</code>), lalu muat ulang panel.
+  </template>
+
+  <template id="tpl-dash-status-row">
+    <li class="flex items-center justify-between gap-2">
+      <span class="dash-status-label text-slate-600"></span>
+      <span class="dash-status-count badge bg-slate-100 text-slate-600"></span>
+    </li>
+  </template>
+
+  <template id="tpl-dash-aging-row">
+    <li class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="dash-aging-code font-mono text-xs font-semibold text-slate-900"></span>
+        <span class="dash-aging-age text-xs font-semibold text-amber-700"></span>
+      </div>
+      <p class="dash-aging-detail mt-0.5 text-xs text-slate-500"></p>
+    </li>
+  </template>
+
+  <template id="tpl-dash-stock-row">
+    <li class="flex items-center justify-between gap-2">
+      <span class="dash-stock-name text-slate-700"></span>
+      <span class="dash-stock-count text-xs font-semibold"></span>
+    </li>
+  </template>
+
+  <template id="tpl-dash-event-row">
+    <li class="flex items-start justify-between gap-2">
+      <div class="min-w-0">
+        <p class="dash-event-code font-mono text-xs font-semibold text-slate-900"></p>
+        <p class="dash-event-change text-xs text-slate-500"></p>
+      </div>
+      <span class="dash-event-time shrink-0 text-[11px] text-slate-400"></span>
+    </li>
   </template>
 
   <!-- ===================== DIALOGS ===================== -->

@@ -7,7 +7,8 @@
  * The storefront and the admin panel ship as plain files, so the suite loads the
  * real ones: config.js and the admin.js constants run in a VM context (they are
  * global scripts, not modules), and the two HTML files are parsed with jsdom.
- * Nothing here touches Supabase — DB-level suites stay scratch, run by hand.
+ * Nothing here touches Supabase. The database suite (`tests/db.test.mjs`) runs
+ * the real schema in PGlite; `npm test` runs both.
  */
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -3968,6 +3969,159 @@ check('the reset SQL clears app data but not accounts', () => {
   assert.ok(at('trip_settings') < at('couriers'), 'trip_settings goes before couriers');
   assert.match(resetSql, /update public\.bank_accounts set selected_rank = null/,
     'bank ranks are cleared before the delete');
+});
+
+/* ==========================================================================
+ * Admin Ringkasan dashboard (0.35.0)
+ * ==========================================================================*/
+
+check('Ringkasan is the first admin tab, with an empty note and the migration template', () => {
+  const adminDoc = new JSDOM(adminHtml).window.document;
+  const firstTab = adminDoc.querySelector('[role="tab"][data-tab]');
+  assert.equal(firstTab?.dataset.tab, 'ringkasan', 'Ringkasan is the first tab');
+  assert.equal(firstTab.getAttribute('aria-controls'), 'panel-ringkasan');
+  assert.ok(adminDoc.getElementById('panel-ringkasan'), 'the Ringkasan panel exists');
+  assert.ok(adminDoc.getElementById('dash-body') && adminDoc.getElementById('dash-kpis'));
+  assert.match(adminHtml, /<p id="dashboard-note"[^>]*><\/p>/, 'no warning in the static markup');
+  assert.match(adminHtml, /<template id="tpl-dashboard-note">/);
+  assert.match(adminHtml, /0\.35\.0-admin-dashboard\.sql/);
+  assert.match(adminHtml, /Menunggu pembayaran/, 'the bucket also holds FULL orders');
+  assert.match(adminHtml, /Pembayaran lewat batas/);
+  assert.match(adminSrc, /dashboardSupported === false \? 'pesanan' : 'ringkasan'/,
+    'a pre-0.35 project lands on Pesanan');
+  assert.match(adminSrc, /rpc\('admin_dashboard', \{ p_trip_id: tripId \|\| null \}\)/);
+  assert.match(adminSrc, /const fetchDashboard[\s\S]{0,500}PGRST202[\s\S]{0,120}42883/,
+    'a missing RPC maps to supported:false, not an error');
+});
+
+check('admin_dashboard is read-only, admin-only and identical in schema.sql and the migration', () => {
+  const dashboardFn = sqlBlock(sql, 'create or replace function public.admin_dashboard');
+  assert.ok(dashboardFn, 'missing public.admin_dashboard() in schema.sql');
+  assert.match(dashboardFn, /language plpgsql\s+stable\s+security definer\s+set search_path = ''/,
+    'a read-only definer aggregate');
+  assert.match(dashboardFn, /perform public\.assert_admin\(\)/, 'admins only');
+  assert.doesNotMatch(dashboardFn, /\b(insert|update|delete)\b/i, 'the dashboard never writes');
+  assert.match(dashboardFn, /awaiting_dp_amount[\s\S]*balance_due_amount/, 'the two money buckets are separate');
+  assert.match(dashboardFn, /'overdue_count'[\s\S]*'overdue'/, 'DP aging is reported');
+  assert.match(dashboardFn, /'out_of_stock'[\s\S]*'low_stock'/, 'stock is reported');
+
+  const migration = read('supabase/migrations/0.35.0-admin-dashboard.sql');
+  assert.equal(
+    sqlBlock(migration, 'create or replace function public.admin_dashboard'),
+    dashboardFn,
+    'the migration drifted from schema.sql',
+  );
+  assert.match(migration, /revoke all on function public\.admin_dashboard\(uuid\)\s+from public, anon, authenticated, service_role;/);
+  assert.match(migration, /grant execute on function public\.admin_dashboard\(uuid\) to authenticated;/);
+});
+
+check('the Ringkasan renderer paints KPIs, all seven statuses and every recovery state', () => {
+  const dom = new JSDOM(adminHtml);
+  const document = dom.window.document;
+  const uiBody = blockAt(adminSrc, 'const AdminUI = (() => {');
+  assert.ok(uiBody, 'AdminUI is where the tests expect it');
+  const ctx = vm.createContext({
+    console,
+    document,
+    window: dom.window,
+    AdminApi: { supportsTripScaling: () => true, tripScalingMissing: () => false },
+    AdminStore: { get: () => ({}) },
+  });
+  vm.runInContext(
+    `${configSrc}\nconst ORDER_STATUS_ORDER = Object.freeze([...ORDER_STATUS_FLOW, 'CANCELLED']);\n${uiBody})();\nglobalThis.__ui = AdminUI;`,
+    ctx,
+  );
+  const ui = ctx.__ui;
+  ui.cacheElements();
+
+  const data = {
+    generated_at: '2026-12-25T10:00:00Z',
+    timezone: 'Asia/Makassar',
+    expiry_minutes: 120,
+    money: {
+      awaiting_dp_count: 3,
+      awaiting_dp_amount: 150000,
+      balance_due_count: 2,
+      balance_due_amount: 90000,
+      outstanding_total: 240000,
+    },
+    status_counts: {
+      PENDING_DP: 3, DP_PAID: 2, PURCHASED: 1, DISIAPKAN: 0,
+      SHIPPED: 0, COMPLETED: 4, CANCELLED: 1,
+    },
+    dp_aging: {
+      overdue_count: 1,
+      overdue_amount: 50000,
+      oldest_at: '2026-12-25T05:00:00Z',
+      overdue: [{
+        order_code: 'JL261225-AAAAAA',
+        created_at: '2026-12-25T05:00:00Z',
+        age_minutes: 300,
+        dp_amount: 50000,
+      }],
+    },
+    stock: {
+      threshold: 3,
+      out_of_stock_count: 1,
+      low_stock_count: 1,
+      out_of_stock: [{ id: 'p1', name: 'Keripik', category: 'Kuliner', quota_available: 0, quota_per_trip: 50 }],
+      low_stock: [{ id: 'p2', name: 'Brownies', category: 'Kuliner', quota_available: 2, quota_per_trip: 30 }],
+    },
+    recent_events: [{
+      order_code: 'JL261225-BBBBBB',
+      trip_city: 'Bali',
+      from_status: null,
+      to_status: 'PENDING_DP',
+      actor: null,
+      created_at: '2026-12-25T09:00:00Z',
+    }],
+  };
+
+  ui.renderDashboard(data, { supported: true, scope: 'ALL' });
+  assert.equal(document.getElementById('dash-kpi-dp').textContent, '3');
+  assert.match(document.getElementById('dash-kpi-dp-amount').textContent, /Rp/);
+  assert.equal(document.getElementById('dash-kpi-due').textContent, '2');
+  assert.equal(document.getElementById('dash-kpi-overdue').textContent, '1');
+  assert.equal(document.getElementById('dash-kpi-stock').textContent, '2');
+  assert.match(document.getElementById('dash-updated').textContent, /Diperbarui/);
+  assert.equal(document.querySelectorAll('#dash-status-list li').length, 7);
+  assert.match(document.getElementById('dash-status-list').textContent, /Menunggu DP/);
+  assert.equal(document.querySelectorAll('#dash-aging-list li').length, 1);
+  assert.match(document.getElementById('dash-aging-list').textContent, /JL261225-AAAAAA/);
+  assert.match(document.getElementById('dash-aging-list').textContent, /5 jam/);
+  assert.match(document.getElementById('dash-aging-list').textContent, /Nilai/);
+  assert.equal(document.getElementById('dash-aging-empty').classList.contains('hidden'), true);
+  assert.match(document.getElementById('dash-stock-list').textContent, /Keripik/);
+  assert.match(document.getElementById('dash-stock-list').textContent, /Habis/);
+  assert.match(document.getElementById('dash-stock-list').textContent, /sisa 2\/30/);
+  assert.match(document.getElementById('dash-events-list').textContent, /Baru → Menunggu DP/);
+  assert.match(document.getElementById('dash-events-list').textContent, /Sistem/);
+  assert.equal(document.getElementById('dash-events-empty').classList.contains('hidden'), true);
+  assert.equal(document.getElementById('dash-body').classList.contains('hidden'), false);
+  assert.equal(document.getElementById('dashboard-note').textContent, '');
+  assert.equal(document.getElementById('dash-scope').value, 'ALL');
+
+  ui.renderDashboard(null, { supported: false, scope: 'ACTIVE' });
+  assert.match(document.getElementById('dashboard-note').textContent, /0\.35\.0-admin-dashboard\.sql/);
+  assert.equal(document.getElementById('dash-body').classList.contains('hidden'), true);
+  assert.equal(document.getElementById('dash-updated').textContent, '');
+  assert.equal(document.getElementById('dash-scope').value, 'ACTIVE');
+
+  ui.renderDashboard({
+    ...data,
+    dp_aging: { overdue_count: 0, overdue_amount: 0, oldest_at: null, overdue: [] },
+    stock: {
+      ...data.stock,
+      out_of_stock_count: 0,
+      low_stock_count: 0,
+      out_of_stock: [],
+      low_stock: [],
+    },
+    recent_events: [],
+  }, { supported: true, scope: 'ALL' });
+  assert.equal(document.getElementById('dash-aging-empty').classList.contains('hidden'), false);
+  assert.equal(document.getElementById('dash-stock-empty').classList.contains('hidden'), false);
+  assert.equal(document.getElementById('dash-events-empty').classList.contains('hidden'), false);
 });
 
 /* ==========================================================================

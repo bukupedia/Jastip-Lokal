@@ -73,6 +73,18 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Admin "Ringkasan" dashboard (0.35.0).** `public.admin_dashboard(p_trip_id)`
+  is a read-only, admin-only aggregate for a new first tab: awaiting payment
+  (count + Rp), balance due (count + Rp) with `outstanding_total`, all seven
+  status counts, payment aging past `pending_dp_expiry_minutes` (both DP and
+  FULL `PENDING_DP`), live-catalogue out-of-stock/low-stock (threshold 3) and
+  the latest 8 order events.
+  `p_trip_id` scopes orders/events to one trip; stock is always the active
+  catalogue. Money is split so a `PENDING_DP` order is not counted twice. The
+  tab probes the RPC, shows `tpl-dashboard-note` and lands on Pesanan on a
+  pre-0.35 project, and refreshes via its own button/scope/stale rule. Apply
+  `supabase/migrations/0.35.0-admin-dashboard.sql`; frontend-first is safe.
+
 - **Automated database regression suite and CI (dev-only).** `tests/db.test.mjs`
   boots PGlite (PostgreSQL in WASM), creates the `anon`/`authenticated`/
   `service_role` roles plus a stub `auth.users`/`auth.uid()`, applies the real

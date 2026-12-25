@@ -194,6 +194,26 @@ const AdminApi = (() => {
   };
 
   /**
+   * The Ringkasan aggregate. A missing function is a pre-0.35 database, not an
+   * error: the tab shows its migration note and the rest of the panel stays
+   * usable. Any other failure propagates so the caller can tell a blip from a
+   * schema miss.
+   */
+  const fetchDashboard = async ({ tripId = null } = {}) => {
+    const client = getClient();
+    try {
+      const { data, error } = await client.rpc('admin_dashboard', { p_trip_id: tripId || null });
+      if (error) throw error;
+      return { supported: true, data: data ?? null };
+    } catch (error) {
+      if (error?.code === 'PGRST202' || error?.code === '42883') {
+        return { supported: false, data: null };
+      }
+      throw error;
+    }
+  };
+
+  /**
    * Reads the settings singleton. One unknown column name rejects the whole
    * select, so this walks back to the oldest list instead of blanking the tab.
    */
@@ -1284,6 +1304,7 @@ const AdminApi = (() => {
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier, supportsBranding,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
+    fetchDashboard,
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
     supportsFeeReceipts, uploadFeeReceipt, setOrderFeeReceipt, clearOrderFeeReceipt,
     removeFeeReceiptObject, signFeeReceipt,
@@ -1341,6 +1362,13 @@ const AdminStore = (() => {
     bankAccounts: [],
     editingBankId: null,
     editingId: null,
+    // Ringkasan (0.35.0). `dashboardSupported` is tri-state: null until the
+    // first read answers, so a network blip never claims the RPC is missing.
+    dashboard: null,
+    dashboardSupported: null,
+    dashboardScope: 'ALL',   // 'ALL' | 'ACTIVE'
+    dashboardLoadedAt: 0,
+    dashboardRevision: 0,    // ordersRevision when the current snapshot was read
     loaded: false,
   };
 
@@ -1405,6 +1433,7 @@ const AdminUI = (() => {
   let editingKey = '';
   let lastFocused = null;
   let lastOrdersRender = null;
+  let lastDashboardRender = null;
   // The combobox list is a view over the native select's options, so local
   // filtering never mutates the value holder.
   let tripFilterSource = [];
@@ -1422,6 +1451,14 @@ const AdminUI = (() => {
       'login-form', 'login-email', 'login-password', 'login-toggle-password',
       'login-error', 'login-error-text', 'login-submit', 'login-submit-spinner', 'login-submit-label',
       'admin-app', 'admin-email', 'logout-button', 'orders-count', 'admin-main',
+      'panel-ringkasan', 'dash-scope', 'dash-updated', 'dash-refresh', 'dashboard-note',
+      'dash-body', 'dash-kpis', 'dash-kpi-dp', 'dash-kpi-dp-amount', 'dash-kpi-due',
+      'dash-kpi-due-amount', 'dash-kpi-overdue', 'dash-kpi-overdue-hint',
+      'dash-kpi-stock', 'dash-kpi-stock-hint', 'dash-status-list', 'dash-aging-hint',
+      'dash-aging-list', 'dash-aging-empty', 'dash-stock-list', 'dash-stock-empty',
+      'dash-events-list', 'dash-events-empty',
+      'tpl-dashboard-note', 'tpl-dash-status-row', 'tpl-dash-aging-row',
+      'tpl-dash-stock-row', 'tpl-dash-event-row',
       'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close', 'trip-close-hint',
       'trip-arrival', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
@@ -1518,6 +1555,7 @@ const AdminUI = (() => {
     els.tplOrderRow = document.getElementById('tpl-order-row');
     els.tabs = Array.from(document.querySelectorAll('[data-tab]'));
     els.panels = {
+      ringkasan: els.panelRingkasan,
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
       pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
       bank: els.panelBank, setting: els.panelSetting, tampilan: els.panelTampilan,
@@ -2855,6 +2893,160 @@ const AdminUI = (() => {
     setMigrationNote(els.tripSchemeNote, els.tplTripSchemeNote, !available);
   };
 
+  /* -------------------------------------------------------------- ringkasan */
+  const DASH_STATUS_STYLES = {
+    PENDING_DP: 'bg-amber-50 text-amber-700',
+    DP_PAID: 'bg-sky-50 text-sky-700',
+    PURCHASED: 'bg-indigo-50 text-indigo-700',
+    DISIAPKAN: 'bg-violet-50 text-violet-700',
+    SHIPPED: 'bg-blue-50 text-blue-700',
+    COMPLETED: 'bg-emerald-50 text-emerald-700',
+    CANCELLED: 'bg-rose-50 text-rose-700',
+  };
+
+  const putText = (element, value) => {
+    if (element) element.textContent = value == null ? '' : String(value);
+  };
+
+  const cloneDashRow = (template) => template?.content?.firstElementChild?.cloneNode(true) ?? null;
+
+  const clearDashboard = () => {
+    lastDashboardRender = null;
+    putText(els.dashboardNote, '');
+    els.dashBody?.classList.remove('hidden');
+    [els.dashKpiDp, els.dashKpiDpAmount, els.dashKpiDue, els.dashKpiDueAmount,
+      els.dashKpiOverdue, els.dashKpiOverdueHint, els.dashKpiStock, els.dashKpiStockHint]
+      .forEach((element) => putText(element, '—'));
+    putText(els.dashUpdated, '');
+    putText(els.dashAgingHint, '');
+    if (els.dashScope) els.dashScope.value = 'ALL';
+    els.dashStatusList?.replaceChildren();
+    els.dashAgingList?.replaceChildren();
+    els.dashStockList?.replaceChildren();
+    els.dashEventsList?.replaceChildren();
+    els.dashAgingEmpty?.classList.add('hidden');
+    els.dashStockEmpty?.classList.add('hidden');
+    els.dashEventsEmpty?.classList.add('hidden');
+  };
+
+  const renderDashboard = (data, meta = {}) => {
+    const supported = meta.supported !== false;
+    const scope = meta.scope === 'ACTIVE' ? 'ACTIVE' : 'ALL';
+    if (lastDashboardRender
+        && lastDashboardRender.data === data
+        && lastDashboardRender.supported === supported
+        && lastDashboardRender.scope === scope) {
+      return;
+    }
+    lastDashboardRender = { data, supported, scope };
+
+    setMigrationNote(els.dashboardNote, els.tplDashboardNote, !supported);
+    els.dashBody?.classList.toggle('hidden', !supported);
+    if (els.dashScope) els.dashScope.value = scope;
+    if (!supported) {
+      putText(els.dashUpdated, '');
+      return;
+    }
+    if (!data) return;
+
+    const money = data.money ?? {};
+    const aging = data.dp_aging ?? {};
+    const stock = data.stock ?? {};
+    const expiry = Number(data.expiry_minutes) || 0;
+
+    putText(els.dashKpiDp, money.awaiting_dp_count ?? 0);
+    putText(els.dashKpiDpAmount, `${formatRupiah(money.awaiting_dp_amount ?? 0)} belum masuk`);
+    putText(els.dashKpiDue, money.balance_due_count ?? 0);
+    putText(els.dashKpiDueAmount, `${formatRupiah(money.balance_due_amount ?? 0)} tersisa`);
+    putText(els.dashKpiOverdue, aging.overdue_count ?? 0);
+    putText(
+      els.dashKpiOverdueHint,
+      expiry > 0 ? `Batas ${formatDurationId(expiry)}` : 'Pengecekan otomatis dimatikan',
+    );
+    const outCount = Number(stock.out_of_stock_count) || 0;
+    const lowCount = Number(stock.low_stock_count) || 0;
+    putText(els.dashKpiStock, outCount + lowCount);
+    putText(els.dashKpiStockHint, `${outCount} habis · ${lowCount} menipis`);
+    putText(els.dashUpdated, data.generated_at ? `Diperbarui ${formatDateTimeId(data.generated_at)}` : '');
+
+    if (els.dashStatusList) {
+      els.dashStatusList.replaceChildren();
+      ORDER_STATUS_ORDER.forEach((status) => {
+        const node = cloneDashRow(els.tplDashStatusRow);
+        if (!node) return;
+        putText(node.querySelector('.dash-status-label'), ORDER_STATUS_LABELS[status] ?? status);
+        const count = node.querySelector('.dash-status-count');
+        if (count) {
+          putText(count, data.status_counts?.[status] ?? 0);
+          count.className = `dash-status-count badge ${DASH_STATUS_STYLES[status] ?? 'bg-slate-100 text-slate-600'}`;
+        }
+        els.dashStatusList.append(node);
+      });
+    }
+
+    const overdue = Array.isArray(aging.overdue) ? aging.overdue : [];
+    putText(
+      els.dashAgingHint,
+      expiry > 0
+        ? `Lewat ${formatDurationId(expiry)} sejak dibuat.`
+        : 'Batas DP otomatis dimatikan (pending_dp_expiry_minutes = 0).',
+    );
+    if (els.dashAgingList) {
+      els.dashAgingList.replaceChildren();
+      overdue.forEach((row) => {
+        const node = cloneDashRow(els.tplDashAgingRow);
+        if (!node) return;
+        putText(node.querySelector('.dash-aging-code'), row.order_code);
+        putText(node.querySelector('.dash-aging-age'), formatDurationId(row.age_minutes));
+        putText(
+          node.querySelector('.dash-aging-detail'),
+          `Nilai ${formatRupiah(row.dp_amount ?? 0)} · dibuat ${formatDateTimeId(row.created_at, { withTime: false })}`,
+        );
+        els.dashAgingList.append(node);
+      });
+    }
+    els.dashAgingEmpty?.classList.toggle('hidden', overdue.length > 0);
+
+    const out = Array.isArray(stock.out_of_stock) ? stock.out_of_stock : [];
+    const low = Array.isArray(stock.low_stock) ? stock.low_stock : [];
+    if (els.dashStockList) {
+      els.dashStockList.replaceChildren();
+      [
+        ...out.map((product) => ({ product, kind: 'out' })),
+        ...low.map((product) => ({ product, kind: 'low' })),
+      ].forEach(({ product, kind }) => {
+        const node = cloneDashRow(els.tplDashStockRow);
+        if (!node) return;
+        putText(node.querySelector('.dash-stock-name'), `${product.name} · ${product.category}`);
+        const count = node.querySelector('.dash-stock-count');
+        if (count) {
+          putText(count, kind === 'out' ? 'Habis' : `sisa ${product.quota_available}/${product.quota_per_trip}`);
+          count.className = `dash-stock-count text-xs font-semibold ${kind === 'out' ? 'text-rose-600' : 'text-amber-600'}`;
+        }
+        els.dashStockList.append(node);
+      });
+    }
+    els.dashStockEmpty?.classList.toggle('hidden', out.length + low.length > 0);
+
+    const events = Array.isArray(data.recent_events) ? data.recent_events : [];
+    if (els.dashEventsList) {
+      els.dashEventsList.replaceChildren();
+      events.forEach((event) => {
+        const node = cloneDashRow(els.tplDashEventRow);
+        if (!node) return;
+        putText(node.querySelector('.dash-event-code'), event.order_code);
+        const from = event.from_status
+          ? (ORDER_STATUS_LABELS[event.from_status] ?? event.from_status)
+          : 'Baru';
+        const to = ORDER_STATUS_LABELS[event.to_status] ?? event.to_status;
+        putText(node.querySelector('.dash-event-change'), `${from} → ${to} · ${event.actor ? 'Admin' : 'Sistem'}`);
+        putText(node.querySelector('.dash-event-time'), formatDateTimeId(event.created_at));
+        els.dashEventsList.append(node);
+      });
+    }
+    els.dashEventsEmpty?.classList.toggle('hidden', events.length > 0);
+  };
+
   /**
    * @param {object[]} orders rows on this page
    * @param {object[]} products
@@ -3061,6 +3253,7 @@ const AdminUI = (() => {
     }
     showProductError('');
     showOrdersError('');
+    clearDashboard();
     selectTab('trip');
   };
 
@@ -4608,6 +4801,7 @@ const AdminUI = (() => {
     setProductsView,
     renderStartTripArchiveCount,
     renderTripsList,
+    renderDashboard,
     renderOrders,
     buildContactLink,
     renderTemplates,
@@ -4718,6 +4912,7 @@ const AdminApp = (() => {
   let authSubscription = null;
   let ordersReloadQueued = false;
   let ordersRevision = 0;
+  let dashboardRequestId = 0;
   const trackingRequest = { orderId: '', control: null };
   const settleRequest = { orderId: '' };
   const orderEditRequest = { orderId: '' };
@@ -4746,6 +4941,10 @@ const AdminApp = (() => {
   const render = (state) => {
     if (!state.session) return; // signed out: nothing to paint
     AdminUI.setSessionEmail(state.session.user?.email);
+    AdminUI.renderDashboard(state.dashboard, {
+      supported: state.dashboardSupported,
+      scope: state.dashboardScope,
+    });
     AdminUI.renderProducts(state.products, {
       view: state.productsView,
       trips: state.productTrips,
@@ -4857,6 +5056,31 @@ const AdminApp = (() => {
   };
 
   /* ------------------------------------------------------------------ data */
+  const loadDashboard = async ({ silent = false } = {}) => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    const requestId = ++dashboardRequestId;
+    const readRevision = ordersRevision;
+    const scope = AdminStore.get().dashboardScope;
+    const activeTripId = AdminStore.get().dashboard?.active_trip?.id
+      ?? (AdminStore.get().trips ?? []).find((item) => item.is_active)?.id
+      ?? null;
+    const tripId = scope === 'ACTIVE' ? activeTripId : null;
+    try {
+      const result = await AdminApi.fetchDashboard({ tripId });
+      if (!session || AdminStore.get().session !== session || requestId !== dashboardRequestId) return;
+      AdminStore.set({
+        dashboard: result.supported === false ? null : result.data,
+        dashboardSupported: result.supported !== false,
+        dashboardLoadedAt: Date.now(),
+        dashboardRevision: readRevision,
+      });
+    } catch (error) {
+      console.error('[Admin] dashboard read failed', error);
+      if (!silent) AdminUI.showToast('Ringkasan gagal dimuat. Coba lagi.', 'error');
+    }
+  };
+
   const loadAll = async () => {
     const loadedQueryKey = orderQueryKey(AdminStore.get().ordersQuery);
     const session = AdminStore.get().session;
@@ -4868,9 +5092,22 @@ const AdminApp = (() => {
     const productOffset = (productPage - 1) * AdminApi.PRODUCT_PAGE_SIZE;
     const tripOffset = (Math.max(1, tripsQuery.page) - 1) * AdminApi.TRIP_PAGE_SIZE;
 
+    // Ringkasan follows the scope the tab is showing. On the first load the
+    // active trip id is not known yet, so 'ACTIVE' falls back to all trips
+    // until a dashboard answer carries active_trip.
+    const dashboardScope = AdminStore.get().dashboardScope;
+    const dashboardActiveTripId = AdminStore.get().dashboard?.active_trip?.id
+      ?? (AdminStore.get().trips ?? []).find((item) => item.is_active)?.id
+      ?? null;
+    const dashboardTripId = dashboardScope === 'ACTIVE' ? dashboardActiveTripId : null;
+    // A later refresh (or another full load) supersedes this snapshot; capture
+    // both the request and the order revision it was read against.
+    const dashboardRequest = ++dashboardRequestId;
+    const dashboardReadRevision = ordersRevision;
+
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
-    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult] = await Promise.allSettled([
+    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult, dashboardResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts({ ...productsQuery, archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
@@ -4879,6 +5116,7 @@ const AdminApp = (() => {
       AdminApi.fetchTrips({ search: tripsQuery.search, limit: AdminApi.TRIP_PAGE_SIZE, offset: tripOffset, includeArchived: tripsQuery.includeArchived }),
       AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true }),
       AdminApi.fetchBankAccounts(),
+      AdminApi.fetchDashboard({ tripId: dashboardTripId }),
     ]);
     // Signed out (or replaced by another session) while the reads were running:
     // never paint the old admin's data into the next view.
@@ -4918,6 +5156,18 @@ const AdminApp = (() => {
       ? counts.archived
       : products.rows.filter((product) => product.archived_at).length;
 
+    // A rejected dashboard read is a blip, not a missing function: leave the
+    // tri-state alone so the migration note cannot appear because of it.
+    const dashboardOutcome = dashboardResult.status === 'fulfilled' ? dashboardResult.value : null;
+    const dashboardState = dashboardOutcome && dashboardRequest === dashboardRequestId
+      ? {
+        dashboard: dashboardOutcome.supported === false ? null : dashboardOutcome.data,
+        dashboardSupported: dashboardOutcome.supported !== false,
+        dashboardLoadedAt: Date.now(),
+        dashboardRevision: dashboardReadRevision,
+      }
+      : {};
+
     const productTrips = products.rows.length
       ? await AdminApi.fetchTripsByIds(products.rows.map((product) => product.trip_id)).catch(() => [])
       : [];
@@ -4948,9 +5198,20 @@ const AdminApp = (() => {
       productsArchivedTotal: archivedTotal,
       ...productState,
       ...orderState,
+      ...dashboardState,
       bankAccounts,
       loaded: true,
     });
+
+    // Starting a trip replaces the active id in the same load, but the dashboard
+    // call above had to use the id known before the read. Rescope once with the
+    // fresh id so "Trip aktif" does not show the previous trip for one refresh.
+    const activeDashboardId = dashboardState.dashboard?.active_trip?.id ?? null;
+    if (AdminStore.get().dashboardScope === 'ACTIVE'
+        && activeDashboardId
+        && activeDashboardId !== dashboardTripId) {
+      loadDashboard();
+    }
 
     if (trip) {
       AdminUI.fillTripForm(trip);
@@ -5512,6 +5773,8 @@ const AdminApp = (() => {
     AdminStore.set({ session });
     AdminUI.showPhase('app');
     await loadAll();
+    // A pre-0.35 project has no admin_dashboard(); land on a tab that works.
+    AdminUI.selectTab(AdminStore.get().dashboardSupported === false ? 'pesanan' : 'ringkasan');
   };
 
   const handleLogin = async (event) => {
@@ -5568,6 +5831,7 @@ const AdminApp = (() => {
     AdminUI.closeOrderItemsDialog();
     ordersReloadQueued = false;
     ordersRevision = 0;
+    dashboardRequestId += 1;
     AdminStore.reset();
     AdminUI.clearSensitive();
     AdminUI.showLoginError('');
@@ -5634,6 +5898,7 @@ const AdminApp = (() => {
           AdminUI.closeOrderItemsDialog();
           ordersReloadQueued = false;
           ordersRevision = 0;
+          dashboardRequestId += 1;
           AdminStore.reset();
           AdminUI.clearSensitive();
           AdminUI.showPhase('auth');
@@ -7527,8 +7792,21 @@ const AdminApp = (() => {
 
     els.logoutButton?.addEventListener('click', handleLogout);
 
+    els.dashRefresh?.addEventListener('click', () => loadDashboard());
+    els.dashScope?.addEventListener('change', () => {
+      AdminStore.set({ dashboardScope: els.dashScope.value === 'ACTIVE' ? 'ACTIVE' : 'ALL' });
+      loadDashboard();
+    });
+
     els.tabs.forEach((tab) => {
-      tab.addEventListener('click', () => AdminUI.selectTab(tab.dataset.tab));
+      tab.addEventListener('click', () => {
+        AdminUI.selectTab(tab.dataset.tab);
+        if (tab.dataset.tab === 'ringkasan') {
+          const stale = Date.now() - Number(AdminStore.get().dashboardLoadedAt || 0) > 30_000
+            || AdminStore.get().dashboardRevision !== ordersRevision;
+          if (stale) loadDashboard();
+        }
+      });
     });
 
     els.tripForm?.addEventListener('submit', handleTripSubmit);

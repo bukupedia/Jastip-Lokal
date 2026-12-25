@@ -15,6 +15,11 @@ import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 
 const schema = readFileSync(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
+const dashboardMigration = readFileSync(
+  new URL('../supabase/migrations/0.35.0-admin-dashboard.sql', import.meta.url),
+  'utf8',
+);
+const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
 const iso = (offsetMs) => new Date(Date.now() + offsetMs).toISOString();
@@ -185,6 +190,13 @@ async function adminPurchase(orderId, path, mime, size, url, expires) {
 async function lookup(code, wa = WA) {
   const r = await callAs('anon', null, 'select public.lookup_order($1::text,$2::text) as d', [code, wa]);
   return r.rows[0].d == null ? null : asObj(r.rows[0].d);
+}
+async function adminDashboard(tripId = null) {
+  const r = await callAs('authenticated', ADMIN_ID, 'select public.admin_dashboard($1::uuid) as d', [tripId]);
+  return asObj(r.rows[0].d);
+}
+async function adminDashboardErr(role, uid, tripId = null) {
+  return errorFrom(role, uid, 'select public.admin_dashboard($1::uuid)', [tripId]);
 }
 
 /* ========================================================================== */
@@ -536,6 +548,139 @@ await test('re-running schema.sql keeps the data it created', async () => {
   const receipts = (await pg('select count(*)::int c from public.order_purchase_receipts where order_id = $1', [O_SETTLE.order_id])).rows[0].c;
   assert.equal(receipts, 1);
   assert.equal((await pg('select is_open from public.trip_settings where id = 1')).rows[0].is_open, true);
+});
+
+await test('admin_dashboard is admin-only and splits awaiting DP from the balance due', async () => {
+  assert.equal((await adminDashboardErr('anon', null))?.code, '42501');
+  assert.equal((await adminDashboardErr('authenticated', USER_ID))?.code, '42501');
+
+  const d = await adminDashboard();
+  assert.ok(d.generated_at, 'generated_at is returned');
+  assert.equal(d.timezone, 'Asia/Makassar');
+  assert.equal(d.expiry_minutes, 120);
+  assert.equal(d.scope.trip_id, null);
+  assert.equal(d.scope.label, 'Semua trip');
+  assert.equal(d.active_trip.city, 'Bali');
+
+  const expected = (await pg(`
+    select
+      count(*) filter (where status = 'PENDING_DP')::int as awaiting_count,
+      coalesce(sum(dp_amount) filter (where status = 'PENDING_DP'), 0) as awaiting_amount,
+      count(*) filter (
+        where status not in ('PENDING_DP', 'CANCELLED')
+          and settled_at is null
+          and remaining_amount > 0
+      )::int as due_count,
+      coalesce(sum(remaining_amount) filter (
+        where status not in ('PENDING_DP', 'CANCELLED')
+          and settled_at is null
+          and remaining_amount > 0
+      ), 0) as due_amount
+      from public.orders
+  `)).rows[0];
+  assert.equal(d.money.awaiting_dp_count, n(expected.awaiting_count));
+  assert.equal(n(d.money.awaiting_dp_amount), n(expected.awaiting_amount));
+  assert.equal(d.money.balance_due_count, n(expected.due_count));
+  assert.equal(n(d.money.balance_due_amount), n(expected.due_amount));
+  assert.equal(
+    n(d.money.outstanding_total),
+    n(expected.awaiting_amount) + n(expected.due_amount),
+    'outstanding is the sum of the two buckets, nothing counted twice',
+  );
+
+  assert.deepEqual(Object.keys(d.status_counts).sort(), [...STATUS_KEYS].sort());
+  for (const status of STATUS_KEYS) {
+    const c = n((await pg('select count(*)::int c from public.orders where status = $1', [status])).rows[0].c);
+    assert.equal(n(d.status_counts[status]), c, `status count ${status}`);
+  }
+
+  const cancelled = (await pg("select id from public.orders where status = 'CANCELLED' limit 1")).rows[0];
+  assert.ok(cancelled, 'fixture has a cancelled order');
+  const settled = (await pg('select id from public.orders where settled_at is not null limit 1')).rows[0];
+  assert.ok(settled, 'fixture has a settled order');
+  const dueIds = (await pg(`
+    select id from public.orders
+     where status not in ('PENDING_DP', 'CANCELLED')
+       and settled_at is null
+       and remaining_amount > 0
+  `)).rows.map((row) => row.id);
+  assert.ok(!dueIds.includes(cancelled.id), 'a cancelled order owes nothing');
+  assert.ok(!dueIds.includes(settled.id), 'a settled order is not due');
+});
+
+await test('admin_dashboard ages PENDING_DP orders against the trip window', async () => {
+  const pending = (await pg(
+    "select id, order_code from public.orders where status = 'PENDING_DP' order by created_at limit 1",
+  )).rows[0];
+  assert.ok(pending, 'fixture has a pending order');
+  await pg("update public.orders set created_at = now() - interval '3 hours' where id = $1", [pending.id]);
+
+  const d = await adminDashboard();
+  assert.ok(d.dp_aging.overdue_count >= 1);
+  assert.ok(d.dp_aging.oldest_at);
+  const row = d.dp_aging.overdue.find((item) => item.order_code === pending.order_code);
+  assert.ok(row, 'the overdue order is listed');
+  assert.ok(row.age_minutes >= 170, `age_minutes ${row.age_minutes}`);
+
+  await pg('update public.trip_settings set pending_dp_expiry_minutes = 0 where id = 1');
+  const disabled = await adminDashboard();
+  assert.equal(disabled.expiry_minutes, 0);
+  assert.equal(disabled.dp_aging.overdue_count, 0);
+  assert.deepEqual(disabled.dp_aging.overdue, []);
+  await pg('update public.trip_settings set pending_dp_expiry_minutes = 120 where id = 1');
+});
+
+await test('admin_dashboard stock lists describe the live catalogue and ignore archives', async () => {
+  await pg('update public.products set quota_available = 0 where id = $1', [P1]);
+  await pg('update public.products set quota_available = 2 where id = $1', [P2]);
+  const archived = (await pg(`
+    insert into public.products
+      (name, category, store_location, price, jastip_fee, quota_available, quota_per_trip, archived_at)
+    values ('Arsip', 'Kuliner', 'Bali', 1000, 0, 0, 5, now())
+    returning id
+  `)).rows[0].id;
+
+  const d = await adminDashboard();
+  assert.equal(d.stock.threshold, 3);
+  assert.ok(d.stock.out_of_stock_count >= 1);
+  assert.ok(d.stock.low_stock_count >= 1);
+  assert.ok(d.stock.out_of_stock.some((p) => p.id === P1), 'quota 0 is out of stock');
+  assert.ok(d.stock.low_stock.some((p) => p.id === P2), 'quota 2 is low');
+  assert.ok(!d.stock.out_of_stock.some((p) => p.id === archived), 'archived rows are excluded');
+  assert.ok(!d.stock.low_stock.some((p) => p.id === archived), 'archived rows are excluded');
+
+  const activeId = (await pg('select id from public.trips where is_active limit 1')).rows[0].id;
+  const scoped = await adminDashboard(activeId);
+  assert.equal(scoped.stock.out_of_stock_count, d.stock.out_of_stock_count, 'stock ignores trip scope');
+});
+
+await test('admin_dashboard scopes orders and events by trip, and the migration re-runs', async () => {
+  const activeId = (await pg('select id from public.trips where is_active limit 1')).rows[0].id;
+  const all = await adminDashboard();
+  const scoped = await adminDashboard(activeId);
+  assert.equal(scoped.scope.trip_id, activeId);
+  assert.equal(scoped.scope.label, 'Bali');
+  assert.equal(n(scoped.money.outstanding_total), n(all.money.outstanding_total));
+  assert.deepEqual(scoped.status_counts, all.status_counts);
+
+  const none = await adminDashboard('00000000-0000-4000-8000-00000000dead');
+  assert.equal(none.scope.label, 'Trip tidak ditemukan');
+  assert.equal(none.money.awaiting_dp_count, 0);
+  assert.equal(none.money.balance_due_count, 0);
+  for (const status of STATUS_KEYS) assert.equal(n(none.status_counts[status]), 0, `empty ${status}`);
+  assert.deepEqual(none.recent_events, []);
+  assert.equal(none.stock.out_of_stock_count, all.stock.out_of_stock_count);
+
+  assert.ok(all.recent_events.length > 0 && all.recent_events.length <= 8);
+  assert.ok(all.recent_events.every((event) => typeof event.order_code === 'string' && event.order_code));
+  assert.ok(all.recent_events.some((event) => event.actor === ADMIN_ID), 'admin moves are attributed');
+  assert.ok(all.recent_events.some((event) => event.actor === null), 'creation events have a null actor');
+
+  await db.exec(dashboardMigration);
+  await db.exec(dashboardMigration);
+  const after = await adminDashboard();
+  assert.deepEqual(after.status_counts, all.status_counts);
+  assert.equal(n(after.money.outstanding_total), n(all.money.outstanding_total));
 });
 
 // Helper defined late so the RLS test reads naturally.

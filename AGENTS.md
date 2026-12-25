@@ -1391,8 +1391,9 @@ boots PGlite (PostgreSQL in WASM), creates the `anon` / `authenticated` /
 `test.uid` GUC. It covers schema idempotency on a populated database, the RLS
 matrix, server-side pricing and quota deduction, forward-only status moves and
 quota compensation, `Tandai lunas` + the frozen-amount trigger + the unpaid
-Dikirim guard, fees/invoice totals, both receipt types, and `lookup_order()`
-returning no customer PII. `npm test` runs both suites; CI
+Dikirim guard, fees/invoice totals, both receipt types, `lookup_order()`
+returning no customer PII, and the Ringkasan aggregates (money split, status
+counts, DP aging, stock, trip scope). `npm test` runs both suites; CI
 (`.github/workflows/test.yml`) runs `npm ci && npm test` on every push to `main`
 and on pull requests.
 
@@ -1458,7 +1459,8 @@ Run these in order, and all of them are safe to re-run:
    `0.29.0-manual-couriers.sql`,
    `0.30.0-branding-theme.sql`,
    `0.32.0-order-settlement.sql`,
-   `0.33.0-terms-settlement-update.sql`) — an existing project needs these even
+   `0.33.0-terms-settlement-update.sql`,
+   `0.35.0-admin-dashboard.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
@@ -1826,10 +1828,13 @@ security.
 
 ### Tabs
 
-`#panel-trip`, `#panel-produk`, `#panel-pesanan`, `#panel-pesan`,
-`#panel-kategori`, `#panel-kurir`, `#panel-bank` and `#panel-setting` toggled by
-`AdminUI.selectTab` via `aria-selected` on the `[role="tab"]` buttons. The
-orders tab shows a badge with the count of `PENDING_DP` orders.
+`#panel-ringkasan`, `#panel-trip`, `#panel-produk`, `#panel-pesanan`,
+`#panel-pesan`, `#panel-kategori`, `#panel-kurir`, `#panel-bank` and
+`#panel-setting` toggled by `AdminUI.selectTab` via `aria-selected` on the
+`[role="tab"]` buttons. The orders tab shows a badge with the count of
+`PENDING_DP` orders. **Ringkasan** is the first tab and the post-login default
+when `admin_dashboard()` exists; a pre-0.35 project lands on **Pesanan** (see
+*Admin Ringkasan dashboard* below).
 
 The **Katalog** tab is gone. Categories and couriers have one tab each, shaped
 like Produk (form card on top, list card below), and the operational/policy
@@ -2019,6 +2024,63 @@ and returned focus to the button; a click outside closed it as well. Under a
 375×812 mobile emulation the 288 px panel sat at x=33–321 inside the visual
 viewport, so it was not clipped. Read-only: no order, trip or setting data was
 changed.
+
+### Admin Ringkasan dashboard (0.35.0)
+
+`public.admin_dashboard(p_trip_id uuid default null)` is one read-only,
+admin-only aggregate for the panel's first tab. It is `stable security definer`
+with `set search_path = ''`, starts with `perform public.assert_admin()`, and is
+granted to `authenticated` only (`public`/`anon`/`service_role` revoked). It
+never writes and never sweeps; `release_expired_orders()` still owns expiry.
+
+`p_trip_id` null scopes to every trip; a uuid scopes orders and events to that
+trip. Stock always describes the live catalogue (`archived_at is null`), because
+that is what the operator can restock — the UI labels it "Katalog aktif".
+
+Money is split so a `PENDING_DP` order is not counted twice:
+
+- `awaiting_dp_count` / `awaiting_dp_amount`: `status = 'PENDING_DP'`, sum of
+  `dp_amount` (for FULL, `dp_amount` is the whole total).
+- `balance_due_count` / `balance_due_amount`: not `PENDING_DP`/`CANCELLED`,
+  `settled_at is null`, `remaining_amount > 0`, sum of `remaining_amount`.
+- `outstanding_total` is the sum of the two.
+
+The UI calls the first bucket "Menunggu pembayaran" and the aging card "Pembayaran
+lewat batas", because a FULL order is also `PENDING_DP`; the function/key names
+keep the `dp` shorthand.
+
+`status_counts` always returns all seven keys with zeros. `dp_aging` compares
+`PENDING_DP` age to `pending_dp_expiry_minutes`; `0` disables it and returns an
+empty list. Caps: 5 overdue rows, 10 out-of-stock, 10 low-stock (threshold 3),
+8 recent events. The two partial indexes the reads use are
+`orders_balance_due_idx` and `products_stock_idx`.
+
+The panel adds `#panel-ringkasan` as the **first** tab (`#tab-ringkasan`). It
+shows four KPI cards, a status breakdown, the overdue-payment list, the stock
+lists, and recent events. `#dash-scope` chooses Semua trip (default) or Trip aktif.
+Everything is rendered through `<template>` clones and `textContent`; no
+`innerHTML`.
+
+`AdminApi.fetchDashboard({ tripId })` returns `{ supported, data }`; a
+`PGRST202`/`42883` answer is `supported: false` (pre-0.35), any other failure
+propagates. `dashboardSupported` is tri-state, so a network blip cannot produce
+the migration note. On `supported: false` the tab clones `tpl-dashboard-note`
+(naming `0.35.0-admin-dashboard.sql`), hides `#dash-body`, and the panel lands on
+**Pesanan** after login; a supported project lands on **Ringkasan**.
+
+Refresh rules: `loadAll()` reads the dashboard alongside the other data;
+`#dash-refresh` refetches, `#dash-scope` refetches on change, and opening the tab
+refetches when the snapshot is older than 30 s or `ordersRevision` moved (every
+order mutation bumps it, so status/settle/fee/item/receipt edits mark it stale
+without extra plumbing). Signing out clears the DOM and bumps the request id so
+an in-flight read cannot paint into the next session.
+
+Apply `supabase/migrations/0.35.0-admin-dashboard.sql` before the frontend for
+day-one metrics; frontend-first is safe. `tests/db.test.mjs` covers the admin
+gate, both money buckets, status counts, aging (including the disabled window),
+stock/archive exclusion, trip scoping, recent events and the migration re-run.
+The web suite checks the tab order, the schema/migration agreement, the
+fallback note and the renderer in jsdom.
 
 ### Order status updates
 
