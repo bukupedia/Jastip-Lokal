@@ -828,10 +828,14 @@ through `admin_save_trip({ timezone })` / `admin_start_trip(..., p_timezone)`;
 the panel sends the new argument only after `supportsTripTimezone()` confirms the
 column, because a pre-0.37 function would answer `PGRST202`.
 
-Setting keeps `admin_timezone` visible as the pre-0.37 compatibility mirror and
-`saveSettings()` stops writing it once `supportsTripTimezone()` is true, so a
-stale hidden field cannot copy an old zone back over the active trip. On a
-pre-0.37 project the Setting field remains the only editor and the panel shows
+Setting keeps `admin_timezone` hidden as soon as `supportsTripTimezone()`
+confirms `trips.timezone`, so there is only one editor;
+`saveSettings()` also stops writing it once that probe succeeds, so a stale
+field cannot copy an old zone back over the active trip. The wrapper must stay
+in the cached-handle list (`setting-timezone-field`), or `setTimezoneMode()`
+silently toggles an undefined handle — that shipped once and left the legacy
+field visible on a 0.37 database. On a pre-0.37 project the Setting field
+remains visible as the only editor and the panel shows
 `tpl-trip-timezone-note`.
 
 The Trip form's `datetime-local` value is read and written in the selected trip
@@ -850,6 +854,14 @@ page on WIB. `App.load()` and `refreshTrip()` call `setDisplayTimezone()` before
 back to `admin_timezone` for a pre-0.37 function. The order-code date prefix uses
 the validated trip zone, with `Asia/Jakarta` as the fallback when the value is
 not in `pg_timezone_names`.
+
+Verified live on 2026-12-25 against staging after the 0.37.0 migration: the Trip
+tab showed `WITA (GMT+8)` in an enabled selector, **Mulai trip baru** defaulted
+to the same zone, the Setting tab showed only WhatsApp and Syarat & Ketentuan,
+and all 12 seeded orders rendered `WITA` timestamps in the rows. `cek.html`
+returned `trip_timezone: "Asia/Makassar"` for `JL261210-A10001`. The same pass
+caught the missing `setting-timezone-field` handle; it is fixed in `8df89ac` and
+covered by a jsdom toggle test.
 
 ### Bank accounts are a public read model (0.18.0)
 

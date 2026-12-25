@@ -1792,6 +1792,25 @@ check('the panel offers the choice instead of a locked note', () => {
   assert.doesNotMatch(adminHtml, /Persentase tidak bisa diubah dari panel/);
 });
 
+check('the DP/FULL choice is called Skema Pembayaran, not Metode Pembayaran', () => {
+  for (const [name, src] of [
+    ['index.html', html],
+    ['admin.html', adminHtml],
+    ['js/admin.js', adminSrc],
+    ['js/cek.js', cekSrc],
+    ['js/config.js', configSrc],
+  ]) {
+    assert.doesNotMatch(src, /Metode [Pp]embayaran/, `${name} still calls the choice a payment method`);
+  }
+  assert.match(html, />Skema Pembayaran</, 'the banner stat needs the new label');
+  assert.match(html, />Skema pembayaran</, 'the checkout legend needs the new label');
+  assert.match(adminHtml, />Skema pembayaran default</, 'the Trip setting needs the new label');
+  assert.match(adminHtml, />Skema pembayaran</, 'the order scheme dialog needs the new label');
+  assert.match(adminHtml, />Simpan skema</, 'the order scheme save button needs the new label');
+  assert.match(cekSrc, /invoiceRow\(`Skema: /, 'the lookup invoice prints Skema');
+  assert.match(configSrc, /out\.push\(`Skema: /, 'the shared invoice text prints Skema');
+});
+
 check('the panel disables the select when 0.14.0 is missing', () => {
   assert.ok(adminDoc.getElementById('trip-scheme-note'), 'needs the amber note');
   assert.match(adminSrc, /setSchemeAvailable/, 'the note is driven by a setter');

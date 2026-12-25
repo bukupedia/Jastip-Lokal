@@ -294,6 +294,13 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Fixed
 
+- **The legacy Setting timezone now hides on 0.37.0.** `setTimezoneMode()`
+  toggled `els.settingTimezoneField`, but `setting-timezone-field` was never in
+  the cached-handle list, so the mirror stayed visible beside the new Trip
+  selector. The wrapper is cached again and a jsdom test toggles it both ways.
+  Live check: Trip and **Mulai trip baru** showed `WITA (GMT+8)`, Setting showed
+  only WhatsApp and Syarat & Ketentuan, and the existing orders kept their
+  `WITA` timestamps.
 - **A reset checkout no longer keeps the previous courier hint.** After an order
   using a `Tanpa kurir` option, `resetCheckoutForm()` restored the select to the
   default courier but left the manual-pickup hint under it. The reset now
