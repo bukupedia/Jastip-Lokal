@@ -83,7 +83,9 @@ Versions track the build phases: the minor number moves when a phase lands, and
   Dikirim guard, fees/invoice totals, both receipt types, and `lookup_order()`
   returning no customer PII. `npm test` now runs the browser suite
   (`test:web`) and this one (`test:db`), and `.github/workflows/test.yml` runs
-  `npm ci && npm test` on every push to `main` and on pull requests. Writing it
+  `npm ci && npm test` on every push to `main` and on pull requests (pinned to
+  `actions/checkout@v7` / `actions/setup-node@v7`, Node 24 runtime, on Node 22).
+  Writing it
   exposed a real bug: re-running `schema.sql` on a project that already held
   `SETTLEMENT`/`UNPAID_SHIP`/`PURCHASE_RECEIPT` audit rows failed because the
   intermediate 0.26.0 `order_edits_kind_chk` was re-added with a plain
@@ -398,7 +400,11 @@ frontend. A frontend-first deploy is safe: the panel falls back to the old
 product select and the old 3-argument RPC, and the storefront sees every
 product as it does today.
 
-## [Unreleased]
+## [0.25.0] — 2026-12-13
+
+> Catch-up entry: this block also records the 0.20.0 trip-timezone change and
+> the 0.23.x–0.24.0 order-editing/fees work, which never got their own version
+> headings. It is the last version before 0.26.0.
 
 ### Added
 
