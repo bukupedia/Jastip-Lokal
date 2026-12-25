@@ -633,6 +633,67 @@ signed-in click-through (type a tagline, save, watch the preview and the footer)
 was not repeated in that session — it needs the staging admin password — but the
 save path is the same `PATCH` + `fetchTrip()` the tab already used.
 
+### Payment channels are destinations; the scheme is still DP/FULL (0.38.0)
+
+`public.payment_channels` is the buyer-facing destination list: one row per
+bank account, static QRIS, or e-wallet number. `kind` is `BANK | QRIS | EWALLET`;
+`PROVIDER`/`LABEL` are copy, and the kind-specific fields are
+`account_number`/`account_holder_name` for BANK and EWALLET, or
+`qr_object_path`/`qr_image_url` for QRIS. Rows carry `is_active` and
+`sort_order`; inactive rows stay for history but buyers never see them. The
+table is capped at ten by `enforce_payment_channel_limit()`, and at most one
+QRIS may be active (`payment_channels_one_active_qris_idx`).
+
+The wording split matters: **Skema pembayaran** is the DP 50% / Full Payment
+choice (`orders.payment_scheme`), while **Metode pembayaran** is the destination
+(bank/QRIS/e-wallet). Do not use one label for the other. The admin Trip select
+reads `Skema pembayaran default`; the Metode tab reads
+`Metode pembayaran default`.
+
+RLS is enabled and buyers see only `is_active` rows. The panel's `select` also
+returns inactive rows through `payment_channels_admin_read`, and no client role
+holds INSERT/UPDATE/DELETE. The only write paths are
+`admin_save_payment_channel(patch jsonb)`, `admin_set_payment_channel_active`,
+`admin_delete_payment_channel` and `admin_set_default_payment_channel`, all
+`SECURITY DEFINER` + `assert_admin()`. Deleting is refused while active; the
+panel makes the operator deactivate first. Deactivating the default clears
+`trip_settings.default_payment_channel` in the same transaction, which is why
+the panel also clears its local trip copy before repainting.
+
+`trip_settings.default_payment_channel` is the checkout preselect. An explicit
+`payment_channel_id` wins; otherwise `submit_jastip_order()` uses the active
+default, then the first active row. An inactive or unknown explicit id answers
+`PAYMENT_CHANNEL_INACTIVE` / `PAYMENT_CHANNEL_NOT_FOUND`; an inactive default is
+ignored rather than blocking checkout, because an admin can still write that
+column directly. The order stores both `payment_channel_id` and an immutable
+`payment_channel` jsonb snapshot (id, kind, provider, label, account number,
+holder, QR URL, instructions). Invoices and `lookup_order()` read the snapshot,
+so editing or deleting the channel later does not rewrite an old bill.
+
+Static QRIS images live in the public `payment-assets` Storage bucket
+(`0.38.1`): public read is intentional because the image is buyer-facing copy,
+writes are `is_admin()` only, paths are pinned to `qris/%`, and the bucket
+limits files to 2 MB JPEG/PNG/WebP. `schema.sql` carries the table and RPCs;
+`0.38.0-payment-channels.sql` adds them to an existing project, then
+`0.38.1-payment-assets-storage.sql` creates the bucket and policies.
+
+A pre-0.38 project degrades: `fetchPaymentChannels()` treats the missing table
+as an empty list, the storefront keeps its legacy ranked `bank_accounts` block,
+the panel hides the **Metode** tab with the migration note, and
+`submit_jastip_order()` without the channel key still creates the order. The
+channel fallbacks `normalizePaymentChannel()`, `paymentChannelKindLabel()`,
+`formatPaymentChannel()`, `paymentChannelInstructions()` and
+`PAYMENT_CHANNEL_KINDS` live in `config.js`, so the storefront, `cek.html` and
+the panel share one shape.
+
+Verified on PGlite with the real files: `schema.sql` twice, 0.38.0 twice, an
+active BANK, an inactive EWALLET that `anon` cannot see, an admin seeing both,
+an inactive default refused with `PAYMENT_DEFAULT_INACTIVE`, the default set and
+cleared, a channel order storing the snapshot, `lookup_order()` returning it
+with no PII, an `anon` direct insert refused with `42501`, and RLS actually
+enabled (the first draft forgot `enable row level security`, which the test
+caught). `npm test` covers the admin tab markup and the storefront template.
+
 ### Settlement is a money event, not a status (0.32.0)
 
 A DP order can owe money while its workflow has already moved on. The status
@@ -1493,7 +1554,9 @@ Run these in order, and all of them are safe to re-run:
    `0.33.0-terms-settlement-update.sql`,
    `0.35.0-admin-dashboard.sql`,
    `0.36.0-lookup-rate-limit.sql`,
-   `0.37.0-trip-timezone-snapshot.sql`) — an existing project needs these even
+   `0.37.0-trip-timezone-snapshot.sql`,
+   `0.38.0-payment-channels.sql`,
+   `0.38.1-payment-assets-storage.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

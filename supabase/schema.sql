@@ -24,7 +24,82 @@
 begin;
 
 -- ----------------------------------------------------------------------------
--- 1. trip_settings — singleton row (id is always 1) describing the active trip
+-- 1. payment_channels — admin-managed manual destinations (0.38.0)
+--    BANK / QRIS / EWALLET. Public buyers read active rows only; every write
+--    goes through an admin RPC. The order stores a snapshot, so editing a row
+--    never rewrites an old invoice.
+-- ----------------------------------------------------------------------------
+create table if not exists public.payment_channels (
+  id                  uuid        primary key default gen_random_uuid(),
+  kind                text        not null,
+  provider            text        not null,
+  label               text        not null,
+  account_number      text,
+  account_holder_name text,
+  qr_object_path      text,
+  qr_image_url        text,
+  instructions        text,
+  is_active           boolean     not null default true,
+  sort_order          integer     not null default 0,
+  created_at          timestamptz not null default now(),
+  updated_at          timestamptz not null default now(),
+  constraint payment_channels_kind_chk check (kind in ('BANK', 'QRIS', 'EWALLET')),
+  constraint payment_channels_provider_len_chk check (length(btrim(provider)) between 1 and 60),
+  constraint payment_channels_label_len_chk check (length(btrim(label)) between 1 and 80),
+  constraint payment_channels_number_len_chk check (
+    account_number is null or length(btrim(account_number)) between 4 and 40
+  ),
+  constraint payment_channels_holder_len_chk check (
+    account_holder_name is null or length(btrim(account_holder_name)) between 1 and 80
+  ),
+  constraint payment_channels_qr_path_len_chk check (
+    qr_object_path is null
+    or (length(btrim(qr_object_path)) between 1 and 512 and qr_object_path like 'qris/%')
+  ),
+  constraint payment_channels_qr_url_chk check (
+    qr_image_url is null
+    or (length(btrim(qr_image_url)) between 8 and 4096
+        and qr_image_url ~* '^https?://[^[:space:]]+$')
+  ),
+  constraint payment_channels_instructions_len_chk check (
+    instructions is null or length(btrim(instructions)) <= 500
+  ),
+  constraint payment_channels_sort_chk check (sort_order between 0 and 1000000),
+  constraint payment_channels_shape_chk check (
+    (kind in ('BANK', 'EWALLET')
+      and account_number is not null
+      and length(btrim(account_number)) between 4 and 40
+      and account_holder_name is not null
+      and length(btrim(account_holder_name)) between 1 and 80
+      and qr_object_path is null
+      and qr_image_url is null)
+    or
+    (kind = 'QRIS'
+      and qr_image_url is not null
+      and account_number is null
+      and account_holder_name is null)
+  )
+);
+
+create index if not exists payment_channels_active_idx
+  on public.payment_channels (sort_order, created_at)
+  where is_active;
+
+-- One static QRIS merchant in Phase 1. A second active row fails here, not in
+-- the panel alone.
+create unique index if not exists payment_channels_one_active_qris_idx
+  on public.payment_channels (kind)
+  where kind = 'QRIS' and is_active;
+
+comment on table public.payment_channels is
+  'Manual payment destinations for checkout: BANK, QRIS or EWALLET. Active rows are public; all writes go through admin_save_payment_channel() and its sibling RPCs.';
+comment on column public.payment_channels.qr_object_path is
+  'Optional public payment-assets object path (qris/...). Set when uploaded through the admin panel; null for an external URL.';
+comment on column public.payment_channels.qr_image_url is
+  'Public QRIS image URL. Snapshotted on orders.payment_channel; http(s) only.';
+
+-- ----------------------------------------------------------------------------
+-- 2. trip_settings — singleton row (id is always 1) describing the active trip
 -- ----------------------------------------------------------------------------
 create table if not exists public.trip_settings (
   id                int         primary key default 1,
@@ -41,6 +116,8 @@ create table if not exists public.trip_settings (
   footer_tagline    text,
   -- Preselected at checkout; the buyer can still switch.
   default_payment_scheme text not null default 'DP',
+  -- 0.38.0: store-wide default payment channel. Null = first active channel.
+  default_payment_channel uuid references public.payment_channels (id) on delete set null,
   -- Admin overrides for the WhatsApp templates, keyed by id. Missing key = default.
   message_templates jsonb       not null default '{}'::jsonb,
   -- Store rules the buyer must accept at checkout. Null/blank hides the
@@ -110,6 +187,28 @@ Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syar
 -- and older clients keep working; nothing prices from it any more.
 comment on column public.trip_settings.dp_percentage is
   'Deprecated 0.9.0 — not read by pricing. Payment options are fixed at 50% DP or 100% full.';
+
+-- 0.38.0: add the channel default to an existing project. The FK is added in a
+-- guarded block because PostgreSQL has no `add constraint if not exists`.
+alter table public.trip_settings
+  add column if not exists default_payment_channel uuid;
+do $fn$
+begin
+  if not exists (
+    select 1 from pg_constraint
+     where conname = 'trip_settings_default_payment_channel_fk'
+       and conrelid = 'public.trip_settings'::regclass
+  ) then
+    alter table public.trip_settings
+      add constraint trip_settings_default_payment_channel_fk
+      foreign key (default_payment_channel)
+      references public.payment_channels (id) on delete set null;
+  end if;
+end
+$fn$;
+
+comment on column public.trip_settings.default_payment_channel is
+  'Store-wide default payment channel preselected at checkout. Null falls back to the first active channel.';
 
 -- Existing deployments: `create table if not exists` never adds columns.
 alter table public.trip_settings
@@ -591,6 +690,30 @@ create trigger bank_accounts_no_delete_active_trg
   before delete on public.bank_accounts
   for each row execute function public.guard_bank_account_delete();
 
+-- 0.38.0: the same advisory-locked cap for payment channels. Inactive rows still
+-- count, so the panel must delete an unused test row instead of silently
+-- exceeding the limit.
+create or replace function public.enforce_payment_channel_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  perform pg_advisory_xact_lock(hashtext('jastip.payment_channels.max_ten'));
+  if (select count(*) from public.payment_channels) >= 10 then
+    raise exception 'Maksimal 10 metode pembayaran. Hapus salah satu dulu.'
+      using errcode = '22023', hint = 'CHANNEL_LIMIT_REACHED';
+  end if;
+  return new;
+end;
+$fn$;
+
+drop trigger if exists payment_channels_max_ten_trg on public.payment_channels;
+create trigger payment_channels_max_ten_trg
+  before insert on public.payment_channels
+  for each row execute function public.enforce_payment_channel_limit();
+
 create or replace function public.enforce_courier_limit()
 returns trigger
 language plpgsql
@@ -772,6 +895,11 @@ create table if not exists public.orders (
   dp_amount         bigint      not null default 0,
   remaining_amount  bigint      not null default 0,
   payment_scheme    text        not null default 'DP',
+  -- 0.38.0: where the buyer was told to pay. `id` is for admin filtering;
+  -- `payment_channel` is the immutable public snapshot used by invoices and
+  -- cek.html. Null for orders placed before this version.
+  payment_channel_id uuid       references public.payment_channels (id) on delete set null,
+  payment_channel   jsonb,
   status            text        not null default 'PENDING_DP',
   -- Consent evidence: set only when the buyer ticked the terms checkbox.
   terms_accepted_at timestamptz,
@@ -785,8 +913,46 @@ create table if not exists public.orders (
   constraint orders_amounts_chk   check (total_amount >= 0 and dp_amount >= 0 and remaining_amount >= 0),
   constraint orders_amount_sum_chk check (dp_amount + remaining_amount = total_amount),
   constraint orders_scheme_chk    check (payment_scheme in ('DP', 'FULL')),
+  constraint orders_payment_channel_chk check (
+    payment_channel is null
+    or (jsonb_typeof(payment_channel) = 'object' and pg_column_size(payment_channel) <= 8192)
+  ),
   constraint orders_status_chk    check (status in ('PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'))
 );
+
+-- Existing deployments: add the channel columns and their FK. The snapshot is
+-- JSONB so an old order keeps the exact account/QRIS instructions it saw.
+alter table public.orders add column if not exists payment_channel_id uuid;
+alter table public.orders add column if not exists payment_channel jsonb;
+do $fn$
+begin
+  if not exists (
+    select 1 from pg_constraint
+     where conname = 'orders_payment_channel_id_fk'
+       and conrelid = 'public.orders'::regclass
+  ) then
+    alter table public.orders
+      add constraint orders_payment_channel_id_fk
+      foreign key (payment_channel_id)
+      references public.payment_channels (id) on delete set null;
+  end if;
+end
+$fn$;
+
+alter table public.orders drop constraint if exists orders_payment_channel_chk;
+alter table public.orders add constraint orders_payment_channel_chk
+  check (
+    payment_channel is null
+    or (jsonb_typeof(payment_channel) = 'object' and pg_column_size(payment_channel) <= 8192)
+  );
+
+create index if not exists orders_payment_channel_idx
+  on public.orders (payment_channel_id);
+
+comment on column public.orders.payment_channel is
+  'Immutable public payment-channel snapshot at order time. Used by invoices and cek.html; never resolved from the live payment_channels row.';
+comment on column public.orders.payment_channel_id is
+  'Reference to the channel chosen at checkout. Null on pre-0.38.0 orders and after a channel is deleted; the JSON snapshot still renders.';
 
 -- 0.15.0 — tracking, captured when an order moves to Dikirim. Nullable: every
 -- order placed before this version has none, and the requirement is enforced at
@@ -1346,12 +1512,30 @@ create policy bank_accounts_admin_delete
   to authenticated
   using (public.is_admin());
 
+-- payment_channels (0.38.0) -------------------------------------------------
+-- Buyers only see active destinations. Admins see inactive rows so they can
+-- restore them. No client role holds INSERT/UPDATE/DELETE; the admin RPCs are
+-- the only write paths.
+alter table public.payment_channels enable row level security;
+drop policy if exists payment_channels_public_read on public.payment_channels;
+create policy payment_channels_public_read
+  on public.payment_channels for select
+  to anon, authenticated
+  using (is_active);
+
+drop policy if exists payment_channels_admin_read on public.payment_channels;
+create policy payment_channels_admin_read
+  on public.payment_channels for select
+  to authenticated
+  using (public.is_admin());
+
 -- Explicit grants as well as policies: Supabase's default privileges cover new
 -- tables, but a project that hardened them should not lose the lists.
 grant select on public.categories, public.couriers to anon, authenticated;
 grant insert, update, delete on public.categories, public.couriers to authenticated;
 grant select on public.bank_accounts to anon, authenticated;
 grant insert, update, delete on public.bank_accounts to authenticated;
+grant select on public.payment_channels to anon, authenticated;
 
 -- orders ----------------------------------------------------------------------
 -- Removed in v0.5.0: `orders_public_insert` and `order_items_public_insert`
@@ -1552,6 +1736,9 @@ declare
   v_order_tz   text;
   v_scheme     text;
   v_pct        int;
+  v_channel_id uuid;
+  v_channel    public.payment_channels;
+  v_channel_snapshot jsonb;
   v_terms_ok   boolean := false;
   v_terms_ver  text;
   v_name       text;
@@ -1613,6 +1800,17 @@ begin
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
   v_pct := case when v_scheme = 'FULL' then 100 else c_dp_pct end;
+
+  -- 0.38.0: payment channel is orthogonal to the scheme. Validate the UUID
+  -- shape before casting so a junk value never surfaces as a raw 22P02.
+  if nullif(btrim(coalesce(payload ->> 'payment_channel_id', '')), '') is not null then
+    if (payload ->> 'payment_channel_id')
+         !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      raise exception 'Metode pembayaran tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_channel_id := (payload ->> 'payment_channel_id')::uuid;
+  end if;
 
   -- Consent is recorded, not enforced: a client cached before 0.17.0 must still
   -- be able to check out, and the storefront is what requires the checkbox.
@@ -1682,6 +1880,59 @@ begin
   if v_settings.close_date is not null and v_settings.close_date <= now() then
     raise exception 'Batas waktu pemesanan sudah berakhir.'
       using errcode = 'P0004', hint = 'TRIP_CLOSED';
+  end if;
+
+  -- ---- payment channel ------------------------------------------------------
+  -- Explicit choice wins. Otherwise use the store default when it is active,
+  -- then the first active channel. An inactive default is ignored rather than
+  -- blocking checkout, because an admin can write trip_settings directly.
+  if v_channel_id is not null then
+    select * into v_channel
+      from public.payment_channels
+     where id = v_channel_id;
+    if not found then
+      raise exception 'Metode pembayaran tidak ditemukan.'
+        using errcode = 'P0002', hint = 'PAYMENT_CHANNEL_NOT_FOUND';
+    end if;
+    if not v_channel.is_active then
+      raise exception 'Metode pembayaran sudah tidak aktif.'
+        using errcode = '22023', hint = 'PAYMENT_CHANNEL_INACTIVE';
+    end if;
+  else
+    if v_settings.default_payment_channel is not null then
+      select * into v_channel
+        from public.payment_channels
+       where id = v_settings.default_payment_channel
+         and is_active;
+      if not found then
+        v_channel := null;
+      end if;
+    end if;
+
+    if v_channel.id is null then
+      select * into v_channel
+        from public.payment_channels
+       where is_active
+       order by sort_order, created_at, id
+       limit 1;
+    end if;
+  end if;
+
+  if v_channel.id is not null then
+    v_channel_id := v_channel.id;
+    v_channel_snapshot := jsonb_build_object(
+      'id',                  v_channel.id,
+      'kind',                v_channel.kind,
+      'provider',            v_channel.provider,
+      'label',               v_channel.label,
+      'account_number',      v_channel.account_number,
+      'account_holder_name', v_channel.account_holder_name,
+      'qr_image_url',        v_channel.qr_image_url,
+      'instructions',        v_channel.instructions
+    );
+  else
+    v_channel_id := null;
+    v_channel_snapshot := null;
   end if;
 
   -- ---- which trip is this? -------------------------------------------------
@@ -1777,12 +2028,14 @@ begin
         id, order_code, customer_name, customer_wa, shipping_address, courier,
         total_amount, dp_amount, remaining_amount, payment_scheme, status,
         terms_accepted_at, terms_version,
-        trip_id, trip_city, trip_timezone
+        trip_id, trip_city, trip_timezone,
+        payment_channel_id, payment_channel
       ) values (
         v_order_id, v_order_code, v_name, v_wa, v_address, v_courier,
         v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP',
         case when v_terms_ok then now() else null end, v_terms_ver,
-        v_trip_id, v_trip_city, v_order_tz
+        v_trip_id, v_trip_city, v_order_tz,
+        v_channel_id, v_channel_snapshot
       );
       exit;
     exception when unique_violation then
@@ -1832,6 +2085,8 @@ begin
     'dp_percentage',    v_pct,
     'remaining_amount', v_remaining,
     'payment_scheme',   v_scheme,
+    'payment_channel_id', v_channel_id,
+    'payment_channel',  v_channel_snapshot,
     'status',           'PENDING_DP',
     'terms_accepted',   v_terms_ok,
     'terms_version',    v_terms_ver,
@@ -3815,6 +4070,349 @@ revoke all on function public.admin_set_bank_selection(uuid[])
 grant execute on function public.admin_set_bank_selection(uuid[]) to authenticated;
 
 -- ----------------------------------------------------------------------------
+-- 0.38.0 — payment channel administration
+--
+-- All writes go through these SECURITY DEFINER functions. Clients hold SELECT
+-- only, and the public policy hides inactive rows.
+-- ----------------------------------------------------------------------------
+create or replace function public.admin_save_payment_channel(p_patch jsonb)
+returns public.payment_channels
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_id       uuid;
+  v_kind     text;
+  v_provider text;
+  v_label    text;
+  v_number   text;
+  v_holder   text;
+  v_qr_path  text;
+  v_qr_url   text;
+  v_instr    text;
+  v_active   boolean := true;
+  v_sort     int;
+  v_row      public.payment_channels;
+begin
+  perform public.assert_admin();
+
+  if p_patch is null or jsonb_typeof(p_patch) <> 'object' then
+    raise exception 'Data metode pembayaran tidak valid.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if nullif(btrim(coalesce(p_patch ->> 'id', '')), '') is not null then
+    if (p_patch ->> 'id')
+         !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      raise exception 'ID metode pembayaran tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_id := (p_patch ->> 'id')::uuid;
+  end if;
+
+  v_kind := upper(btrim(coalesce(p_patch ->> 'kind', '')));
+  if v_kind not in ('BANK', 'QRIS', 'EWALLET') then
+    raise exception 'Jenis metode pembayaran tidak dikenal.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_provider := btrim(coalesce(p_patch ->> 'provider', ''));
+  v_label    := btrim(coalesce(p_patch ->> 'label', ''));
+  if length(v_provider) < 1 or length(v_provider) > 60 then
+    raise exception 'Nama penyedia harus 1-60 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+  if length(v_label) < 1 or length(v_label) > 80 then
+    raise exception 'Label metode pembayaran harus 1-80 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_instr := nullif(btrim(coalesce(p_patch ->> 'instructions', '')), '');
+  if v_instr is not null and length(v_instr) > 500 then
+    raise exception 'Instruksi maksimal 500 karakter.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  if p_patch ? 'is_active' then
+    if jsonb_typeof(p_patch -> 'is_active') = 'boolean' then
+      v_active := (p_patch ->> 'is_active')::boolean;
+    else
+      raise exception 'Status aktif tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  v_sort := null;
+  if p_patch ? 'sort_order' then
+    if (p_patch ->> 'sort_order') !~ '^[0-9]{1,7}$' then
+      raise exception 'Urutan metode pembayaran tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_sort := (p_patch ->> 'sort_order')::int;
+    if v_sort < 0 or v_sort > 1000000 then
+      raise exception 'Urutan metode pembayaran tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  if v_kind in ('BANK', 'EWALLET') then
+    v_number := btrim(coalesce(p_patch ->> 'account_number', ''));
+    v_holder := btrim(coalesce(p_patch ->> 'account_holder_name', ''));
+    if length(v_number) < 4 or length(v_number) > 40 then
+      raise exception 'Nomor rekening/dompet harus 4-40 karakter.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    if length(v_holder) < 1 or length(v_holder) > 80 then
+      raise exception 'Nama pemilik harus 1-80 karakter.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    v_qr_path := null;
+    v_qr_url  := null;
+  else
+    v_number  := null;
+    v_holder  := null;
+    v_qr_path := nullif(btrim(coalesce(p_patch ->> 'qr_object_path', '')), '');
+    v_qr_url  := nullif(btrim(coalesce(p_patch ->> 'qr_image_url', '')), '');
+
+    if v_qr_url is null or length(v_qr_url) < 8 or length(v_qr_url) > 4096
+       or v_qr_url !~* '^https?://[^[:space:]]+$' then
+      raise exception 'URL gambar QRIS harus http(s) dan valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+    if v_qr_path is not null
+       and (length(v_qr_path) > 512 or v_qr_path not like 'qris/%') then
+      raise exception 'Path gambar QRIS tidak valid.'
+        using errcode = '22023', hint = 'VALIDATION_ERROR';
+    end if;
+  end if;
+
+  if v_id is null then
+    insert into public.payment_channels (
+      kind, provider, label, account_number, account_holder_name,
+      qr_object_path, qr_image_url, instructions, is_active, sort_order
+    ) values (
+      v_kind, v_provider, v_label, v_number, v_holder,
+      v_qr_path, v_qr_url, v_instr, v_active, coalesce(v_sort, 0)
+    )
+    returning * into v_row;
+  else
+    update public.payment_channels
+       set kind = v_kind,
+           provider = v_provider,
+           label = v_label,
+           account_number = v_number,
+           account_holder_name = v_holder,
+           qr_object_path = v_qr_path,
+           qr_image_url = v_qr_url,
+           instructions = v_instr,
+           is_active = v_active,
+           sort_order = coalesce(v_sort, sort_order),
+           updated_at = now()
+     where id = v_id
+    returning * into v_row;
+
+    if v_row.id is null then
+      raise exception 'Metode pembayaran tidak ditemukan.'
+        using errcode = 'P0002', hint = 'PAYMENT_CHANNEL_NOT_FOUND';
+    end if;
+  end if;
+
+  return v_row;
+exception
+  when unique_violation then
+    raise exception 'Hanya satu QRIS yang boleh aktif.'
+      using errcode = '23505', hint = 'QRIS_ACTIVE_CONFLICT';
+end;
+$fn$;
+
+comment on function public.admin_save_payment_channel(jsonb) is
+  'Creates or updates one BANK/QRIS/EWALLET destination. Admins only.';
+
+revoke all on function public.admin_save_payment_channel(jsonb)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_save_payment_channel(jsonb) to authenticated;
+
+create or replace function public.admin_set_payment_channel_active(p_id uuid, p_active boolean)
+returns public.payment_channels
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_row public.payment_channels;
+begin
+  perform public.assert_admin();
+
+  select * into v_row from public.payment_channels where id = p_id for update;
+  if not found then
+    raise exception 'Metode pembayaran tidak ditemukan.'
+      using errcode = 'P0002', hint = 'PAYMENT_CHANNEL_NOT_FOUND';
+  end if;
+
+  update public.payment_channels
+     set is_active = coalesce(p_active, false),
+         updated_at = now()
+   where id = p_id
+  returning * into v_row;
+
+  if not coalesce(p_active, false) then
+    update public.trip_settings
+       set default_payment_channel = null
+     where id = 1 and default_payment_channel = p_id;
+  end if;
+
+  return v_row;
+exception
+  when unique_violation then
+    raise exception 'Hanya satu QRIS yang boleh aktif.'
+      using errcode = '23505', hint = 'QRIS_ACTIVE_CONFLICT';
+end;
+$fn$;
+
+comment on function public.admin_set_payment_channel_active(uuid, boolean) is
+  'Activates or deactivates a payment channel. Deactivating the default clears it. Admins only.';
+
+revoke all on function public.admin_set_payment_channel_active(uuid, boolean)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_set_payment_channel_active(uuid, boolean) to authenticated;
+
+create or replace function public.admin_delete_payment_channel(p_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_row public.payment_channels;
+begin
+  perform public.assert_admin();
+
+  select * into v_row from public.payment_channels where id = p_id for update;
+  if not found then
+    raise exception 'Metode pembayaran tidak ditemukan.'
+      using errcode = 'P0002', hint = 'PAYMENT_CHANNEL_NOT_FOUND';
+  end if;
+  if v_row.is_active then
+    raise exception 'Nonaktifkan metode pembayaran sebelum menghapus.'
+      using errcode = '22023', hint = 'CHANNEL_ACTIVE';
+  end if;
+  if exists (select 1 from public.orders o where o.payment_channel_id = p_id) then
+    raise exception 'Metode pembayaran sudah dipakai pesanan dan tidak bisa dihapus.'
+      using errcode = '22023', hint = 'CHANNEL_IN_USE';
+  end if;
+
+  update public.trip_settings
+     set default_payment_channel = null
+   where id = 1 and default_payment_channel = p_id;
+
+  delete from public.payment_channels where id = p_id;
+
+  return jsonb_build_object(
+    'deleted', true,
+    'id', p_id,
+    'qr_object_path', v_row.qr_object_path
+  );
+end;
+$fn$;
+
+comment on function public.admin_delete_payment_channel(uuid) is
+  'Deletes an inactive, unused payment channel and returns its QRIS object path for Storage cleanup. Admins only.';
+
+revoke all on function public.admin_delete_payment_channel(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_delete_payment_channel(uuid) to authenticated;
+
+create or replace function public.admin_set_default_payment_channel(p_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_row public.payment_channels;
+begin
+  perform public.assert_admin();
+
+  if p_id is null then
+    update public.trip_settings
+       set default_payment_channel = null
+     where id = 1;
+    return jsonb_build_object('default_payment_channel', null);
+  end if;
+
+  select * into v_row from public.payment_channels where id = p_id;
+  if not found then
+    raise exception 'Metode pembayaran tidak ditemukan.'
+      using errcode = 'P0002', hint = 'PAYMENT_CHANNEL_NOT_FOUND';
+  end if;
+  if not v_row.is_active then
+    raise exception 'Metode pembayaran harus aktif untuk dijadikan default.'
+      using errcode = '22023', hint = 'PAYMENT_DEFAULT_INACTIVE';
+  end if;
+
+  update public.trip_settings
+     set default_payment_channel = p_id
+   where id = 1;
+
+  return jsonb_build_object('default_payment_channel', p_id);
+end;
+$fn$;
+
+comment on function public.admin_set_default_payment_channel(uuid) is
+  'Sets or clears the store-wide default payment channel. Admins only.';
+
+revoke all on function public.admin_set_default_payment_channel(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.admin_set_default_payment_channel(uuid) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 0.38.0 — one-time backfill from the legacy bank list
+--
+-- Only the two ranked/visible accounts were public before this version. Hidden
+-- rows are copied as inactive, so an admin can restore them without exposing a
+-- private account. Re-use the bank id, which makes a re-run idempotent and lets
+-- an order reference the migrated row. Run only while the channel table is
+-- empty, so a later admin edit or delete is never overwritten by a re-run.
+-- ----------------------------------------------------------------------------
+do $fn$
+begin
+  if not exists (select 1 from public.payment_channels) then
+    insert into public.payment_channels (
+      id, kind, provider, label, account_number, account_holder_name,
+      is_active, sort_order
+    )
+    select
+      b.id,
+      'BANK',
+      btrim(b.bank_name),
+      btrim(b.bank_name),
+      btrim(b.account_number),
+      coalesce(nullif(btrim(b.account_holder_name), ''), btrim(b.bank_name)),
+      b.selected_rank is not null,
+      coalesce(
+        b.selected_rank::int,
+        100 + row_number() over (
+          order by b.selected_rank nulls last, b.bank_name, b.id
+        )::int
+      )
+    from public.bank_accounts b
+    on conflict (id) do nothing;
+
+    update public.trip_settings ts
+       set default_payment_channel = (
+         select b.id from public.bank_accounts b where b.selected_rank = 1
+       )
+     where ts.id = 1
+       and ts.default_payment_channel is null
+       and exists (
+         select 1 from public.bank_accounts b where b.selected_rank = 1
+       );
+  end if;
+end
+$fn$;
+
+-- ----------------------------------------------------------------------------
 -- 6c. release_expired_orders — public garbage collection
 --     Quota is deducted at order creation, so a burst of abandoned orders can
 --     pin a product's stock until an admin notices. This cancels PENDING_DP
@@ -4197,6 +4795,8 @@ begin
     'order_code',       v_order.order_code,
     'status',           v_order.status,
     'payment_scheme',   v_order.payment_scheme,
+    'payment_channel_id', v_order.payment_channel_id,
+    'payment_channel',  v_order.payment_channel,
     'total_amount',     v_order.total_amount,
     'dp_amount',        v_order.dp_amount,
     'remaining_amount', v_order.remaining_amount,

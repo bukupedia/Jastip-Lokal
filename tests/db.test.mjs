@@ -27,6 +27,10 @@ const timezoneMigration = readFileSync(
   new URL('../supabase/migrations/0.37.0-trip-timezone-snapshot.sql', import.meta.url),
   'utf8',
 );
+const paymentChannelMigration = readFileSync(
+  new URL('../supabase/migrations/0.38.0-payment-channels.sql', import.meta.url),
+  'utf8',
+);
 const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
@@ -897,6 +901,63 @@ await test('0.37.0 snapshots the trip zone and keeps old orders on their own zon
     'Asia/Tokyo', 'a refused write leaves the active trip unchanged');
 
   await pg('update public.trip_settings set admin_timezone = $1 where id = 1', ['Asia/Makassar']);
+});
+
+await test('payment channels are admin-managed, public only when active, and snapshotted on the order', async () => {
+  // The 0.37.0 test above re-ran its delta, which predates channels.
+  await db.exec(paymentChannelMigration);
+  const saved = asObj((await callAs('authenticated', ADMIN_ID,
+    'select to_jsonb(public.admin_save_payment_channel($1::jsonb)) as d',
+    [JSON.stringify({
+      kind: 'BANK', provider: 'BCA', label: 'Transfer BCA',
+      account_number: '1234567890', account_holder_name: 'Budi Santoso',
+      instructions: 'Kirim bukti transfer.', sort_order: 1,
+    })])).rows[0].d);
+  assert.equal(saved.kind, 'BANK');
+  assert.equal(saved.account_number, '1234567890');
+
+  const hidden = asObj((await callAs('authenticated', ADMIN_ID,
+    'select to_jsonb(public.admin_save_payment_channel($1::jsonb)) as d',
+    [JSON.stringify({
+      kind: 'EWALLET', provider: 'GoPay', label: 'GoPay Toko',
+      account_number: '081200000000', account_holder_name: 'Budi Santoso', is_active: false,
+    })])).rows[0].d);
+  assert.equal(hidden.is_active, false);
+
+  const publicRows = (await callAs('anon', null,
+    'select id, label from public.payment_channels order by label')).rows;
+  assert.deepEqual(publicRows.map((row) => row.label), ['Transfer BCA'],
+    'anon sees active rows only');
+  const adminRows = (await callAs('authenticated', ADMIN_ID,
+    'select label from public.payment_channels order by label')).rows;
+  assert.deepEqual(adminRows.map((row) => row.label), ['GoPay Toko', 'Transfer BCA'],
+    'an admin sees the inactive roster');
+
+  const inactiveDefault = await errorFrom('authenticated', ADMIN_ID,
+    'select public.admin_set_default_payment_channel($1::uuid)', [hidden.id]);
+  assert.equal(inactiveDefault?.hint, 'PAYMENT_DEFAULT_INACTIVE');
+  assert.equal((await pg('select default_payment_channel from public.trip_settings where id = 1'))
+    .rows[0].default_payment_channel, null, 'a refused default changes nothing');
+
+  await callAs('authenticated', ADMIN_ID,
+    'select public.admin_set_default_payment_channel($1::uuid)', [saved.id]);
+  assert.equal((await pg('select default_payment_channel from public.trip_settings where id = 1'))
+    .rows[0].default_payment_channel, saved.id, 'default channel stored');
+
+  const order = await submit({ payment_channel_id: saved.id });
+  assert.equal(order.payment_channel_id, saved.id, 'order returns channel id');
+  assert.equal(order.payment_channel.label, 'Transfer BCA');
+  assert.equal(order.payment_channel.account_number, '1234567890');
+  const seen = await lookup(order.order_code);
+  assert.equal(seen.payment_channel.label, 'Transfer BCA', 'the lookup reads the snapshot');
+  assert.equal(seen.customer_name, undefined, 'still no customer PII');
+
+  const directWrite = await errorFrom('anon', null,
+    "insert into public.payment_channels (kind, provider, label) values ('BANK', 'BCA', 'Nope')");
+  assert.equal(directWrite?.code, '42501', 'writes go through the admin RPC only');
+
+  await callAs('authenticated', ADMIN_ID,
+    'select public.admin_set_default_payment_channel(null::uuid)');
 });
 
 // Helper defined late so the RLS test reads naturally.

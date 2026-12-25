@@ -110,6 +110,8 @@ const migration032 = read('supabase/migrations/0.32.0-order-settlement.sql');
 const migration033 = read('supabase/migrations/0.33.0-terms-settlement-update.sql');
 const migration036 = read('supabase/migrations/0.36.0-lookup-rate-limit.sql');
 const migration037 = read('supabase/migrations/0.37.0-trip-timezone-snapshot.sql');
+const migration038 = read('supabase/migrations/0.38.0-payment-channels.sql');
+const migration0381 = read('supabase/migrations/0.38.1-payment-assets-storage.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -699,13 +701,11 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.37.0 redefined lookup_order (the per-order trip zone), so that delta —
-  // not the 0.36.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration037,
+    migration038,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.37.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.38.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -1188,7 +1188,7 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: migration037,
+    submit_jastip_order: migration038,
     admin_save_trip: migration037,
     admin_start_trip: migration037,
     admin_copy_products: migration021,
@@ -1793,15 +1793,12 @@ check('the panel offers the choice instead of a locked note', () => {
 });
 
 check('the DP/FULL choice is called Skema Pembayaran, not Metode Pembayaran', () => {
-  for (const [name, src] of [
-    ['index.html', html],
-    ['admin.html', adminHtml],
-    ['js/admin.js', adminSrc],
-    ['js/cek.js', cekSrc],
-    ['js/config.js', configSrc],
-  ]) {
-    assert.doesNotMatch(src, /Metode [Pp]embayaran/, `${name} still calls the choice a payment method`);
-  }
+  // 0.38.0 reserves "Metode Pembayaran" for the manual destination (bank/QRIS/
+  // e-wallet), so only the old scheme label is forbidden now.
+  assert.doesNotMatch(cekSrc, /Metode [Pp]embayaran/, 'the lookup still calls the scheme a payment method');
+  assert.doesNotMatch(html, /<legend[^>]*>Metode [Pp]embayaran/, 'the checkout scheme legend still calls it a payment method');
+  assert.doesNotMatch(adminHtml, /for="trip-default-scheme">Metode [Pp]embayaran/, 'the Trip setting still calls the scheme a payment method');
+  assert.match(adminHtml, /for="trip-default-scheme">Skema pembayaran default</, 'the Trip setting needs the new label');
   assert.match(html, />Skema Pembayaran</, 'the banner stat needs the new label');
   assert.match(html, />Skema pembayaran</, 'the checkout legend needs the new label');
   assert.match(adminHtml, />Skema pembayaran default</, 'the Trip setting needs the new label');
@@ -1809,6 +1806,21 @@ check('the DP/FULL choice is called Skema Pembayaran, not Metode Pembayaran', ()
   assert.match(adminHtml, />Simpan skema</, 'the order scheme save button needs the new label');
   assert.match(cekSrc, /invoiceRow\(`Skema: /, 'the lookup invoice prints Skema');
   assert.match(configSrc, /out\.push\(`Skema: /, 'the shared invoice text prints Skema');
+});
+
+check('payment channels have an admin tab and buyer radio cards', () => {
+  for (const id of [
+    'tab-metode', 'panel-metode', 'channel-form', 'channel-kind', 'channel-provider',
+    'channel-qr-file', 'channel-qr-url', 'channel-error', 'channels-body',
+    'channels-default', 'channel-submit',
+  ]) {
+    assert.ok(adminDoc.getElementById(id), `#${id} is missing from admin.html`);
+  }
+  assert.ok(doc.getElementById('checkout-channels'), 'the buyer channel block is missing');
+  assert.ok(doc.getElementById('tpl-payment-channel'), 'the buyer channel template is missing');
+  assert.match(appSrc, /fetchPaymentChannels/, 'the storefront reads the channel list');
+  assert.match(adminSrc, /admin_save_payment_channel/, 'the panel saves through the RPC');
+  assert.match(adminSrc, /setChannelAvailable/, 'the panel hides the tab on a pre-0.38 database');
 });
 
 check('the panel disables the select when 0.14.0 is missing', () => {
@@ -2501,8 +2513,8 @@ check('the order records consent without making it a server-side gate', () => {
 
 check('the newest order-RPC migration matches schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
-  assert.ok(sqlBlock(migration037, marker), '0.37.0 must redefine the RPC');
-  assert.equal(sqlBlock(migration037, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+  assert.ok(sqlBlock(migration038, marker), '0.38.0 must redefine the RPC');
+  assert.equal(sqlBlock(migration038, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================
@@ -3393,7 +3405,7 @@ check('cek.html shows fees and can print the invoice', () => {
 });
 
 check('the lookup invoice payload adds prices, fees and receipts, never PII', () => {
-  const fn = sqlBlock(migration037, 'create or replace function public.lookup_order');
+  const fn = sqlBlock(migration038, 'create or replace function public.lookup_order');
   for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'", "'purchase_receipts'", "'settled'", "'settled_at'"]) {
     assert.ok(fn.includes(key), `missing ${key}`);
   }

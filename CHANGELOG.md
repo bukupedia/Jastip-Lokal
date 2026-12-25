@@ -34,8 +34,8 @@ Versions track the build phases: the minor number moves when a phase lands, and
   ```
 
 - **The DP/FULL choice is labelled "Skema Pembayaran".** `Metode Pembayaran` is
-  reserved for actual payment channels (bank transfer, QRIS, cards), which do
-  not exist yet. The storefront checkout legend, the banner stat, the admin Trip
+  reserved for the actual payment channel (bank transfer, QRIS, e-wallet), added
+  in 0.38.0. The storefront checkout legend, the banner stat, the admin Trip
   form's default select, the per-order scheme dialog (title, save button, notes,
   toasts and `SCHEME_LOCKED` message) and the printed invoices (`Skema: …`) now
   read **Skema pembayaran** / **Skema pembayaran default** / **Simpan skema**.
@@ -72,6 +72,29 @@ Versions track the build phases: the minor number moves when a phase lands, and
   customized or blank row alone.
 
 ### Added
+
+- **Payment channels: bank transfer, static QRIS and e-wallet (0.38.0).**
+  `public.payment_channels` is the admin-managed list of destinations the buyer
+  can pay to. It replaces the two-slot `bank_accounts` selection with one
+  ordered, active/inactive list; the old table stays read-only for one release
+  and its visible rows are copied in once. Buyers see active rows only, through
+  RLS; every write goes through `admin_save_payment_channel()`,
+  `admin_set_payment_channel_active()`, `admin_delete_payment_channel()` and
+  `admin_set_default_payment_channel()` (all admin-only). `trip_settings.
+  default_payment_channel` is the checkout preselect, and `submit_jastip_order()`
+  accepts `payment_channel_id`, falling back to the active default and then the
+  first active row. The order stores an immutable `payment_channel` jsonb
+  snapshot next to `payment_channel_id`, so an old invoice keeps the account
+  number it showed even if the admin later edits or deletes the row.
+  `lookup_order()` returns the same public snapshot after code + phone match
+  and still no customer PII. Static QRIS images live in the public
+  `payment-assets` bucket (`0.38.1`); the admin panel has a new **Metode** tab
+  with the form, list and default selector, the buyer checkout renders the
+  radio cards with copy buttons, and `cek.html` prints the destination on the
+  invoice. Apply `supabase/migrations/0.38.0-payment-channels.sql` then
+  `0.38.1-payment-assets-storage.sql` before the frontend; a pre-0.38 project
+  falls back to the legacy bank list and hides the admin tab. `npm test` covers
+  the channel RPCs, active-only RLS, the default rule and the order snapshot.
 
 - **Per-trip timezone snapshots (0.37.0).** `trips.timezone` is now the
   authoritative display zone for the active trip and its orders; the Trip tab

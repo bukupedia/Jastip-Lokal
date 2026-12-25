@@ -101,6 +101,7 @@ const AdminApi = (() => {
   const TRIP_COLUMNS_NO_DEFAULT_COURIER = `${TRIP_COLUMNS_NO_TIMEZONE}, admin_timezone`;
   const TRIP_COLUMNS = `${TRIP_COLUMNS_NO_DEFAULT_COURIER}, default_courier`;
   const TRIP_COLUMNS_WITH_BRANDING = `${TRIP_COLUMNS}, branding`;
+  const TRIP_COLUMNS_WITH_PAYMENT_CHANNEL = `${TRIP_COLUMNS_WITH_BRANDING}, default_payment_channel`;
 
   /** Each settings column arrived in its own migration; the form hides it when absent. */
   let taglineSupported = false;
@@ -109,12 +110,14 @@ const AdminApi = (() => {
   let timezoneSupported = false;
   let defaultCourierSupported = false;
   let brandingSupported = false;
+  let paymentChannelSupported = false;
   const supportsTagline = () => taglineSupported;
   const supportsScheme = () => schemeSupported;
   const supportsTerms = () => termsSupported;
   const supportsTimezone = () => timezoneSupported;
   const supportsDefaultCourier = () => defaultCourierSupported;
   const supportsBranding = () => brandingSupported;
+  const supportsPaymentChannel = () => paymentChannelSupported;
 
   /**
    * 0.15.0 landed as one migration: Disiapkan, tracking on Dikirim, editable
@@ -227,8 +230,12 @@ const AdminApi = (() => {
    */
   const TRIP_COLUMN_SETS = [
     {
+      columns: TRIP_COLUMNS_WITH_PAYMENT_CHANNEL,
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true, branding: true, paymentChannel: true },
+    },
+    {
       columns: TRIP_COLUMNS_WITH_BRANDING,
-      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true, branding: true },
+      flags: { tagline: true, scheme: true, terms: true, timezone: true, defaultCourier: true, branding: true, paymentChannel: false },
     },
     {
       columns: TRIP_COLUMNS,
@@ -269,6 +276,7 @@ const AdminApi = (() => {
     timezoneSupported = flags.timezone;
     defaultCourierSupported = flags.defaultCourier;
     brandingSupported = flags.branding;
+    paymentChannelSupported = Boolean(flags.paymentChannel);
   };
 
   const fetchTrip = async () => {
@@ -1314,6 +1322,102 @@ const AdminApi = (() => {
     return sortBanks(Array.isArray(data) ? data : []);
   };
 
+  /* ---------------------------------------------------- payment channels */
+  const PAYMENT_CHANNELS_COLUMNS =
+    'id, kind, provider, label, account_number, account_holder_name, ' +
+    'qr_object_path, qr_image_url, instructions, is_active, sort_order, created_at, updated_at';
+  const QRIS_MAX_BYTES = 2 * 1024 * 1024;
+  const QRIS_MIME = ['image/jpeg', 'image/png', 'image/webp'];
+
+  const sortPaymentChannels = (rows) => [...rows].sort((left, right) => {
+    const leftSort = Number(left?.sort_order);
+    const rightSort = Number(right?.sort_order);
+    if (leftSort !== rightSort) return leftSort - rightSort;
+    return String(left?.created_at ?? '').localeCompare(String(right?.created_at ?? ''));
+  });
+
+  const fetchPaymentChannels = async () => {
+    const { data, error } = await getClient()
+      .from('payment_channels')
+      .select(PAYMENT_CHANNELS_COLUMNS)
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    return sortPaymentChannels(Array.isArray(data) ? data : []);
+  };
+
+  const savePaymentChannel = async (patch) => {
+    const { data, error } = await getClient().rpc('admin_save_payment_channel', {
+      p_patch: patch && typeof patch === 'object' ? patch : {},
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const setPaymentChannelActive = async (id, active) => {
+    const { data, error } = await getClient().rpc('admin_set_payment_channel_active', {
+      p_id: id,
+      p_active: Boolean(active),
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const deletePaymentChannel = async (id) => {
+    const { data, error } = await getClient().rpc('admin_delete_payment_channel', { p_id: id });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  const setDefaultPaymentChannel = async (id) => {
+    const { data, error } = await getClient().rpc('admin_set_default_payment_channel', {
+      p_id: id || null,
+    });
+    if (error) throw error;
+    return data ?? null;
+  };
+
+  /**
+   * QRIS images live in the public payment-assets bucket. The panel uploads
+   * first, then saves the public URL + object path through the RPC.
+   */
+  const uploadQrisImage = async (file) => {
+    if (!file) throw new Error('Pilih gambar QRIS dulu.');
+    if (!QRIS_MIME.includes(String(file.type ?? ''))) {
+      throw new Error('Gambar QRIS harus JPG, PNG, atau WebP.');
+    }
+    if (file.size > QRIS_MAX_BYTES) {
+      throw new Error('Ukuran gambar QRIS maksimal 2 MB.');
+    }
+
+    const client = getClient();
+    const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg';
+    const objectPath = `qris/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+    const { error } = await client.storage.from(PAYMENT_ASSET_BUCKET).upload(objectPath, file, {
+      cacheControl: '3600',
+      contentType: file.type,
+      upsert: false,
+    });
+    if (error) throw error;
+    const { data } = client.storage.from(PAYMENT_ASSET_BUCKET).getPublicUrl(objectPath);
+    return {
+      objectPath,
+      url: String(data?.publicUrl ?? ''),
+      mimeType: file.type,
+      byteSize: file.size,
+    };
+  };
+
+  const removePaymentAsset = async (objectPath) => {
+    if (!objectPath) return;
+    try {
+      const { error } = await getClient().storage.from(PAYMENT_ASSET_BUCKET).remove([objectPath]);
+      if (error) console.warn('[Admin] payment asset remove failed', error);
+    } catch (error) {
+      console.warn('[Admin] payment asset remove failed', error);
+    }
+  };
+
   /* ------------------------------------------------- categories and couriers */
   /** @param {'categories'|'couriers'} table */
   const fetchLookupRows = async (table) => {
@@ -1356,6 +1460,7 @@ const AdminApi = (() => {
     setTripArchived, supportsTripScaling, tripScalingKnown, tripScalingMissing, startTrip, isMissingSchema,
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier, supportsBranding,
+    supportsPaymentChannel,
     supportsTripTimezone, supportsOrderTimezone,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     fetchDashboard,
@@ -1370,6 +1475,8 @@ const AdminApi = (() => {
     fetchMessageTemplates, saveMessageTemplates,
     fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
     saveBankSelection,
+    fetchPaymentChannels, savePaymentChannel, setPaymentChannelActive,
+    deletePaymentChannel, setDefaultPaymentChannel, uploadQrisImage, removePaymentAsset,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
     fetchProducts, countProducts, fetchProductsByIds, fetchProductsByTrip,
     createProduct, updateProduct, restoreProduct, deleteProduct,
@@ -1414,6 +1521,7 @@ const AdminStore = (() => {
     templatesLoaded: false,  // false when the overrides could not be read
     lookups: { categories: [], couriers: [] },
     bankAccounts: [],
+    paymentChannels: [],
     editingBankId: null,
     editingId: null,
     // Ringkasan (0.35.0). `dashboardSupported` is tri-state: null until the
@@ -1471,6 +1579,7 @@ const AdminStore = (() => {
       templatesLoaded: false,
       lookups: { categories: [], couriers: [] },
       bankAccounts: [],
+      paymentChannels: [],
       editingBankId: null,
       editingId: null,
       loaded: false,
@@ -1557,6 +1666,14 @@ const AdminUI = (() => {
       'bank-name', 'bank-holder', 'bank-holder-note', 'bank-number', 'bank-limit-note',
       'bank-error', 'bank-error-text', 'bank-submit',
       'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
+      'panel-metode', 'channel-note', 'channel-form', 'channel-form-title', 'channel-cancel',
+      'channel-id', 'channel-kind', 'channel-provider', 'channel-label', 'channel-number',
+      'channel-holder', 'channel-instructions', 'channel-active', 'channel-sort',
+      'channel-account-fields', 'channel-qris-fields',
+      'channel-qr-file', 'channel-qr-url', 'channel-qr-path', 'channel-qr-preview', 'channel-qr-note',
+      'channel-limit-note', 'channel-error', 'channel-error-text', 'channel-submit',
+      'channel-submit-spinner', 'channel-submit-label', 'channels-count', 'channels-body',
+      'channels-empty', 'channels-default', 'channels-default-label',
       'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-field', 'setting-timezone-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
@@ -1615,6 +1732,7 @@ const AdminUI = (() => {
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
       pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
       bank: els.panelBank, setting: els.panelSetting, tampilan: els.panelTampilan,
+      metode: els.panelMetode,
     };
   };
 
@@ -3269,6 +3387,23 @@ const AdminUI = (() => {
     els.bankCancel?.classList.add('hidden');
     if (els.banksCount) els.banksCount.textContent = '';
     els.banksEmpty?.classList.add('hidden');
+    // Same rule for payment destinations: a provider label or account number
+    // must not survive a sign-out in the hidden panel.
+    channelRows = [];
+    els.channelsBody?.replaceChildren();
+    els.channelsDefault?.replaceChildren();
+    els.channelForm?.reset();
+    if (els.channelId) els.channelId.value = '';
+    if (els.channelFormTitle) els.channelFormTitle.textContent = 'Tambah Metode Pembayaran';
+    if (els.channelSubmitLabel) els.channelSubmitLabel.textContent = 'Tambah metode';
+    els.channelCancel?.classList.add('hidden');
+    if (els.channelsCount) els.channelsCount.textContent = '';
+    els.channelsEmpty?.classList.add('hidden');
+    if (els.channelQrPreview) {
+      els.channelQrPreview.removeAttribute('src');
+      els.channelQrPreview.classList.add('hidden');
+    }
+    showChannelError('');
     els.categoryList?.replaceChildren();
     els.courierList?.replaceChildren();
     if (els.categoryList) els.categoryList.dataset.stamp = '';
@@ -3633,6 +3768,199 @@ const AdminUI = (() => {
 
     els.banksBody.replaceChildren(fragment);
     syncBankFormState();
+  };
+
+  let channelRows = [];
+
+  const showChannelError = (message) => {
+    const text = String(message ?? '').trim();
+    els.channelError?.classList.toggle('hidden', !text);
+    if (els.channelError) els.channelError.textContent = text;
+  };
+
+  const channelKindOf = () => normalizePaymentChannelKind(els.channelKind?.value);
+  const isQrisForm = () => channelKindOf() === PAYMENT_CHANNEL_KINDS.QRIS;
+
+  const syncChannelFormState = () => {
+    const qris = isQrisForm();
+    els.channelAccountFields?.classList.toggle('hidden', qris);
+    els.channelQrisFields?.classList.toggle('hidden', !qris);
+    if (els.channelQrNote) {
+      els.channelQrNote.textContent = qris
+        ? 'Unggah gambar QRIS (JPG/PNG/WebP, maks 2 MB) atau tempel URL https:// gambar.'
+        : '';
+      els.channelQrNote.classList.toggle('hidden', !qris);
+    }
+    if (els.channelLimitNote) {
+      const full = channelRows.length >= PAYMENT_CHANNEL_LIMIT;
+      els.channelLimitNote.textContent = full
+        ? `Maksimal ${PAYMENT_CHANNEL_LIMIT} metode pembayaran. Hapus salah satu yang tidak dipakai dulu.`
+        : '';
+      els.channelLimitNote.classList.toggle('hidden', !full);
+    }
+  };
+
+  const setChannelBusy = (busy) => {
+    if (els.channelSubmit) {
+      els.channelSubmit.disabled = busy;
+      els.channelSubmit.setAttribute('aria-busy', String(busy));
+    }
+    els.channelSubmitSpinner?.classList.toggle('hidden', !busy);
+    if (els.channelSubmitLabel) {
+      els.channelSubmitLabel.textContent = busy
+        ? 'Menyimpan…'
+        : (String(els.channelId?.value ?? '').trim() ? 'Simpan perubahan' : 'Tambah metode');
+    }
+    if (!busy) syncChannelFormState();
+  };
+
+  const renderChannelForm = (channel) => {
+    const editing = Boolean(channel?.id);
+    if (els.channelFormTitle) els.channelFormTitle.textContent = editing ? 'Ubah Metode Pembayaran' : 'Tambah Metode Pembayaran';
+    if (els.channelId) els.channelId.value = editing ? String(channel.id) : '';
+    if (els.channelKind) els.channelKind.value = editing ? String(channel.kind ?? 'BANK') : PAYMENT_CHANNEL_KINDS.BANK;
+    if (els.channelProvider) els.channelProvider.value = editing ? String(channel.provider ?? '') : '';
+    if (els.channelLabel) els.channelLabel.value = editing ? String(channel.label ?? '') : '';
+    if (els.channelNumber) els.channelNumber.value = editing ? String(channel.account_number ?? '') : '';
+    if (els.channelHolder) els.channelHolder.value = editing ? String(channel.account_holder_name ?? '') : '';
+    if (els.channelInstructions) els.channelInstructions.value = editing ? String(channel.instructions ?? '') : '';
+    if (els.channelActive) els.channelActive.checked = editing ? channel.is_active !== false : true;
+    if (els.channelSort) els.channelSort.value = editing ? String(channel.sort_order ?? 0) : '0';
+    if (els.channelQrUrl) els.channelQrUrl.value = editing ? String(channel.qr_image_url ?? '') : '';
+    if (els.channelQrPath) els.channelQrPath.value = editing ? String(channel.qr_object_path ?? '') : '';
+    if (els.channelQrFile) els.channelQrFile.value = '';
+    if (els.channelQrPreview) {
+      const url = safeImageUrl(els.channelQrUrl?.value);
+      els.channelQrPreview.classList.toggle('hidden', !url);
+      if (url) els.channelQrPreview.src = url;
+      else els.channelQrPreview.removeAttribute('src');
+    }
+    els.channelCancel?.classList.toggle('hidden', !editing);
+    showChannelError('');
+    setChannelBusy(false);
+  };
+
+  const setChannelAvailable = (available) => {
+    if (els.channelNote) {
+      els.channelNote.textContent = available
+        ? ''
+        : 'Tabel metode pembayaran belum ada. Jalankan supabase/migrations/0.38.0-payment-channels.sql, lalu muat ulang.';
+      els.channelNote.classList.toggle('hidden', available);
+    }
+    if (available) {
+      renderChannelList(channelRows, AdminStore.get().trip?.default_payment_channel ?? null);
+      return;
+    }
+    [
+      els.channelKind, els.channelProvider, els.channelLabel, els.channelNumber,
+      els.channelHolder, els.channelInstructions, els.channelActive, els.channelSort,
+      els.channelQrFile, els.channelQrUrl, els.channelSubmit, els.channelsDefault,
+    ].forEach((node) => { if (node) node.disabled = true; });
+    els.channelsBody?.querySelectorAll('input, button, select').forEach((node) => { node.disabled = true; });
+  };
+
+  const renderChannelList = (rows, defaultId = null) => {
+    if (!els.channelsBody) return;
+    const list = Array.isArray(rows) ? rows : [];
+    channelRows = list;
+    if (els.channelsCount) {
+      els.channelsCount.textContent = list.length
+        ? `${list.length}/${PAYMENT_CHANNEL_LIMIT} metode · ${list.filter((row) => row.is_active).length} aktif`
+        : '';
+    }
+    els.channelsEmpty?.classList.toggle('hidden', list.length > 0);
+
+    const activeRows = list.filter((row) => row.is_active);
+    if (els.channelsDefault) {
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'Tanpa default (pilih otomatis)';
+      none.selected = !defaultId;
+      const options = activeRows.map((row) => {
+        const option = document.createElement('option');
+        option.value = String(row.id);
+        option.textContent = String(row.label ?? row.provider ?? 'Metode');
+        option.selected = String(row.id) === String(defaultId ?? '');
+        return option;
+      });
+      if (!activeRows.length) {
+        const empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'Belum ada metode aktif';
+        empty.selected = true;
+        options.push(empty);
+      }
+      els.channelsDefault.replaceChildren(none, ...options);
+      if (!activeRows.length) els.channelsDefault.value = '';
+    }
+
+    const fragment = document.createDocumentFragment();
+    list.forEach((channel) => {
+      const row = document.createElement('tr');
+      row.className = 'border-t border-slate-100 align-middle';
+      row.dataset.channelId = String(channel.id ?? '');
+
+      const name = document.createElement('td');
+      name.className = 'px-3 py-3';
+      const title = document.createElement('p');
+      title.className = 'text-sm font-semibold text-slate-800';
+      title.textContent = String(channel.label ?? '—');
+      const meta = document.createElement('p');
+      meta.className = 'text-[11px] text-slate-500';
+      meta.textContent = [channel.provider, normalizePaymentChannelKind(channel.kind)
+        ? paymentChannelKindLabel(channel) : ''].filter(Boolean).join(' · ');
+      name.append(title, meta);
+
+      const detail = document.createElement('td');
+      detail.className = 'px-3 py-3 text-xs text-slate-600';
+      detail.textContent = normalizePaymentChannelKind(channel.kind) === PAYMENT_CHANNEL_KINDS.QRIS
+        ? (channel.qr_image_url ? 'Gambar QRIS tersedia' : 'Gambar QRIS belum ada')
+        : formatPaymentChannel(channel) || '—';
+
+      const stateCell = document.createElement('td');
+      stateCell.className = 'px-3 py-3';
+      const badge = document.createElement('span');
+      const active = channel.is_active === true;
+      badge.className = active
+        ? 'rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700'
+        : 'rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-500';
+      badge.textContent = active ? 'Aktif' : 'Nonaktif';
+      stateCell.append(badge);
+      if (String(channel.id) === String(defaultId ?? '')) {
+        const def = document.createElement('span');
+        def.className = 'ml-1 rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-bold text-brand-700';
+        def.textContent = 'Default';
+        stateCell.append(def);
+      }
+
+      const actions = document.createElement('td');
+      actions.className = 'whitespace-nowrap px-3 py-3 text-right';
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'btn-ghost px-3 py-1.5 text-xs';
+      edit.dataset.channelAction = 'edit';
+      edit.textContent = 'Ubah';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'btn-ghost px-3 py-1.5 text-xs';
+      toggle.dataset.channelAction = 'toggle';
+      toggle.dataset.active = active ? '1' : '0';
+      toggle.textContent = active ? 'Nonaktifkan' : 'Aktifkan';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-danger px-3 py-1.5 text-xs';
+      remove.dataset.channelAction = 'delete';
+      remove.textContent = 'Hapus';
+      remove.disabled = active;
+      remove.title = active ? 'Nonaktifkan dulu sebelum menghapus.' : '';
+      actions.append(edit, toggle, remove);
+
+      row.append(name, detail, stateCell, actions);
+      fragment.append(row);
+    });
+
+    els.channelsBody.replaceChildren(fragment);
+    syncChannelFormState();
   };
 
   const setTemplatesAvailable = (available) => {
@@ -4906,6 +5234,12 @@ const AdminUI = (() => {
     setBankAvailable,
     setBankHolderAvailable,
     renderBankList,
+    showChannelError,
+    setChannelBusy,
+    renderChannelForm,
+    setChannelAvailable,
+    renderChannelList,
+    syncChannelFormState,
     renderLookupList,
     showLookupError,
     setLookupBusy,
@@ -4998,6 +5332,7 @@ const AdminApp = (() => {
   const busy = {
     login: false, trip: false, startTrip: false, settings: false, branding: false,
     product: false, copy: false, orders: false, bank: false, defaultCourier: false,
+    channel: false,
   };
   let authSubscription = null;
   let ordersReloadQueued = false;
@@ -5122,6 +5457,11 @@ const AdminApp = (() => {
     if (error?.hint === 'BANK_ACTIVE') return 'Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.';
     if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
     if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
+    if (error?.hint === 'PAYMENT_CHANNEL_NOT_FOUND') return 'Metode pembayaran sudah tidak ada. Muat ulang halaman.';
+    if (error?.hint === 'PAYMENT_CHANNEL_INACTIVE') return 'Metode pembayaran sudah tidak aktif. Pilih yang aktif di checkout.';
+    if (error?.hint === 'PAYMENT_DEFAULT_INACTIVE') return 'Aktifkan metode ini dulu sebelum menjadikannya default.';
+    if (error?.hint === 'CHANNEL_LIMIT_REACHED') return `Maksimal ${PAYMENT_CHANNEL_LIMIT} metode pembayaran. Hapus salah satu dulu.`;
+    if (error?.hint === 'QRIS_ACTIVE_CONFLICT') return 'Hanya satu QRIS yang boleh aktif. Nonaktifkan QRIS lain dulu.';
     if (error?.hint === 'ORDER_FINAL') return 'Pesanan yang sudah selesai atau dibatalkan tidak bisa diubah.';
     if (error?.hint === 'SCHEME_LOCKED') return 'Skema pembayaran terkunci setelah pembayaran pertama.';
     if (error?.hint === 'TRIP_ARCHIVED') return 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.';
@@ -5197,7 +5537,7 @@ const AdminApp = (() => {
 
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
-    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult, dashboardResult] = await Promise.allSettled([
+    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult, channelsResult, dashboardResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts({ ...productsQuery, archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
@@ -5206,6 +5546,7 @@ const AdminApp = (() => {
       AdminApi.fetchTrips({ search: tripsQuery.search, limit: AdminApi.TRIP_PAGE_SIZE, offset: tripOffset, includeArchived: tripsQuery.includeArchived }),
       AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true }),
       AdminApi.fetchBankAccounts(),
+      AdminApi.fetchPaymentChannels(),
       AdminApi.fetchDashboard({ tripId: dashboardTripId }),
     ]);
     // Signed out (or replaced by another session) while the reads were running:
@@ -5242,6 +5583,8 @@ const AdminApp = (() => {
     // 0.11.0 is missing when the columns answered.
     const attribution = orders.attribution !== false;
     const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
+    const paymentChannels = channelsResult.status === 'fulfilled' ? channelsResult.value : [];
+    const paymentChannelsSupported = channelsResult.status === 'fulfilled';
     const activeTotal = countsResult.status === 'fulfilled'
       ? counts.active
       : products.rows.filter((product) => !product.archived_at).length;
@@ -5293,6 +5636,7 @@ const AdminApp = (() => {
       ...orderState,
       ...dashboardState,
       bankAccounts,
+      paymentChannels,
       loaded: true,
     });
 
@@ -5341,6 +5685,8 @@ const AdminApp = (() => {
     AdminUI.setBankAvailable(features.banks);
     if (features.banks) AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
     AdminUI.renderBankList(bankAccounts);
+    AdminUI.setChannelAvailable(paymentChannelsSupported);
+    AdminUI.renderChannelList(paymentChannels, tripForForm?.default_payment_channel ?? null);
 
     if (features.templates) {
       try {
@@ -7163,6 +7509,235 @@ const AdminApp = (() => {
     }
   };
 
+  /* ------------------------------------------------------ payment channels */
+  const refreshChannels = async () => {
+    const session = AdminStore.get().session;
+    if (!session) return;
+    try {
+      const rows = await AdminApi.fetchPaymentChannels();
+      if (AdminStore.get().session !== session) return;
+      AdminStore.set({ paymentChannels: rows });
+      AdminUI.setChannelAvailable(true);
+      AdminUI.renderChannelList(rows, AdminStore.get().trip?.default_payment_channel ?? null);
+    } catch (error) {
+      if (AdminStore.get().session !== session) return;
+      console.error('[Admin] fetchPaymentChannels failed', error);
+      AdminUI.setChannelAvailable(false);
+    }
+  };
+
+  const readChannelForm = () => {
+    const kind = normalizePaymentChannelKind(els.channelKind?.value);
+    const provider = String(els.channelProvider?.value ?? '').replace(/\s+/g, ' ').trim();
+    const label = String(els.channelLabel?.value ?? '').replace(/\s+/g, ' ').trim();
+    const number = String(els.channelNumber?.value ?? '').replace(/\s+/g, ' ').trim();
+    const holder = String(els.channelHolder?.value ?? '').replace(/\s+/g, ' ').trim();
+    const instructions = String(els.channelInstructions?.value ?? '').trim();
+    const sortRaw = String(els.channelSort?.value ?? '').trim();
+    const sortOrder = sortRaw === '' ? 0 : Number(sortRaw);
+    const qris = kind === PAYMENT_CHANNEL_KINDS.QRIS;
+    const qrUrl = qris ? String(els.channelQrUrl?.value ?? '').trim() : '';
+    const qrPath = qris ? String(els.channelQrPath?.value ?? '').trim() : '';
+
+    if (!kind) {
+      return { ok: false, message: 'Pilih jenis metode pembayaran.', focus: els.channelKind };
+    }
+    if (provider.length < 1 || provider.length > 60) {
+      return { ok: false, message: 'Nama penyedia harus 1-60 karakter.', focus: els.channelProvider };
+    }
+    if (label.length < 1 || label.length > 80) {
+      return { ok: false, message: 'Label metode harus 1-80 karakter.', focus: els.channelLabel };
+    }
+    if (qris) {
+      if (!safeImageUrl(qrUrl)) {
+        return { ok: false, message: 'QRIS wajib punya gambar https://. Unggah file atau tempel URL.', focus: els.channelQrUrl };
+      }
+    } else {
+      if (number.length < 4 || number.length > 40) {
+        return { ok: false, message: 'Nomor rekening/tujuan harus 4-40 karakter.', focus: els.channelNumber };
+      }
+      if (holder.length < 1 || holder.length > 80) {
+        return { ok: false, message: 'Nama pemilik harus 1-80 karakter.', focus: els.channelHolder };
+      }
+    }
+    if (instructions.length > 500) {
+      return { ok: false, message: 'Instruksi maksimal 500 karakter.', focus: els.channelInstructions };
+    }
+    if (!Number.isFinite(sortOrder) || sortOrder < 0 || sortOrder > 9999) {
+      return { ok: false, message: 'Urutan harus 0-9999.', focus: els.channelSort };
+    }
+
+    return {
+      ok: true,
+      patch: {
+        ...(String(els.channelId?.value ?? '').trim() ? { id: String(els.channelId.value).trim() } : {}),
+        kind,
+        provider,
+        label,
+        account_number: qris ? null : number,
+        account_holder_name: qris ? null : holder,
+        qr_object_path: qris ? (qrPath || null) : null,
+        qr_image_url: qris ? qrUrl : null,
+        instructions: instructions || null,
+        is_active: Boolean(els.channelActive?.checked),
+        sort_order: Math.trunc(sortOrder),
+      },
+    };
+  };
+
+  const handleChannelSubmit = async (event) => {
+    event.preventDefault();
+    if (busy.channel) return;
+
+    const values = readChannelForm();
+    if (!values.ok) {
+      AdminUI.showChannelError(values.message);
+      values.focus?.focus();
+      return;
+    }
+
+    const id = String(els.channelId?.value ?? '').trim();
+    if (!id && AdminStore.get().paymentChannels.length >= PAYMENT_CHANNEL_LIMIT) {
+      AdminUI.showChannelError(`Maksimal ${PAYMENT_CHANNEL_LIMIT} metode pembayaran. Hapus salah satu dulu.`);
+      return;
+    }
+    const previous = id
+      ? AdminStore.get().paymentChannels.find((item) => String(item.id) === id)
+      : null;
+
+    busy.channel = true;
+    AdminUI.setChannelBusy(true);
+    AdminUI.showChannelError('');
+
+    try {
+      await AdminApi.savePaymentChannel(values.patch);
+      if (previous?.qr_object_path && previous.qr_object_path !== values.patch.qr_object_path) {
+        await AdminApi.removePaymentAsset(previous.qr_object_path);
+      }
+      AdminUI.renderChannelForm(null);
+      await refreshChannels();
+      AdminUI.showToast(id ? 'Metode pembayaran diperbarui.' : 'Metode pembayaran ditambahkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] savePaymentChannel failed', error);
+      AdminUI.showChannelError(mapDbError(error));
+    } finally {
+      busy.channel = false;
+      AdminUI.setChannelBusy(false);
+    }
+  };
+
+  const startEditChannel = (channelId) => {
+    const channel = AdminStore.get().paymentChannels.find((item) => String(item.id) === String(channelId));
+    if (!channel) {
+      AdminUI.showToast('Metode pembayaran tidak ditemukan. Muat ulang halaman.', 'error');
+      return;
+    }
+    AdminUI.renderChannelForm(channel);
+    AdminUI.selectTab('metode');
+    els.channelForm?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    window.setTimeout(() => els.channelProvider?.focus(), 220);
+  };
+
+  const cancelEditChannel = () => AdminUI.renderChannelForm(null);
+
+  const resetChannelDeleteButton = (button) => {
+    delete button.dataset.armed;
+    button.textContent = 'Hapus';
+    button.classList.remove('!border-rose-600', '!bg-rose-600', '!text-white');
+    button.setAttribute('aria-label', 'Hapus metode pembayaran');
+  };
+
+  const armChannelDeleteButton = (button) => {
+    button.dataset.armed = '1';
+    button.textContent = 'Yakin?';
+    button.classList.add('!border-rose-600', '!bg-rose-600', '!text-white');
+    button.setAttribute('aria-label', 'Klik lagi untuk menghapus metode pembayaran');
+    window.setTimeout(() => {
+      if (button.isConnected && button.dataset.armed === '1') resetChannelDeleteButton(button);
+    }, 4000);
+  };
+
+  const deleteChannel = async (channelId, button) => {
+    const channel = AdminStore.get().paymentChannels.find((item) => String(item.id) === String(channelId));
+    if (channel?.is_active) {
+      AdminUI.showChannelError('Nonaktifkan metode ini dulu sebelum menghapusnya.');
+      return;
+    }
+    if (button?.disabled) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await AdminApi.deletePaymentChannel(channelId);
+      if (channel?.qr_object_path) await AdminApi.removePaymentAsset(channel.qr_object_path);
+      if (String(els.channelId?.value ?? '') === String(channelId)) AdminUI.renderChannelForm(null);
+      await refreshChannels();
+      AdminUI.showToast('Metode pembayaran dihapus.', 'success');
+    } catch (error) {
+      console.error('[Admin] deletePaymentChannel failed', error);
+      AdminUI.showChannelError(mapDbError(error));
+      if (button) {
+        button.disabled = false;
+        resetChannelDeleteButton(button);
+      }
+    }
+  };
+
+  const toggleChannel = async (channelId, button) => {
+    if (button?.disabled) return;
+    const channel = AdminStore.get().paymentChannels.find((item) => String(item.id) === String(channelId));
+    if (!channel) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await AdminApi.setPaymentChannelActive(channelId, !channel.is_active);
+      const trip = AdminStore.get().trip;
+      if (channel.is_active && String(trip?.default_payment_channel ?? '') === String(channelId)) {
+        AdminStore.set({ trip: { ...trip, default_payment_channel: null } });
+      }
+      await refreshChannels();
+      AdminUI.showToast(channel.is_active ? 'Metode pembayaran dinonaktifkan.' : 'Metode pembayaran diaktifkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] setPaymentChannelActive failed', error);
+      AdminUI.showChannelError(mapDbError(error));
+      if (button) button.disabled = false;
+    }
+  };
+
+  const saveDefaultChannel = async (channelId) => {
+    try {
+      await AdminApi.setDefaultPaymentChannel(channelId || null);
+      const trip = AdminStore.get().trip;
+      if (trip) AdminStore.set({ trip: { ...trip, default_payment_channel: channelId || null } });
+      AdminUI.renderChannelList(AdminStore.get().paymentChannels, channelId || null);
+      AdminUI.showToast(channelId ? 'Metode pembayaran default disimpan.' : 'Default mengikuti urutan aktif.', 'success');
+    } catch (error) {
+      console.error('[Admin] setDefaultPaymentChannel failed', error);
+      AdminUI.showChannelError(mapDbError(error));
+    }
+  };
+
+  const handleChannelQrUpload = async (file) => {
+    if (!file) return;
+    AdminUI.showChannelError('');
+    try {
+      const uploaded = await AdminApi.uploadQrisImage(file);
+      if (els.channelQrUrl) els.channelQrUrl.value = uploaded.url;
+      if (els.channelQrPath) els.channelQrPath.value = uploaded.objectPath;
+      if (els.channelQrPreview) {
+        els.channelQrPreview.src = uploaded.url;
+        els.channelQrPreview.classList.remove('hidden');
+      }
+      AdminUI.showToast('Gambar QRIS diunggah. Klik Simpan perubahan untuk menerapkan.', 'success');
+    } catch (error) {
+      console.error('[Admin] uploadQrisImage failed', error);
+      AdminUI.showChannelError(mapDbError(error));
+    }
+  };
+
   const lookupLabel = (kind) => (kind === 'categories' ? 'Kategori' : 'Kurir');
 
   const refreshLookups = async () => {
@@ -8020,6 +8595,34 @@ const AdminApp = (() => {
     els.banksBody?.addEventListener('change', (event) => {
       const checkbox = event.target.closest('[data-bank-select]');
       if (checkbox) handleBankSelection(checkbox);
+    });
+
+    els.channelForm?.addEventListener('submit', handleChannelSubmit);
+    els.channelCancel?.addEventListener('click', cancelEditChannel);
+    els.channelKind?.addEventListener('change', () => AdminUI.syncChannelFormState());
+    els.channelQrFile?.addEventListener('change', () => {
+      handleChannelQrUpload(els.channelQrFile.files?.[0]);
+    });
+    els.channelQrUrl?.addEventListener('input', () => {
+      if (els.channelQrPath) els.channelQrPath.value = '';
+      if (!els.channelQrPreview) return;
+      const url = safeImageUrl(els.channelQrUrl.value);
+      els.channelQrPreview.classList.toggle('hidden', !url);
+      if (url) els.channelQrPreview.src = url;
+      else els.channelQrPreview.removeAttribute('src');
+    });
+    els.channelsDefault?.addEventListener('change', () => saveDefaultChannel(els.channelsDefault.value));
+    els.channelsBody?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-channel-action]');
+      if (!button) return;
+      const channelId = button.closest('[data-channel-id]')?.dataset.channelId;
+      if (!channelId) return;
+      if (button.dataset.channelAction === 'edit') startEditChannel(channelId);
+      else if (button.dataset.channelAction === 'toggle') toggleChannel(channelId, button);
+      else if (button.dataset.channelAction === 'delete') {
+        if (button.dataset.armed === '1') deleteChannel(channelId, button);
+        else armChannelDeleteButton(button);
+      }
     });
 
     els.productsBody?.addEventListener('click', (event) => {

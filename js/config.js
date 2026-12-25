@@ -127,6 +127,95 @@ function normalizePaymentScheme(value) {
 }
 
 /**
+ * Manual payment destinations. `payment_scheme` decides how much is due;
+ * these decide where the buyer sends it. Phase 1 has no gateway.
+ */
+const PAYMENT_CHANNEL_KINDS = Object.freeze({
+  BANK: 'BANK',
+  QRIS: 'QRIS',
+  EWALLET: 'EWALLET',
+});
+
+const PAYMENT_CHANNEL_KIND_LABELS = Object.freeze({
+  BANK: 'Transfer bank',
+  QRIS: 'QRIS',
+  EWALLET: 'E-wallet',
+});
+
+const PAYMENT_CHANNEL_LIMIT = 10;
+const PAYMENT_ASSET_BUCKET = 'payment-assets';
+
+/** @param {unknown} value @returns {'BANK'|'QRIS'|'EWALLET'|''} */
+function normalizePaymentChannelKind(value) {
+  const kind = String(value ?? '').trim().toUpperCase();
+  return Object.hasOwn(PAYMENT_CHANNEL_KINDS, kind) ? kind : '';
+}
+
+/**
+ * One safe shape for a live row or an order snapshot. Unknown kinds and rows
+ * without a label are ignored rather than rendered as a broken card.
+ * @param {object|null|undefined} value
+ * @returns {{id: string, kind: string, provider: string, label: string,
+ *            accountNumber: string, accountHolderName: string,
+ *            qrImageUrl: string, instructions: string}|null}
+ */
+function normalizePaymentChannel(value) {
+  if (!value || typeof value !== 'object') return null;
+  const kind = normalizePaymentChannelKind(value.kind);
+  if (!kind) return null;
+  const provider = String(value.provider ?? '').trim().slice(0, 60);
+  const label = String(value.label ?? value.name ?? '').trim().slice(0, 80);
+  if (!label) return null;
+  const accountNumber = String(
+    value.accountNumber ?? value.account_number ?? ''
+  ).trim().slice(0, 40);
+  const accountHolderName = String(
+    value.accountHolderName ?? value.account_holder_name ?? ''
+  ).trim().slice(0, 80);
+  const instructions = String(value.instructions ?? '').trim().slice(0, 500);
+  const qrImageUrl = kind === PAYMENT_CHANNEL_KINDS.QRIS
+    ? safeImageUrl(value.qrImageUrl ?? value.qr_image_url)
+    : '';
+
+  return {
+    id: String(value.id ?? '').trim(),
+    kind,
+    provider,
+    label,
+    accountNumber,
+    accountHolderName,
+    qrImageUrl,
+    instructions,
+  };
+}
+
+const paymentChannelKindLabel = (channel) => (
+  PAYMENT_CHANNEL_KIND_LABELS[normalizePaymentChannelKind(channel?.kind)] ?? 'Metode pembayaran'
+);
+
+/** "BCA 1234567890 a.n. Budi" / "QRIS" */
+function formatPaymentChannel(channel) {
+  const value = normalizePaymentChannel(channel);
+  if (!value) return '';
+  if (value.kind === PAYMENT_CHANNEL_KINDS.QRIS) return value.label || 'QRIS';
+  return [
+    [value.provider, value.accountNumber].filter(Boolean).join(' '),
+    value.accountHolderName ? `a.n. ${value.accountHolderName}` : '',
+  ].filter(Boolean).join(' ');
+}
+
+/** Buyer-facing instructions, with a useful fallback for a sparse row. */
+function paymentChannelInstructions(channel) {
+  const value = normalizePaymentChannel(channel);
+  if (!value) return '';
+  if (value.instructions) return value.instructions;
+  if (value.kind === PAYMENT_CHANNEL_KINDS.QRIS) {
+    return 'Scan gambar QRIS ini dengan aplikasi pembayaran, lalu simpan bukti pembayarannya.';
+  }
+  return `Transfer ke ${formatPaymentChannel(value)}, lalu simpan bukti transfernya.`;
+}
+
+/**
  * True when the placeholders above have been replaced with real values.
  * @returns {boolean}
  */
@@ -1200,6 +1289,9 @@ function invoiceSummary(order, options = {}) {
     ? options.productName
     : (id) => String(id ?? '');
   const scheme = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
+  const paymentChannel = normalizePaymentChannel(
+    order?.payment_channel ?? options.paymentChannel
+  );
   const status = String(order?.status ?? '');
   const timeZone = normalizeTimezone(
     order?.trip_timezone ?? options.timeZone ?? getDisplayTimezone()
@@ -1255,6 +1347,10 @@ function invoiceSummary(order, options = {}) {
     scheme,
     statusText: statusLabel(status, scheme),
     schemeText: scheme === PAYMENT.FULL ? 'Pembayaran penuh' : 'DP 50%',
+    paymentChannel,
+    paymentChannelText: paymentChannel ? formatPaymentChannel(paymentChannel) : '',
+    paymentChannelInstructions: paymentChannel ? paymentChannelInstructions(paymentChannel) : '',
+    paymentChannelKind: paymentChannel?.kind ?? '',
     siteName: branding.site_name,
     invoiceNote: branding.invoice_note,
     timeZone,
@@ -1322,6 +1418,10 @@ function invoiceText(summary) {
   }
   out.push(`Total: ${formatRupiah(summary.total)}`);
   out.push(`Skema: ${summary.schemeText}`);
+  if (summary.paymentChannelText) out.push(`Metode: ${summary.paymentChannelText}`);
+  if (summary.paymentChannelKind === PAYMENT_CHANNEL_KINDS.QRIS && summary.paymentChannel?.qrImageUrl) {
+    out.push(`Gambar QRIS: ${summary.paymentChannel.qrImageUrl}`);
+  }
   out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
   if (summary.settled && summary.settledAt) {
     out.push(`Lunas pada: ${formatDateTimeId(summary.settledAt, { timeZone: summary.timeZone })}`);
@@ -1483,6 +1583,9 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'akun_bank', label: 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank' },
   { token: 'akun_bank_1', label: 'Rekening terpilih 1' },
   { token: 'akun_bank_2', label: 'Rekening terpilih 2' },
+  { token: 'metode_pembayaran', label: 'Metode pembayaran pesanan (bank, QRIS, atau e-wallet)' },
+  { token: 'instruksi_pembayaran', label: 'Instruksi pembayaran lengkap untuk metode pesanan' },
+  { token: 'qris_url', label: 'Link gambar QRIS pesanan (— jika bukan QRIS)' },
   { token: 'kurir', label: 'Kurir' },
   { token: 'resi', label: 'Nomor resi' },
   { token: 'link', label: 'Link tracking kurir' },
@@ -1522,6 +1625,13 @@ const MESSAGE_TEMPLATES = Object.freeze([
     label: 'Pembayaran diterima',
     statuses: ['DP_PAID'],
     body: 'Halo {{nama}}, pembayaran pesanan {{kode}} sudah kami terima. Barang akan dibelikan saat admin tiba di lokasi tujuan. Terima kasih!',
+  },
+  {
+    id: 'payment_instructions',
+    label: 'Instruksi pembayaran',
+    // Offered dynamically while the order still has something to pay.
+    statuses: [],
+    body: 'Halo {{nama}}, untuk pesanan {{kode}} silakan bayar {{dibayar}} dari total {{total}} lewat {{metode_pembayaran}}.\n\n{{instruksi_pembayaran}}\n\nSetelah transfer, kirim bukti pembayarannya di chat ini ya. Terima kasih!',
   },
   {
     id: 'purchased',
@@ -1579,12 +1689,12 @@ const CUSTOM_MESSAGE_OPTION = Object.freeze({ id: CUSTOM_MESSAGE_ID, label: 'Pes
  * nothing to collect.
  */
 const ORDER_MESSAGE_TEMPLATE_IDS = Object.freeze({
-  PENDING_DP: Object.freeze(['payment_reminder']),
-  DP_PAID: Object.freeze([]),
-  PURCHASED: Object.freeze(['purchased', 'remaining_balance']),
-  DISIAPKAN: Object.freeze(['remaining_balance']),
-  SHIPPED: Object.freeze(['remaining_balance']),
-  COMPLETED: Object.freeze(['remaining_balance']),
+  PENDING_DP: Object.freeze(['payment_reminder', 'payment_instructions']),
+  DP_PAID: Object.freeze(['payment_instructions']),
+  PURCHASED: Object.freeze(['purchased', 'remaining_balance', 'payment_instructions']),
+  DISIAPKAN: Object.freeze(['remaining_balance', 'payment_instructions']),
+  SHIPPED: Object.freeze(['remaining_balance', 'payment_instructions']),
+  COMPLETED: Object.freeze(['remaining_balance', 'payment_instructions']),
   CANCELLED: Object.freeze([]),
 });
 
@@ -1739,6 +1849,11 @@ function messageTemplateApplies(template, order) {
       // Nothing to collect at zero, nothing owed once cancelled, and before the
       // DP the next ask is the DP itself, not the balance.
       return !cancelled && !awaitingFirstPayment && hasOutstandingBalance(order);
+    case 'payment_instructions': {
+      if (!normalizePaymentChannel(order?.payment_channel)) return false;
+      const state = paymentState(order);
+      return !cancelled && (state === 'UNPAID' || state === 'BALANCE_DUE');
+    }
     case 'shipped':
       // Otherwise it renders "Nomor resi: —. Lacak paketnya di —."
       return !cancelled && Boolean(tracking);

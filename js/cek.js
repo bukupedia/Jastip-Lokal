@@ -509,8 +509,10 @@ const LookupUI = (() => {
 
     if (els.resultMeta) {
       const courier = String(order?.courier ?? '—');
+      const channel = normalizePaymentChannel(order?.payment_channel);
+      const channelText = channel ? ` · Metode ${channel.label}` : '';
       els.resultMeta.textContent =
-        `Dipesan ${formatDateTimeId(order?.created_at)} · Diperbarui ${formatDateTimeId(order?.updated_at)} · Kurir ${courier}`;
+        `Dipesan ${formatDateTimeId(order?.created_at)} · Diperbarui ${formatDateTimeId(order?.updated_at)} · Kurir ${courier}${channelText}`;
     }
 
     const digits = normalizePhoneId(order?.admin_whatsapp);

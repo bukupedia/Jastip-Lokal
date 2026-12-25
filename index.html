@@ -400,6 +400,15 @@
           </div>
         </fieldset>
 
+        <div id="checkout-channels" class="hidden rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
+          <p class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Metode Pembayaran</p>
+          <div id="checkout-channel-list" class="mt-2 grid gap-2" role="radiogroup" aria-label="Metode pembayaran"></div>
+          <p id="checkout-channel-empty" class="mt-2 hidden text-[11px] leading-relaxed text-slate-500">
+            Admin belum mengaktifkan metode pembayaran. Hubungi admin lewat WhatsApp untuk instruksi transfer.
+          </p>
+          <p class="mt-2 text-[11px] leading-relaxed text-slate-500">Harap kirim bukti pembayaran ke admin lewat WhatsApp untuk konfirmasi.</p>
+        </div>
+
         <div id="checkout-banks" class="hidden rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
           <p class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Transfer ke</p>
           <ul id="checkout-bank-list" class="mt-2 space-y-1 text-sm text-slate-700"></ul>
@@ -626,6 +635,29 @@
         <div class="skeleton mt-3 h-5 w-2/5"></div>
         <div class="skeleton mt-2 h-9 w-full"></div>
       </div>
+    </div>
+  </template>
+
+  <template id="tpl-payment-channel">
+    <div class="pay-option">
+      <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
+        <input type="radio" name="payment_channel" value="" class="pay-option__input" data-channel-radio />
+        <span class="min-w-0 flex-1">
+          <span class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+            <span data-channel-label class="text-sm font-bold text-slate-800"></span>
+            <span data-channel-kind class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-500"></span>
+          </span>
+          <span data-channel-detail class="mt-0.5 block break-words font-mono text-[11px] font-semibold text-slate-600"></span>
+          <span data-channel-instructions class="mt-1 block text-[11px] leading-relaxed text-slate-500"></span>
+          <img data-channel-qr class="mt-2 hidden max-h-56 w-full max-w-56 rounded-xl border border-slate-200 bg-white object-contain" loading="lazy" decoding="async" alt="" />
+        </span>
+      </label>
+      <button type="button" data-copy-channel
+              class="btn-ghost shrink-0 self-start px-2 py-1 text-[11px]"
+              aria-label="Salin detail pembayaran">
+        <i class="fa-regular fa-copy mr-1" aria-hidden="true"></i>
+        <span>Salin</span>
+      </button>
     </div>
   </template>
 

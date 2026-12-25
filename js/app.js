@@ -45,9 +45,9 @@ const ApiService = (() => {
   // until an admin applies supabase/schema.sql.
   const TRIP_COLUMN_SETS = [
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
-      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone, branding',
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone, branding, default_payment_channel',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
-      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone',
+      'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text, default_courier, admin_timezone, branding',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
       'admin_whatsapp, pending_dp_expiry_minutes, footer_tagline, default_payment_scheme, terms_text',
     'id, destination_city, is_open, close_date, arrival_estimate, ' +
@@ -206,9 +206,33 @@ const ApiService = (() => {
     return Array.isArray(data) ? data : [];
   };
 
+  /**
+   * Active manual payment channels. A pre-0.38 database has no table; the
+   * caller falls back to the legacy bank_accounts list.
+   * @returns {Promise<{channels: object[], supported: boolean}>}
+   */
+  const fetchPaymentChannels = async () => {
+    const { data, error } = await getClient()
+      .from('payment_channels')
+      .select('id, kind, provider, label, account_number, account_holder_name, qr_image_url, instructions, sort_order')
+      .eq('is_active', true)
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      console.warn('[ApiService] payment_channels unavailable, using bank accounts', error);
+      return { channels: [], supported: false };
+    }
+
+    const channels = (Array.isArray(data) ? data : [])
+      .map(normalizePaymentChannel)
+      .filter(Boolean);
+    return { channels, supported: true };
+  };
+
   return {
     getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder,
-    fetchCategories, fetchCouriers, fetchBankAccounts, OrderError,
+    fetchCategories, fetchCouriers, fetchBankAccounts, fetchPaymentChannels, OrderError,
   };
 })();
 
@@ -232,6 +256,8 @@ const Store = (() => {
     categories: CATEGORIES,
     couriers: COURIERS,
     bankAccounts: [],
+    paymentChannels: [],
+    paymentChannelsSupported: false,
     category: 'all',
     search: '',
     cart: readCart(),
@@ -240,6 +266,9 @@ const Store = (() => {
     defaultScheme: PAYMENT.DP,
     paymentScheme: PAYMENT.DP,
     schemeChosen: false,
+    defaultChannelId: '',
+    selectedChannelId: '',
+    channelChosen: false,
   };
 
   function readCart() {
@@ -436,6 +465,11 @@ const Store = (() => {
     // starts on the admin's default rather than silently reusing the last one.
     state.paymentScheme = state.defaultScheme;
     state.schemeChosen = false;
+    const channel = state.paymentChannels.find((item) => item.id === state.defaultChannelId)
+      ?? state.paymentChannels[0]
+      ?? null;
+    state.selectedChannelId = channel?.id ?? '';
+    state.channelChosen = false;
     writeCart();
     notify();
   };
@@ -518,6 +552,50 @@ const Store = (() => {
     notify();
   };
 
+  const findPaymentChannel = (id) => (
+    state.paymentChannels.find((channel) => channel.id === String(id ?? '')) ?? null
+  );
+
+  /** The admin default when it is active, otherwise the first active channel. */
+  const defaultPaymentChannel = () => (
+    findPaymentChannel(state.defaultChannelId) ?? state.paymentChannels[0] ?? null
+  );
+
+  const getSelectedPaymentChannel = () => findPaymentChannel(state.selectedChannelId);
+
+  /**
+   * The admin's trip_settings.default_payment_channel. Like the scheme preset,
+   * it never overrides a channel the buyer already picked in this cart, but a
+   * channel that disappeared from the active list is replaced.
+   */
+  const applyDefaultPaymentChannel = (defaultId) => {
+    const nextDefault = String(defaultId ?? '').trim();
+    const fallback = findPaymentChannel(nextDefault)
+      ?? state.paymentChannels[0]
+      ?? null;
+    const previousDefault = state.defaultChannelId;
+    const previousSelected = state.selectedChannelId;
+    state.defaultChannelId = fallback?.id ?? '';
+    const selectedExists = Boolean(findPaymentChannel(state.selectedChannelId));
+    if (!state.channelChosen || !selectedExists) {
+      state.selectedChannelId = fallback?.id ?? '';
+      if (!selectedExists) state.channelChosen = false;
+    }
+    if (previousDefault !== state.defaultChannelId || previousSelected !== state.selectedChannelId) {
+      notify();
+    }
+  };
+
+  /** The buyer picked a destination: the admin default no longer applies. */
+  const setPaymentChannel = (id) => {
+    const channel = findPaymentChannel(id);
+    if (!channel) return;
+    state.channelChosen = true;
+    if (state.selectedChannelId === channel.id) return;
+    state.selectedChannelId = channel.id;
+    notify();
+  };
+
   return {
     subscribe,
     getState,
@@ -534,6 +612,9 @@ const Store = (() => {
     pruneCart,
     setPaymentScheme,
     applyDefaultScheme,
+    applyDefaultPaymentChannel,
+    setPaymentChannel,
+    getSelectedPaymentChannel,
     getCartSummary,
   };
 })();
@@ -569,6 +650,7 @@ const UI = (() => {
       'co-courier', 'co-courier-hint', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
       'terms-dialog-body', 'terms-close', 'terms-accept',
       'checkout-banks', 'checkout-bank-list',
+      'checkout-channels', 'checkout-channel-list', 'checkout-channel-empty',
       'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-track',
@@ -584,6 +666,7 @@ const UI = (() => {
     els.tplProduct = document.getElementById('tpl-product');
     els.tplSkeleton = document.getElementById('tpl-skeleton');
     els.tplCartItem = document.getElementById('tpl-cart-item');
+    els.tplPaymentChannel = document.getElementById('tpl-payment-channel');
   };
 
   /* ---------------------------------------------------------------- banner */
@@ -957,6 +1040,76 @@ const UI = (() => {
     );
   };
 
+  /**
+   * Active manual destinations. A pre-0.38 project keeps using the legacy bank
+   * list (renderBankAccounts), so the checkout never goes blank on deploy.
+   */
+  const renderPaymentChannels = ({ channels, selectedId, supported }) => {
+    const list = (Array.isArray(channels) ? channels : [])
+      .map(normalizePaymentChannel)
+      .filter(Boolean);
+
+    if (els.checkoutBanks) {
+      els.checkoutBanks.classList.toggle('hidden', Boolean(supported));
+    }
+    if (els.checkoutChannels) {
+      els.checkoutChannels.classList.toggle('hidden', !supported);
+    }
+    if (!supported || !els.checkoutChannelList || !els.checkoutChannelEmpty) {
+      els.checkoutChannelEmpty?.classList.add('hidden');
+      return;
+    }
+
+    els.checkoutChannelEmpty.classList.toggle('hidden', list.length > 0);
+    els.checkoutChannelList.classList.toggle('hidden', list.length === 0);
+
+    if (!els.tplPaymentChannel) return;
+    const fragment = document.createDocumentFragment();
+    list.forEach((channel) => {
+      const node = els.tplPaymentChannel.content.firstElementChild.cloneNode(true);
+      const find = (selector) => node.querySelector(selector);
+      node.dataset.channelId = channel.id;
+
+      const radio = find('[data-channel-radio]');
+      radio.value = channel.id;
+      radio.checked = channel.id === selectedId;
+      radio.setAttribute('aria-label', `Pilih ${channel.label}`);
+
+      find('[data-channel-label]').textContent = channel.label;
+      find('[data-channel-kind]').textContent = paymentChannelKindLabel(channel);
+
+      const detail = find('[data-channel-detail]');
+      const detailText = channel.kind === PAYMENT_CHANNEL_KINDS.QRIS
+        ? ''
+        : formatPaymentChannel(channel);
+      detail.textContent = detailText;
+      detail.classList.toggle('hidden', !detailText);
+
+      find('[data-channel-instructions]').textContent = paymentChannelInstructions(channel);
+
+      const qr = find('[data-channel-qr]');
+      if (qr && channel.qrImageUrl) {
+        qr.alt = `QRIS ${channel.label}`;
+        qr.src = channel.qrImageUrl;
+        qr.classList.remove('hidden');
+      }
+
+      const copy = find('[data-copy-channel]');
+      if (copy) {
+        if (channel.kind === PAYMENT_CHANNEL_KINDS.QRIS) {
+          copy.classList.add('hidden');
+        } else {
+          const copyText = formatPaymentChannel(channel);
+          copy.dataset.copyChannel = copyText;
+          copy.setAttribute('aria-label', `Salin ${channel.label}`);
+        }
+      }
+
+      fragment.append(node);
+    });
+    els.checkoutChannelList.replaceChildren(fragment);
+  };
+
   const renderCheckoutSummary = (summary) => {
     if (els.coTotal) els.coTotal.textContent = formatRupiah(summary.grandTotal);
     if (els.coDue) els.coDue.textContent = formatRupiah(summary.due);
@@ -1044,7 +1197,21 @@ const UI = (() => {
       .slice(0, 2)
       .map(formatBankAccount)
       .filter(Boolean);
-    const bankLines = bankLabels.length ? [`Transfer ke: ${bankLabels.join(' / ')}`] : [];
+    const channel = normalizePaymentChannel(order.paymentChannel);
+    const paymentChannelLines = channel
+      ? [
+          `Metode pembayaran: ${formatPaymentChannel(channel)}`,
+          paymentChannelInstructions(channel),
+          ...(channel.kind === PAYMENT_CHANNEL_KINDS.QRIS && channel.qrImageUrl
+            ? [`Gambar QRIS: ${channel.qrImageUrl}`]
+            : []),
+        ]
+      : [];
+    const bankLines = paymentChannelLines.length
+      ? paymentChannelLines
+      : bankLabels.length
+        ? [`Transfer ke: ${bankLabels.join(' / ')}`]
+        : [];
 
     const closing = isFull
       ? `Saya akan transfer LUNAS sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`
@@ -1192,8 +1359,9 @@ const UI = (() => {
       }
     }
     if (els.successWaNote) {
+      const channel = normalizePaymentChannel(order.paymentChannel);
       els.successWaNote.textContent = canConfirm
-        ? 'Ringkasan pesanan otomatis terisi di WhatsApp.'
+        ? `${channel ? `Pembayaran via ${channel.label}. ` : ''}Ringkasan pesanan otomatis terisi di WhatsApp.`
         : 'Nomor WhatsApp admin belum diatur. Hubungi admin lewat kanal lain.';
     }
   };
@@ -1301,6 +1469,7 @@ const UI = (() => {
     renderCourierHint,
     renderCheckoutSummary,
     renderBankAccounts,
+    renderPaymentChannels,
     setCheckoutPending,
     showCheckoutError,
     clearCheckoutError,
@@ -1335,7 +1504,16 @@ const App = (() => {
       tripOpen,
     });
     UI.renderCart(Store.getCartSummary(), state.trip, tripOpen);
-    UI.renderBankAccounts(state.bankAccounts);
+    if (state.paymentChannelsSupported) {
+      UI.renderPaymentChannels({
+        channels: state.paymentChannels,
+        selectedId: state.selectedChannelId,
+        supported: true,
+      });
+    } else {
+      UI.renderBankAccounts(state.bankAccounts);
+      UI.renderPaymentChannels({ channels: [], selectedId: '', supported: false });
+    }
   };
 
   /**
@@ -1377,12 +1555,13 @@ const App = (() => {
       console.warn('[App] release_expired_orders failed', error);
     }
 
-    const [tripResult, productsResult, categoriesResult, couriersResult, banksResult] = await Promise.allSettled([
+    const [tripResult, productsResult, categoriesResult, couriersResult, banksResult, channelsResult] = await Promise.allSettled([
       ApiService.fetchTripSettings(),
       ApiService.fetchProducts(),
       ApiService.fetchCategories(),
       ApiService.fetchCouriers(),
       ApiService.fetchBankAccounts(),
+      ApiService.fetchPaymentChannels(),
     ]);
 
     // The trip is set before the courier menu is filled: the admin's default
@@ -1390,6 +1569,9 @@ const App = (() => {
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const tripError = tripResult.status === 'rejected';
     const products = productsResult.status === 'fulfilled' ? productsResult.value : [];
+    const channelResult = channelsResult.status === 'fulfilled'
+      ? channelsResult.value
+      : { channels: [], supported: false };
 
     // Set this before Store.setState() notifies the renderer: every date in the
     // banner uses the shared formatter, and the close date is a trip-local clock.
@@ -1403,6 +1585,8 @@ const App = (() => {
         : CATEGORIES,
       couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
       bankAccounts: banksResult.status === 'fulfilled' ? banksResult.value : [],
+      paymentChannels: channelResult.channels,
+      paymentChannelsSupported: channelResult.supported,
       trip,
       tripError,
     });
@@ -1423,6 +1607,7 @@ const App = (() => {
     }
 
     Store.applyDefaultScheme(trip?.default_payment_scheme);
+    Store.applyDefaultPaymentChannel(trip?.default_payment_channel);
     Store.setState({ status: 'ready', trip, products, errorMessage: '', tripError });
     Store.pruneCart();
     armTripWatch();
@@ -1459,6 +1644,8 @@ const App = (() => {
     TRIP_CLOSED: 'PO untuk trip ini sudah ditutup.',
     PRODUCT_NOT_FOUND: 'Salah satu produk sudah tidak tersedia. Keranjang sudah diperbarui.',
     OUT_OF_STOCK: 'Stok salah satu produk tidak lagi mencukupi. Kuota sudah diperbarui, sesuaikan jumlahnya.',
+    PAYMENT_CHANNEL_NOT_FOUND: 'Metode pembayaran yang dipilih sudah tidak tersedia. Pilih metode lain.',
+    PAYMENT_CHANNEL_INACTIVE: 'Metode pembayaran yang dipilih sudah tidak aktif. Pilih metode lain.',
     ORDER_CODE_FAILED: 'Gagal membuat kode pesanan. Coba lagi.',
     INTERNAL_ERROR: 'Terjadi kesalahan di server. Coba beberapa saat lagi.',
   };
@@ -1489,6 +1676,9 @@ const App = (() => {
     const courier = String(UI.els.coCourier?.value ?? '').trim();
     const termsText = String(Store.getState().trip?.terms_text ?? '').trim();
     const termsAccepted = Boolean(UI.els.coTerms?.checked);
+    const state = Store.getState();
+    const channels = state.paymentChannelsSupported ? state.paymentChannels : [];
+    const channel = channels.length > 0 ? Store.getSelectedPaymentChannel() : null;
 
     if (name.length < 3 || name.length > 100) {
       return { ok: false, message: 'Nama lengkap harus 3-100 karakter.', focus: 'co-name' };
@@ -1502,13 +1692,19 @@ const App = (() => {
     if (!Store.getState().couriers.some((option) => option.value === courier)) {
       return { ok: false, message: 'Pilih kurir pengiriman.', focus: 'co-courier' };
     }
+    if (channels.length > 0 && !channel) {
+      return { ok: false, message: 'Pilih metode pembayaran.' };
+    }
     if (termsText && !termsAccepted) {
       return { ok: false, message: 'Harap centang persetujuan Syarat & Ketentuan. Pastikan sudah membacanya.', focus: 'co-terms' };
     }
 
     return {
       ok: true,
-      values: { name, wa: normalizePhoneId(wa), address, courier, termsText, termsAccepted },
+      values: {
+        name, wa: normalizePhoneId(wa), address, courier, termsText, termsAccepted,
+        channelId: channel?.id ?? '',
+      },
     };
   };
 
@@ -1537,6 +1733,7 @@ const App = (() => {
       applyBranding(trip?.branding, { city: trip?.destination_city });
       UI.renderTerms(trip?.terms_text);
       Store.applyDefaultScheme(trip?.default_payment_scheme);
+      Store.applyDefaultPaymentChannel(trip?.default_payment_channel);
       armTripWatch();
     } catch (error) {
       console.warn('[App] refreshTrip failed', error);
@@ -1604,6 +1801,7 @@ const App = (() => {
           notes: line.notes,
         })),
       };
+      if (form.values.channelId) payload.payment_channel_id = form.values.channelId;
       // Only an order that actually accepted terms carries a version. The RPC
       // records it for the audit trail but does not require it, so a cached
       // pre-0.17 client is never locked out.
@@ -1620,6 +1818,8 @@ const App = (() => {
         due: Math.max(0, Math.trunc(Number(result?.dp_amount) || 0)),
         remaining: Math.max(0, Math.trunc(Number(result?.remaining_amount) || 0)),
         scheme: result?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP,
+        paymentChannel: normalizePaymentChannel(result?.payment_channel)
+          ?? Store.getSelectedPaymentChannel(),
         customerName: String(result?.customer_name ?? form.values.name).trim(),
         courier: form.values.courier,
         items,
@@ -1773,6 +1973,20 @@ const App = (() => {
       const button = event.target.closest('[data-copy-bank]');
       if (!button) return;
       UI.copyBankDetail(button, button.dataset.copyBank);
+    });
+
+    els.checkoutChannelList?.addEventListener('change', (event) => {
+      const radio = event.target.closest('[data-channel-radio]');
+      if (!radio?.checked) return;
+      Store.setPaymentChannel(radio.value);
+    });
+
+    els.checkoutChannelList?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-copy-channel]');
+      if (!button || !button.dataset.copyChannel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      UI.copyBankDetail(button, button.dataset.copyChannel);
     });
 
     els.cartStepCheckout?.addEventListener('submit', handleCheckoutSubmit);

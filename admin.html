@@ -218,6 +218,9 @@
         <button id="tab-bank" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-bank" data-tab="bank">
           <i class="fa-solid fa-building-columns mr-1.5" aria-hidden="true"></i> Bank
         </button>
+        <button id="tab-metode" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-metode" data-tab="metode">
+          <i class="fa-solid fa-wallet mr-1.5" aria-hidden="true"></i> Metode
+        </button>
         <button id="tab-tampilan" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-tampilan" data-tab="tampilan">
           <i class="fa-solid fa-palette mr-1.5" aria-hidden="true"></i> Tampilan
         </button>
@@ -887,6 +890,124 @@
               </table>
             </div>
             <p id="banks-empty" class="hidden px-5 py-8 text-center text-sm text-slate-500">Belum ada rekening bank. Tambahkan rekening pertama di form atas.</p>
+          </div>
+        </section>
+
+        <!-- ---------------- METODE PEMBAYARAN ---------------- -->
+        <section id="panel-metode" role="tabpanel" aria-labelledby="tab-metode" class="hidden space-y-5">
+          <p id="channel-note" class="hidden rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"></p>
+
+          <form id="channel-form" class="card p-5 sm:p-6" novalidate>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 id="channel-form-title" class="text-base font-extrabold text-slate-900">Tambah Metode Pembayaran</h2>
+                <p class="mt-0.5 text-xs text-slate-500">
+                  Tujuan pembayaran manual yang ditampilkan ke pembeli: transfer bank, QRIS, atau e-wallet.
+                </p>
+              </div>
+              <button id="channel-cancel" type="button" class="btn-ghost hidden">Batal ubah</button>
+            </div>
+
+            <input id="channel-id" type="hidden" />
+            <p id="channel-limit-note" class="mt-3 hidden rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800"></p>
+
+            <div class="mt-5 grid gap-4 sm:grid-cols-2">
+              <div>
+                <label class="label" for="channel-kind">Jenis</label>
+                <select id="channel-kind" class="field">
+                  <option value="BANK">Transfer Bank</option>
+                  <option value="QRIS">QRIS</option>
+                  <option value="EWALLET">E-Wallet</option>
+                </select>
+              </div>
+              <div>
+                <label class="label" for="channel-provider">Penyedia</label>
+                <input id="channel-provider" type="text" maxlength="60" class="field" placeholder="Contoh: BCA / GoPay / QRIS Toko" />
+              </div>
+              <div class="sm:col-span-2">
+                <label class="label" for="channel-label">Label di checkout</label>
+                <input id="channel-label" type="text" maxlength="80" class="field" placeholder="Contoh: Transfer BCA" />
+              </div>
+            </div>
+
+            <div id="channel-account-fields" class="mt-4 grid gap-4 sm:grid-cols-2">
+              <div>
+                <label class="label" for="channel-number">Nomor rekening / tujuan</label>
+                <input id="channel-number" type="text" maxlength="40" class="field" placeholder="Contoh: 01234567890" />
+              </div>
+              <div>
+                <label class="label" for="channel-holder">Nama pemilik</label>
+                <input id="channel-holder" type="text" maxlength="80" class="field" placeholder="Contoh: Budi Sudarsono" />
+              </div>
+            </div>
+
+            <div id="channel-qris-fields" class="mt-4 hidden space-y-3">
+              <input id="channel-qr-path" type="hidden" />
+              <div>
+                <label class="label" for="channel-qr-file">Unggah gambar QRIS</label>
+                <input id="channel-qr-file" type="file" accept="image/jpeg,image/png,image/webp" class="field" />
+                <p id="channel-qr-note" class="mt-1 hidden text-xs font-medium text-amber-700"></p>
+              </div>
+              <div>
+                <label class="label" for="channel-qr-url">Atau URL gambar QRIS</label>
+                <input id="channel-qr-url" type="url" maxlength="500" class="field" placeholder="https://…" />
+              </div>
+              <img id="channel-qr-preview" class="hidden max-h-56 w-full max-w-56 rounded-xl border border-slate-200 bg-white object-contain" alt="Pratinjau QRIS" />
+            </div>
+
+            <div class="mt-4 grid gap-4 sm:grid-cols-2">
+              <div class="sm:col-span-2">
+                <label class="label" for="channel-instructions">Instruksi tambahan (opsional)</label>
+                <textarea id="channel-instructions" maxlength="500" rows="2" class="field" placeholder="Contoh: Kirim bukti transfer lewat WhatsApp."></textarea>
+              </div>
+              <div>
+                <label class="label" for="channel-sort">Urutan tampil</label>
+                <input id="channel-sort" type="number" min="0" max="9999" step="1" class="field" value="0" />
+              </div>
+              <div class="flex items-end">
+                <label class="inline-flex cursor-pointer items-center gap-2 pb-2 text-xs font-semibold text-slate-600">
+                  <input id="channel-active" type="checkbox" class="h-4 w-4 accent-brand-600" checked />
+                  Aktif dan tampilkan ke pembeli
+                </label>
+              </div>
+            </div>
+
+            <p id="channel-error" class="mt-3 hidden text-xs font-semibold text-red-600" role="alert"></p>
+
+            <div class="mt-5">
+              <button id="channel-submit" type="submit" class="btn-primary">
+                <span id="channel-submit-spinner" class="hidden"><i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i></span>
+                <span id="channel-submit-label">Tambah metode</span>
+              </button>
+            </div>
+          </form>
+
+          <div class="card overflow-hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
+              <div>
+                <h3 class="text-sm font-extrabold text-slate-900">Daftar Metode Pembayaran</h3>
+                <p class="text-xs text-slate-500">Metode default dipilih otomatis di checkout; pembeli tetap bisa mengganti.</p>
+              </div>
+              <span id="channels-count" class="text-xs text-slate-500"></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 bg-slate-50 px-5 py-3">
+              <label id="channels-default-label" for="channels-default" class="text-xs font-semibold text-slate-600">Metode pembayaran default</label>
+              <select id="channels-default" class="field max-w-xs"></select>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full min-w-[720px] border-collapse">
+                <thead class="bg-slate-50">
+                  <tr>
+                    <th class="th">Metode</th>
+                    <th class="th">Detail</th>
+                    <th class="th">Status</th>
+                    <th class="th text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="channels-body"></tbody>
+              </table>
+            </div>
+            <p id="channels-empty" class="hidden px-5 py-8 text-center text-sm text-slate-500">Belum ada metode pembayaran. Tambahkan yang pertama di form atas.</p>
           </div>
         </section>
 
