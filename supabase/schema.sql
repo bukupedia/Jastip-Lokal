@@ -47,7 +47,7 @@ create table if not exists public.trip_settings (
   -- consent block; the default below is only the seed an upgrade lands with.
   terms_text        text        default $terms$Syarat & Ketentuan Jastip Lokal
 
-Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan main berikut.
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syarat & Ketentuan berikut.
 
 1. Pembayaran, pelunasan, dan pengiriman
 - DP 50%: bayar 50% saat pesanan dibuat. Sisa pelunasan dibayar setelah barang tiba atau saat tagihan akhir dikirim.
@@ -186,7 +186,7 @@ comment on column public.trip_settings.message_templates is
 alter table public.trip_settings
   add column if not exists terms_text text default $terms$Syarat & Ketentuan Jastip Lokal
 
-Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan main berikut.
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syarat & Ketentuan berikut.
 
 1. Pembayaran, pelunasan, dan pengiriman
 - DP 50%: bayar 50% saat pesanan dibuat. Sisa pelunasan dibayar setelah barang tiba atau saat tagihan akhir dikirim.

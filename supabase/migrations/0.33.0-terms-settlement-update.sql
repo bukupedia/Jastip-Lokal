@@ -70,7 +70,7 @@ Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui atur
 - Dengan menyetujui ketentuan ini, kamu setuju dihubungi admin lewat WhatsApp untuk konfirmasi pesanan.$old_base$;
   v_new text := $new$Syarat & Ketentuan Jastip Lokal
 
-Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan main berikut.
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syarat & Ketentuan berikut.
 
 1. Pembayaran, pelunasan, dan pengiriman
 - DP 50%: bayar 50% saat pesanan dibuat. Sisa pelunasan dibayar setelah barang tiba atau saat tagihan akhir dikirim.

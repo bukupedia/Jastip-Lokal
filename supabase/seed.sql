@@ -313,7 +313,7 @@ select
   }$templates$::jsonb,
   $demo_terms$Syarat & Ketentuan Jastip Lokal (demo)
 
-Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui aturan berikut.
+Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syarat & Ketentuan berikut.
 
 1. Pembayaran
 - DP 50% dibayar saat pesanan dibuat; sisanya dilunasi setelah barang tiba atau saat tagihan akhir dikirim.

@@ -975,6 +975,15 @@ The column arrives with the default wording and its default is dropped after the
 singleton insert, so a re-run cannot resurrect terms an admin cleared. Existing
 orders keep null consent columns; nothing is backfilled.
 
+The buyer-facing name is **Syarat & Ketentuan** — the Setting tab label, the
+checkout consent line and the `#terms-dialog` title all use it. The older
+wording "Aturan Main" is gone from the UI. The `0.17.0` and `0.33.0` migration
+files still contain "aturan main" inside their *old-default* strings on
+purpose: `0.33.0` normalises and compares the live row against them before it
+overwrites, so those literals must stay byte-identical to what an older
+database actually stored. Do not "clean" them without a new migration that
+also rewrites the comparison.
+
 ### RPC: status changes (admin)
 
 ```js

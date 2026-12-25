@@ -2409,6 +2409,21 @@ check('the terms column is seeded once and blank is allowed', () => {
   }
 });
 
+check('the terms copy says "Syarat & Ketentuan", never "Aturan Main"', () => {
+  assert.doesNotMatch(adminHtml, /Aturan Main/i, 'the Setting label drops the old wording');
+  assert.match(adminHtml, /Syarat &amp; Ketentuan<\/label>/, 'the Setting tab label uses the new name');
+  assert.doesNotMatch(adminHtml, /Tulis aturan main/i, 'the placeholder uses the new name');
+  assert.match(adminHtml, /Tulis syarat &amp; ketentuan jastip:/i);
+
+  // Buyer consent line and the readable-rules dialog title.
+  assert.match(html, /Syarat &amp; Ketentuan/);
+  assert.doesNotMatch(html, /Aturan Main/i);
+
+  // The default terms opening sentence in schema.sql uses the new name.
+  assert.match(schemaSrc, /menyetujui Syarat & Ketentuan berikut/);
+  assert.doesNotMatch(schemaSrc, /menyetujui aturan main berikut/);
+});
+
 check('0.33.0 updates the terms only while they are still the default', () => {
   const terms = schemaSrc.match(/\$terms\$([\s\S]*?)\$terms\$/)?.[1] ?? '';
   assert.ok(terms.length > 0, 'schema.sql carries the default terms');

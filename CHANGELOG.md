@@ -11,6 +11,28 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- **"Aturan Main" is now "Syarat & Ketentuan" in the UI.** The admin Setting
+  tab label (`Syarat & Ketentuan (Aturan Main)` → **Syarat & Ketentuan**), its
+  placeholder, the storefront consent line and `#terms-dialog` title, and the
+  agreement error messages all use the new wording. The default terms opening
+  sentence in `supabase/schema.sql` and the `0.33.0` delta now reads
+  "…menyetujui Syarat & Ketentuan berikut.". The `0.17.0`/`0.33.0` migration
+  *old-default* comparison strings deliberately keep "aturan main" — they must
+  match what an older database stored. Frontend copy plus default copy only: no
+  column or RPC change. An existing project can update its live row in the SQL
+  editor (this changes `termsVersion()`, so buyers accept the wording again on
+  their next checkout):
+
+  ```sql
+  update public.trip_settings
+  set terms_text = replace(
+        terms_text,
+        'menyetujui aturan main berikut',
+        'menyetujui Syarat & Ketentuan berikut')
+  where id = 1
+    and terms_text like '%menyetujui aturan main berikut%';
+  ```
+
 - **The DP/FULL choice is labelled "Skema Pembayaran".** `Metode Pembayaran` is
   reserved for actual payment channels (bank transfer, QRIS, cards), which do
   not exist yet. The storefront checkout legend, the banner stat, the admin Trip
