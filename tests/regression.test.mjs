@@ -2623,7 +2623,30 @@ check('the panel reads the active trip zone and writes it per trip', () => {
     'a pre-0.37 function must not receive the new p_timezone argument');
 });
 
-check('trip forms read and write datetime-local in the trip zone', () => {
+check('the legacy Setting zone hides when the trip owns the zone', () => {
+  const dom = new JSDOM(adminHtml);
+  const document = dom.window.document;
+  const uiBody = blockAt(adminSrc, 'const AdminUI = (() => {');
+  const ctx = vm.createContext({
+    console,
+    document,
+    window: dom.window,
+    AdminApi: {},
+    AdminStore: { get: () => ({}) },
+  });
+  vm.runInContext(`${configSrc}\n${uiBody})();\nglobalThis.__ui = AdminUI;`, ctx);
+  const ui = ctx.__ui;
+  ui.cacheElements();
+
+  const field = document.getElementById('setting-timezone-field');
+  assert.ok(field, 'the wrapper must exist');
+  ui.setTimezoneMode(true);
+  assert.ok(field.classList.contains('hidden'), '0.37 must hide the legacy zone field');
+  ui.setTimezoneMode(false);
+  assert.ok(!field.classList.contains('hidden'), 'a pre-0.37 database keeps the fallback visible');
+});
+
+check('the trip form reads and writes datetime-local in the trip zone', () => {
   assert.match(adminSrc, /const toLocalInput = \(value, timeZone = getDisplayTimezone\(\)\)/);
   assert.match(adminSrc, /fromZonedDateTimeInput\(closeRaw, timezone\)/);
   assert.match(adminSrc, /fromZonedDateTimeInput\(els\.tripClose\?\.value, zone\)/);

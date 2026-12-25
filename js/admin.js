@@ -1557,7 +1557,7 @@ const AdminUI = (() => {
       'bank-name', 'bank-holder', 'bank-holder-note', 'bank-number', 'bank-limit-note',
       'bank-error', 'bank-error-text', 'bank-submit',
       'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
-      'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-note',
+      'panel-setting', 'settings-form', 'setting-wa', 'setting-timezone', 'setting-timezone-field', 'setting-timezone-note',
       'setting-terms', 'setting-terms-note', 'settings-error', 'settings-error-text',
       'settings-submit', 'settings-submit-spinner', 'settings-submit-label', 'settings-saved-at',
       'panel-tampilan', 'branding-form', 'branding-note',
