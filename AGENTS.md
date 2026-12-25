@@ -2136,6 +2136,15 @@ $$select public.prune_lookup_attempts()$$);`) or run it from the SQL Editor.
 Per-key deletes keep the hot rows bounded; a flood of unique keys is bounded by
 retention and Supabase's edge/API limits.
 
+Verified live on 2026-12-25 against staging and Pages (`main` at `4582883`):
+`lookup_rate_guard` answered `42501` for anon (the migration was applied and the
+helpers stay gated); 20 misses with a test phone returned `null`, and the 21st
+answered HTTP 429 / `PT429` / `RATE_LIMITED` with
+`{"scope":"phone","retry_after_seconds":889,"window_seconds":900,"limit":20}`.
+The live `cek.html` painted the amber panel, changed the submit to "Tunggu…",
+kept the code and phone values, and showed the countdown. No order data was read
+or changed; the test phone stays limited for its 15-minute window.
+
 Apply `supabase/migrations/0.36.0-lookup-rate-limit.sql` before the frontend for
 the countdown UI; frontend-first is safe (the old function never raises 429).
 The DB suite covers the phone key (08…/628…), sliding expiry, the IP backstop,
