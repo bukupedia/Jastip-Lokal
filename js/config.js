@@ -256,6 +256,7 @@ const TIMEZONE_OPTIONS = Object.freeze([
   { value: 'Asia/Makassar', label: 'WITA (GMT+8)', offset: 480 },
   { value: 'Australia/Eucla', label: 'GMT+8:45', offset: 525 },
   { value: 'Asia/Jayapura', label: 'WIT (GMT+9)', offset: 540 },
+  { value: 'Asia/Tokyo', label: 'JST (GMT+9)', offset: 540 },
   { value: 'Australia/Darwin', label: 'GMT+9:30', offset: 570 },
   { value: 'Etc/GMT-10', label: 'GMT+10', offset: 600 },
   { value: 'Etc/GMT-11', label: 'GMT+11', offset: 660 },
@@ -350,6 +351,7 @@ const TIMEZONE_LABELS = Object.freeze({
   'Asia/Pontianak': 'WIB',
   'Asia/Makassar': 'WITA',
   'Asia/Jayapura': 'WIT',
+  'Asia/Tokyo': 'JST',
 });
 
 /** Short label shown after a formatted time: WIB/WITA/WIT, else the Intl short name. */
@@ -368,14 +370,14 @@ function timezoneLabel(timeZone = displayTimezone, date = new Date()) {
 
 const dateFormatterCache = new Map();
 
-function dateFormatterFor(withTime) {
-  const key = `${displayTimezone}|${withTime ? 'time' : 'date'}`;
+function dateFormatterFor(withTime, timeZone = displayTimezone) {
+  const key = `${timeZone}|${withTime ? 'time' : 'date'}`;
   let formatter = dateFormatterCache.get(key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(CONFIG.CURRENCY_LOCALE, {
       dateStyle: 'medium',
       ...(withTime ? { timeStyle: 'short' } : {}),
-      timeZone: displayTimezone,
+      timeZone,
     });
     dateFormatterCache.set(key, formatter);
   }
@@ -384,16 +386,17 @@ function dateFormatterFor(withTime) {
 
 /**
  * @param {string|number|Date|null|undefined} value
- * @param {{ withTime?: boolean }} [options]
+ * @param {{ withTime?: boolean, timeZone?: string }} [options]
  * @returns {string} e.g. "12 Des 2026, 20.00 WIB" or "—" when invalid
  */
 function formatDateTimeId(value, options = {}) {
   if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
+  const zone = normalizeTimezone(options.timeZone ?? displayTimezone);
   const withTime = options.withTime !== false;
-  const formatted = dateFormatterFor(withTime).format(date);
-  return withTime ? `${formatted} ${timezoneLabel(displayTimezone, date)}` : formatted;
+  const formatted = dateFormatterFor(withTime, zone).format(date);
+  return withTime ? `${formatted} ${timezoneLabel(zone, date)}` : formatted;
 }
 
 const zonedPartsFormatters = new Map();
@@ -625,12 +628,13 @@ function msUntilTripClose(trip, now = Date.now()) {
  */
 function tripLabel(trip) {
   const city = String(trip?.city ?? '').trim() || 'Trip tanpa lokasi';
+  const zone = trip?.timezone || undefined;
   if (trip?.close_date) {
-    const stamp = formatDateTimeId(trip.close_date, { withTime: false });
+    const stamp = formatDateTimeId(trip.close_date, { withTime: false, timeZone: zone });
     return stamp === '—' ? city : `${city} · tutup ${stamp}`;
   }
   if (trip?.created_at) {
-    const stamp = formatDateTimeId(trip.created_at, { withTime: false });
+    const stamp = formatDateTimeId(trip.created_at, { withTime: false, timeZone: zone });
     return stamp === '—' ? city : `${city} · mulai ${stamp}`;
   }
   return city;
@@ -653,9 +657,10 @@ function tripCode(trip) {
   const stamp = trip?.close_date || trip?.created_at;
   const date = stamp ? new Date(stamp) : null;
   if (!date || Number.isNaN(date.getTime())) return initials;
+  const zone = normalizeTimezone(trip?.timezone || getDisplayTimezone());
   try {
     const month = new Intl.DateTimeFormat('en-CA', {
-      timeZone: getDisplayTimezone(),
+      timeZone: zone,
       year: 'numeric',
       month: '2-digit',
     }).format(date);
@@ -1196,6 +1201,9 @@ function invoiceSummary(order, options = {}) {
     : (id) => String(id ?? '');
   const scheme = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
   const status = String(order?.status ?? '');
+  const timeZone = normalizeTimezone(
+    order?.trip_timezone ?? options.timeZone ?? getDisplayTimezone()
+  );
   const priced = items.some((item) => (
     item && (item.price !== undefined || item.price_at_purchase !== undefined)
   ));
@@ -1249,6 +1257,7 @@ function invoiceSummary(order, options = {}) {
     schemeText: scheme === PAYMENT.FULL ? 'Pembayaran penuh' : 'DP 50%',
     siteName: branding.site_name,
     invoiceNote: branding.invoice_note,
+    timeZone,
     createdAt: order?.created_at ?? null,
     tripCity: String(order?.trip_city ?? '').trim(),
     customerName: String(order?.customer_name ?? '').trim(),
@@ -1281,7 +1290,7 @@ function invoiceSummary(order, options = {}) {
  */
 function invoiceText(summary) {
   const out = [`INVOICE ${summary.siteName || 'Jastip Lokal'}`, `Kode: ${summary.code || '—'}`];
-  if (summary.createdAt) out.push(`Tanggal: ${formatDateTimeId(summary.createdAt)}`);
+  if (summary.createdAt) out.push(`Tanggal: ${formatDateTimeId(summary.createdAt, { timeZone: summary.timeZone })}`);
   if (summary.tripCity) out.push(`Trip: ${summary.tripCity}`);
   if (summary.includeCustomer && summary.customerName) {
     out.push(`Pemesan: ${summary.customerName}`);
@@ -1315,7 +1324,7 @@ function invoiceText(summary) {
   out.push(`Skema: ${summary.schemeText}`);
   out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
   if (summary.settled && summary.settledAt) {
-    out.push(`Lunas pada: ${formatDateTimeId(summary.settledAt)}`);
+    out.push(`Lunas pada: ${formatDateTimeId(summary.settledAt, { timeZone: summary.timeZone })}`);
   }
   if (summary.showRemaining) out.push(`Sisa: ${formatRupiah(summary.remaining)}`);
   // The status is left off on purpose: the bill shows what is owed, not the

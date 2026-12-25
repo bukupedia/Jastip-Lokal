@@ -73,6 +73,26 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Per-trip timezone snapshots (0.37.0).** `trips.timezone` is now the
+  authoritative display zone for the active trip and its orders; the Trip tab
+  and **Mulai trip baru** dialog carry the zone select, while Setting keeps
+  `admin_timezone` as a pre-0.37 compatibility mirror. `submit_jastip_order()`
+  snapshots the active trip's zone into `orders.trip_timezone` and uses it for
+  the order-code date prefix, so an old order keeps the zone it was created in
+  after a later trip changes. `safe_timezone()` is the read fallback
+  (`Asia/Jakarta`) and `require_timezone()` the write gate (`22023` for an
+  unknown zone). A compatibility trigger mirrors a legacy direct
+  `trip_settings.admin_timezone` write into the active trip without rewriting
+  history. The admin panel formats trip lists, order rows, dashboard dates,
+  invoices and close-date hints in the row's zone; `cek.html` prefers the
+  lookup payload's `trip_timezone` and falls back to `admin_timezone`.
+  `admin_save_trip()` and `admin_start_trip()` accept the new `timezone` /
+  `p_timezone` argument, gated in the panel on a column probe so a pre-0.37
+  database keeps working. Apply
+  `supabase/migrations/0.37.0-trip-timezone-snapshot.sql` before the frontend.
+  `npm test` covers the snapshot, legacy mirror, order-code prefix, lookup
+  fallback and zone-aware formatting, and the DB suite re-runs the delta.
+
 - **`lookup_order()` rate limiting (0.36.0).** The public lookup now keeps a
   sliding-window attempt per normalized phone (plus a best-effort hashed IP) in
   the private `lookup_attempts` table; `lookup_rate_config` holds the per-install

@@ -23,6 +23,10 @@ const lookupRateMigration = readFileSync(
   new URL('../supabase/migrations/0.36.0-lookup-rate-limit.sql', import.meta.url),
   'utf8',
 );
+const timezoneMigration = readFileSync(
+  new URL('../supabase/migrations/0.37.0-trip-timezone-snapshot.sql', import.meta.url),
+  'utf8',
+);
 const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
@@ -91,6 +95,8 @@ await db.exec(`
 // Apply twice up front: the file must be idempotent.
 await db.exec(schema);
 await db.exec(schema);
+await db.exec(timezoneMigration);
+await db.exec(timezoneMigration);
 
 // ---- fixtures -------------------------------------------------------------
 await db.exec(`
@@ -109,8 +115,8 @@ await db.exec(`
          admin_whatsapp = '628111222333',
          pending_dp_expiry_minutes = 120
    where id = 1;
-  insert into public.trips (city, close_date, is_open, is_active)
-  values ('Bali', now() + interval '7 days', true, true);
+  insert into public.trips (city, timezone, close_date, is_open, is_active)
+  values ('Bali', 'Asia/Makassar', now() + interval '7 days', true, true);
 `);
 
 const P1 = (await pg(
@@ -837,6 +843,60 @@ await test('admin_dashboard scopes orders and events by trip, and the migration 
   const after = await adminDashboard();
   assert.deepEqual(after.status_counts, all.status_counts);
   assert.equal(n(after.money.outstanding_total), n(all.money.outstanding_total));
+});
+
+await test('0.37.0 snapshots the trip zone and keeps old orders on their own zone', async () => {
+  // The rate-limit test above re-ran the 0.36.0 delta, which predates the
+  // per-order zone. Deployment order is 0.36.0 then 0.37.0, so restore it here.
+  await db.exec(timezoneMigration);
+  await pg('update public.products set quota_available = 50 where id = $1', [P1]);
+  const first = await submit();
+  assert.equal(first.trip_timezone, 'Asia/Makassar');
+
+  const firstRow = (await pg(
+    `select order_code, trip_timezone,
+            to_char(created_at at time zone trip_timezone, 'YYMMDD') as date_prefix
+       from public.orders where id = $1`,
+    [first.order_id]
+  )).rows[0];
+  assert.equal(firstRow.date_prefix, firstRow.order_code.slice(2, 8),
+    'the order-code date comes from the trip zone, not UTC');
+
+  const saved = asObj((await callAs('authenticated', ADMIN_ID,
+    'select public.admin_save_trip($1::jsonb) as d',
+    [JSON.stringify({ timezone: 'Asia/Jayapura' })])).rows[0].d);
+  assert.equal(saved.timezone, 'Asia/Jayapura');
+  assert.equal((await pg('select admin_timezone from public.trip_settings where id = 1')).rows[0].admin_timezone,
+    'Asia/Jayapura', 'the storefront mirror follows the saved trip');
+
+  // A cached pre-0.37 panel writes the setting directly; the compatibility
+  // trigger keeps the active trip in step without rewriting old snapshots.
+  await pg("update public.trip_settings set admin_timezone = 'Asia/Tokyo' where id = 1");
+  assert.equal((await pg('select timezone from public.trips where is_active')).rows[0].timezone,
+    'Asia/Tokyo');
+  assert.equal((await pg('select trip_timezone from public.orders where id = $1', [first.order_id]))
+    .rows[0].trip_timezone, 'Asia/Makassar', 'history keeps the zone it was created in');
+
+  const second = await submit();
+  assert.equal(second.trip_timezone, 'Asia/Tokyo');
+  const secondRow = (await pg(
+    `select order_code, to_char(created_at at time zone trip_timezone, 'YYMMDD') as date_prefix
+       from public.orders where id = $1`,
+    [second.order_id]
+  )).rows[0];
+  assert.equal(secondRow.date_prefix, secondRow.order_code.slice(2, 8));
+
+  const seen = await lookup(first.order_code);
+  assert.equal(seen.trip_timezone, 'Asia/Makassar', 'the lookup page reads the order snapshot');
+  assert.equal(seen.admin_timezone, 'Asia/Tokyo', 'and the legacy key keeps its pre-0.37 meaning');
+
+  const bad = await errorFrom(null, null,
+    "update public.trip_settings set admin_timezone = 'Mars/Base' where id = 1");
+  assert.equal(bad?.code, '22023', 'an unknown zone is refused by the write gate');
+  assert.equal((await pg('select timezone from public.trips where is_active')).rows[0].timezone,
+    'Asia/Tokyo', 'a refused write leaves the active trip unchanged');
+
+  await pg('update public.trip_settings set admin_timezone = $1 where id = 1', ['Asia/Makassar']);
 });
 
 // Helper defined late so the RLS test reads naturally.

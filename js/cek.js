@@ -722,9 +722,9 @@ const LookupApp = (() => {
         LookupUI.showError(NOT_FOUND);
         return;
       }
-      // The RPC carries the trip's display zone. Set it before the first date is
-      // formatted; an old function without the key falls back to WIB.
-      setDisplayTimezone(order?.admin_timezone);
+      // The RPC carries the order's trip zone. Set it before the first date is
+      // formatted; a pre-0.37 function only has the current setting mirror.
+      setDisplayTimezone(order?.trip_timezone || order?.admin_timezone);
       LookupUI.renderResult(order);
       rememberInUrl(String(order.order_code ?? code));
     } catch (error) {

@@ -789,50 +789,67 @@ one field. Trip state (`destination_city`, `close_date`,
 trip RPC: a settings failure must not roll back a trip save, and
 `admin_save_trip()` already treats an absent key as "leave it alone".
 
-### The trip timezone is display state (0.18.0/0.20.0)
+### The trip timezone is display state (0.18.0/0.20.0/0.37.0)
 
-`trip_settings.admin_timezone` is an IANA name (`Asia/Jakarta` by default). It is
-the active trip's display zone, not just an operator preference: the admin panel,
-storefront banner/countdown and `cek.html` all format dates in it. The stored
+From 0.37.0, `trips.timezone` is the authoritative IANA display zone for that
+trip. `orders.trip_timezone` snapshots it when the order is created and the
+order-code date prefix is computed in that zone, so an old order keeps the zone
+it was placed in after a later trip changes. `trip_settings.admin_timezone`
+stays as the active trip's mirror: the storefront still reads it, `trip_settings`
+is still the storefront's read model, and a pre-0.37 panel can still write it.
+A compatibility trigger (`trip_settings_sync_active_timezone`) copies such a
+legacy write into the active trip and leaves historical orders alone. The stored
 `close_date` remains a `timestamptz` and every open/closed check stays absolute,
-so changing the setting changes the label, never the deadline.
+so changing the zone changes the label, never the deadline.
 
-`formatDateTimeId()` / `toZonedDateTimeInput()` read the shared zone from
-`config.js`. `isValidTimezone()` guards the value: a typo in the column would
-otherwise make `Intl.DateTimeFormat` throw a `RangeError` and blank every date in
-the panel. `normalizeTimezone()` is the only fallback — invalid, blank or absent
+`safe_timezone()` is the read-side fallback (unknown/blank → `Asia/Jakarta`) and
+`require_timezone()` is the write gate (unknown → `22023/VALIDATION_ERROR`); both
+are internal functions, revoked from every client role. A `before insert or
+update of timezone` trigger on `trips` runs the write gate, so a direct PostgREST
+update cannot store junk. `trips_recent_idx` and `admin_list_trips()` now return
+`timezone` with each row.
+
+`formatDateTimeId()` accepts `{ timeZone }` for one row (trip lists, order rows,
+dashboard dates, invoices) without changing the page zone; `tripLabel()` and
+`tripCode()` use the trip's own zone. `isValidTimezone()` guards a value because
+a typo would make `Intl.DateTimeFormat` throw a `RangeError` and blank every date.
+`normalizeTimezone()` is still the only fallback — invalid, blank or absent
 becomes `Asia/Jakarta`, never the browser's local zone. It also accepts the
 human abbreviations `WIB`/`WITA`/`WIT` and `GMT±…` strings.
 
-The Setting tab presents `TIMEZONE_OPTIONS` with the local labels
-`WIB (GMT+7)`, `WITA (GMT+8)` and `WIT (GMT+9)` for `Asia/Jakarta`,
-`Asia/Makassar` and `Asia/Jayapura`; other entries keep their GMT label. The
-label is display only; the option value written to the column stays IANA, so
-existing rows and date formatting do not change. A stored zone outside the menu
-gets one legacy option (`GMT+1 (Europe/London)`) instead of being silently
-rewritten on the next save.
+The **Trip** tab and **Mulai trip baru** dialog present `TIMEZONE_OPTIONS` with
+the local labels `WIB (GMT+7)`, `WITA (GMT+8)`, `WIT (GMT+9)` and `JST (GMT+9)`
+for `Asia/Jakarta`, `Asia/Makassar`, `Asia/Jayapura` and `Asia/Tokyo`; other
+entries keep their GMT label. The label is display only; the option value
+written to the column stays IANA. `renderTripTimezoneOptions()`,
+`renderStartTripTimezoneOptions()` and `renderTimezoneOptions()` keep a stored
+zone outside the menu selectable as one legacy option. The admin saves the zone
+through `admin_save_trip({ timezone })` / `admin_start_trip(..., p_timezone)`;
+the panel sends the new argument only after `supportsTripTimezone()` confirms the
+column, because a pre-0.37 function would answer `PGRST202`.
 
-The Trip form's `datetime-local` value is read and written in that zone too:
-`toZonedDateTimeInput()` for display and `fromZonedDateTimeInput()` for parsing,
-which returns `null` for a malformed value or a wall clock inside a DST gap. Do
-not go back to `new Date(value).toISOString()`: that silently interprets the
-typed clock in the browser's zone, so an admin in WITA would save a close date
-one hour off from the one the banner shows.
+Setting keeps `admin_timezone` visible as the pre-0.37 compatibility mirror and
+`saveSettings()` stops writing it once `supportsTripTimezone()` is true, so a
+stale hidden field cannot copy an old zone back over the active trip. On a
+pre-0.37 project the Setting field remains the only editor and the panel shows
+`tpl-trip-timezone-note`.
+
+The Trip form's `datetime-local` value is read and written in the selected trip
+zone: `toZonedDateTimeInput()` for display and `fromZonedDateTimeInput()` for
+parsing, which returns `null` for a malformed value or a wall clock inside a DST
+gap. Do not go back to `new Date(value).toISOString()`: that silently interprets
+the typed clock in the browser's zone, so an admin in WITA would save a close
+date one hour off from the one the banner shows.
 
 `js/app.js` requests `admin_timezone` in the newest `TRIP_COLUMN_SETS` entry.
 If an older fallback list answered instead, `attachAdminTimezone()` asks for that
 one column alone; a missing column or network failure is non-fatal and leaves the
 page on WIB. `App.load()` and `refreshTrip()` call `setDisplayTimezone()` before
 `Store.setState()`, because that notification is what paints the banner.
-`cek.js` does the same with the `admin_timezone` field returned by
-`lookup_order()`. The order-code date prefix uses the same validated zone, with
-`Asia/Jakarta` as the fallback when the column is absent or the value is not in
-`pg_timezone_names`.
-
-This is still the singleton setting, not a per-trip snapshot: change it when you
-start a trip in another zone, and expect old order timestamps to be displayed in
-the current setting. A per-trip `trips.timezone` plus `orders.trip_timezone`
-snapshot is the follow-up if that historical distinction matters.
+`cek.js` prefers the `trip_timezone` field returned by `lookup_order()` and falls
+back to `admin_timezone` for a pre-0.37 function. The order-code date prefix uses
+the validated trip zone, with `Asia/Jakarta` as the fallback when the value is
+not in `pg_timezone_names`.
 
 ### Bank accounts are a public read model (0.18.0)
 
@@ -1463,7 +1480,8 @@ Run these in order, and all of them are safe to re-run:
    `0.32.0-order-settlement.sql`,
    `0.33.0-terms-settlement-update.sql`,
    `0.35.0-admin-dashboard.sql`,
-   `0.36.0-lookup-rate-limit.sql`) — an existing project needs these even
+   `0.36.0-lookup-rate-limit.sql`,
+   `0.37.0-trip-timezone-snapshot.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

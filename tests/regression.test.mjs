@@ -109,6 +109,7 @@ const migration030 = read('supabase/migrations/0.30.0-branding-theme.sql');
 const migration032 = read('supabase/migrations/0.32.0-order-settlement.sql');
 const migration033 = read('supabase/migrations/0.33.0-terms-settlement-update.sql');
 const migration036 = read('supabase/migrations/0.36.0-lookup-rate-limit.sql');
+const migration037 = read('supabase/migrations/0.37.0-trip-timezone-snapshot.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -698,13 +699,13 @@ check('the lookup payload carries no customer PII', () => {
 });
 
 check('the newest migration and schema.sql define the same function', () => {
-  // 0.36.0 redefined lookup_order (rate limiting), so that delta — not the
-  // 0.32.0 one it supersedes — is what schema.sql has to agree with.
+  // 0.37.0 redefined lookup_order (the per-order trip zone), so that delta —
+  // not the 0.36.0 one it supersedes — is what schema.sql has to agree with.
   const migration = sqlBlock(
-    migration036,
+    migration037,
     'create or replace function public.lookup_order'
   );
-  assert.ok(migration, 'missing lookup_order in the 0.36.0 migration');
+  assert.ok(migration, 'missing lookup_order in the 0.37.0 migration');
   assert.equal(migration, lookupFn, 'the delta and the source of truth have drifted apart');
 });
 
@@ -1010,7 +1011,7 @@ check('the order list sorts in the query, not on the page', () => {
   assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
   // Re-sorting the loaded rows would order 25 of N; the request must do it.
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {');
   assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
@@ -1033,7 +1034,7 @@ check('the courier filter narrows the query', () => {
   assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {');
   assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
     'the filter must narrow the request, not the rows on screen');
   assert.ok(/const courier = String\(query\.courier \|\| 'ALL'\)/.test(adminSrc), 'read from the query');
@@ -1187,9 +1188,9 @@ check('every migration and schema.sql define the same functions', () => {
   // Each function is compared against the delta that defined it *last*: an
   // older migration is history and must not be edited to keep a test happy.
   const owners = {
-    submit_jastip_order: migration0230,
-    admin_save_trip: tripsMigration,
-    admin_start_trip: migration021,
+    submit_jastip_order: migration037,
+    admin_save_trip: migration037,
+    admin_start_trip: migration037,
     admin_copy_products: migration021,
   };
   for (const [name, migration] of Object.entries(owners)) {
@@ -1233,16 +1234,17 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   );
   assert.match(
     adminSrc,
-    /addAttempt\(withTrip, withTracking, withFees, withReceipts, withSettlement\)/,
-    'the attempt builder must carry the receipt and settlement pairs'
+    /addAttempt\(withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone\)/,
+    'the attempt builder must carry every optional pair, including the 0.37.0 zone'
   );
   assert.match(adminSrc, /const feeOptions = !canFees/, 'the fallback ladder must include the oldest shape');
   assert.match(
     adminSrc,
-    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(\s*chosen\.withTrip, chosen\.withTracking,\s*chosen\.withFees, chosen\.withReceipts, chosen\.withSettlement\s*\)/,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(\s*chosen\.withTrip, chosen\.withTracking,\s*chosen\.withFees, chosen\.withReceipts,\s*chosen\.withSettlement, chosen\.withOrderTimezone\s*\)/,
     'a missing column must retry, not blank the panel'
   );
   assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
+  assert.match(adminSrc, /orderTimezoneColumns = chosen\.withOrderTimezone/, 'the order-zone shape is remembered');
   assert.match(adminSrc, /feesColumns = chosen\.withFees/, 'the fee shape is remembered');
   assert.match(adminSrc, /feeReceiptColumns = chosen\.withReceipts/, 'the receipt shape is remembered');
   assert.match(adminSrc, /settlementColumns = chosen\.withSettlement/, 'the settlement shape is remembered');
@@ -2342,7 +2344,10 @@ check('the template editor stays disabled when its column is missing', () => {
 
 check('store-wide saves repaint the timezone-sensitive trip filter', () => {
   const save = blockAt(adminSrc, 'const handleSettingsSubmit = async');
-  assert.match(save, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
+  assert.match(save, /setDisplayTimezone\(next\?\.timezone \|\| next\?\.admin_timezone\)/,
+    'a pre-0.37 settings save must repaint in the new zone');
+  assert.match(save, /AdminApi\.supportsTripTimezone\(\) \? \(currentZone \|\| saved\.admin_timezone\)/,
+    'a 0.37 settings save must preserve the active trip zone instead of the hidden mirror');
   assert.match(save, /const options = AdminStore\.get\(\)\.tripOptions/,
     'the filter is one page of options, not the whole trip table');
   assert.match(save, /renderTripFilterOptions\(options, \{/,
@@ -2477,8 +2482,8 @@ check('the order records consent without making it a server-side gate', () => {
 
 check('the newest order-RPC migration matches schema.sql', () => {
   const marker = 'create or replace function public.submit_jastip_order';
-  assert.ok(sqlBlock(migration0230, marker), '0.23.0 must redefine the RPC');
-  assert.equal(sqlBlock(migration0230, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
+  assert.ok(sqlBlock(migration037, marker), '0.37.0 must redefine the RPC');
+  assert.equal(sqlBlock(migration037, marker), sqlBlock(schemaSrc, marker), 'the delta and source have drifted');
 });
 
 /* ==========================================================================
@@ -2539,14 +2544,31 @@ check('the relative day follows the trip zone, not WIB', () => {
   setDisplayTimezone('Asia/Jakarta');
 });
 
-check('the display formatter follows the configured zone', () => {
-  setDisplayTimezone('Asia/Jayapura');
-  assert.equal(getDisplayTimezone(), 'Asia/Jayapura');
-  assert.match(formatDateTimeId('2026-01-01T00:00:00Z'), /09[.:]00 WIT/);
-  assert.equal(toZonedDateTimeInput('2026-01-01T00:00:00Z'), '2026-01-01T09:00');
+check('an explicit zone formats a date without changing the page zone', () => {
   setDisplayTimezone('Asia/Jakarta');
-  assert.match(formatDateTimeId('2026-01-01T00:00:00Z'), /07[.:]00 WIB/);
-  assert.equal(toZonedDateTimeInput('2026-01-01T00:00:00Z'), '2026-01-01T07:00');
+  assert.match(
+    formatDateTimeId('2026-01-01T00:00:00Z', { timeZone: 'Asia/Jayapura' }),
+    /09[.:]00 WIT/
+  );
+  assert.equal(getDisplayTimezone(), 'Asia/Jakarta', 'a per-row zone must not leak into the page');
+  const jakarta = tripLabel({ city: 'Bandung', close_date: '2026-12-07T16:30:00Z', timezone: 'Asia/Jakarta' });
+  const jayapura = tripLabel({ city: 'Bandung', close_date: '2026-12-07T16:30:00Z', timezone: 'Asia/Jayapura' });
+  assert.match(jakarta, /7 Des 2026/);
+  assert.match(jayapura, /8 Des 2026/);
+  setDisplayTimezone('Asia/Jakarta');
+});
+
+check('0.37.0 adds per-trip and per-order zones with a mirror trigger', () => {
+  for (const [name, src] of [['schema.sql', schemaSrc], ['0.37.0', migration037]]) {
+    assert.match(src, /add column if not exists timezone text/, `${name}: trips.timezone`);
+    assert.match(src, /add column if not exists trip_timezone text/, `${name}: orders.trip_timezone`);
+    assert.match(src, /create or replace function public\.safe_timezone/, `${name}: read fallback`);
+    assert.match(src, /create or replace function public\.require_timezone/, `${name}: write gate`);
+    assert.match(src, /create trigger trips_validate_timezone/, `${name}: trip validation`);
+    assert.match(src, /create trigger trip_settings_sync_active_timezone/, `${name}: legacy mirror`);
+    assert.match(src, /orders_trip_timezone_len_chk/, `${name}: bounded snapshot`);
+  }
+  assert.ok(TIMEZONE_OPTIONS.some((option) => option.value === 'Asia/Tokyo'), 'Tokyo is a per-trip option');
 });
 
 check('a datetime-local value round-trips through the configured zone', () => {
@@ -2562,39 +2584,51 @@ check('a datetime-local value round-trips through the configured zone', () => {
   assert.equal(fromZonedDateTimeInput('', 'Asia/Jakarta'), null);
 });
 
-check('the Setting tab calls the zone a trip zone and explains its reach', () => {
+check('the Setting tab keeps the zone as a pre-0.37 fallback', () => {
   const label = adminDoc.querySelector('label[for="setting-timezone"]');
   assert.equal(label?.textContent.trim(), 'Zona waktu trip');
   const help = label?.parentElement?.textContent ?? '';
-  assert.match(help, /banner toko/);
-  assert.match(help, /cek pesanan/);
+  assert.match(help, /Pre-0\.37/);
+  assert.match(help, /per trip di tab Trip/);
   assert.match(help, /Deadline tetap pada waktu yang sama/);
+  assert.ok(adminDoc.getElementById('setting-timezone-field'),
+    'the field needs a wrapper so 0.37 can hide it without losing the fallback');
 });
 
-check('the panel stores and reads the timezone in the settings row', () => {
+check('the panel reads the active trip zone and writes it per trip', () => {
   const field = adminDoc.getElementById('setting-timezone');
-  assert.ok(field, 'Setting tab needs a timezone field');
+  assert.ok(field, 'Setting tab still needs its pre-0.37 timezone field');
   assert.equal(field.tagName, 'SELECT');
   assert.equal(field.getAttribute('name'), 'admin_timezone');
   assert.equal(field.options[0].value, 'Asia/Jakarta');
   assert.equal(field.options[0].textContent, 'WIB (GMT+7)');
   assert.equal(adminDoc.getElementById('timezone-options'), null, 'the old datalist is gone');
+  assert.equal(adminDoc.getElementById('trip-timezone')?.tagName, 'SELECT');
+  assert.equal(adminDoc.getElementById('trip-start-timezone')?.tagName, 'SELECT');
   assert.match(adminSrc, /const renderTimezoneOptions = \(selectedZone = CONFIG\.TIMEZONE\)/);
   assert.match(adminSrc, /TIMEZONE_OPTIONS/);
   assert.match(adminSrc, /renderTimezoneOptions\(trip\.admin_timezone\)/);
+  assert.match(adminSrc, /renderTripTimezoneOptions\(zone\)/);
+  assert.match(adminSrc, /renderStartTripTimezoneOptions/);
   assert.match(adminSrc, /timezoneOffsetLabel\(zone\)/);
   assert.doesNotMatch(adminSrc, /FALLBACK_TIMEZONES/);
   assert.match(adminSrc, /admin_timezone: normalizeTimezone\(timezoneRaw\)/);
-  assert.match(adminSrc, /if \(timezoneSupported\) values\.admin_timezone = normalizeTimezone\(patch\.admin_timezone\)/);
-  assert.match(adminSrc, /setDisplayTimezone\(trip\?\.admin_timezone\)/);
-  assert.match(adminSrc, /setDisplayTimezone\(saved\?\.admin_timezone\)/);
+  assert.match(adminSrc, /timezoneSupported && !supportsTripTimezone\(\)/,
+    '0.37 must not write the hidden settings mirror over the active trip');
+  assert.match(adminSrc, /const tripZone = activeTrip\?\.timezone \|\| trip\?\.admin_timezone/,
+    'the active trip row is the display authority');
+  assert.match(adminSrc, /supportsTripTimezone, supportsOrderTimezone/,
+    'the 0.37 probes must be part of the API surface');
+  assert.match(adminSrc, /if \(supportsTripTimezone\(\) && trip\.timezone\)/,
+    'a pre-0.37 function must not receive the new p_timezone argument');
 });
 
-check('the trip form reads and writes datetime-local in the admin zone', () => {
-  assert.match(adminSrc, /const toLocalInput = \(value\) => toZonedDateTimeInput\(value, getDisplayTimezone\(\)\)/);
-  assert.match(adminSrc, /fromZonedDateTimeInput\(closeRaw, getDisplayTimezone\(\)\)/);
-  assert.match(adminSrc, /fromZonedDateTimeInput\(els\.tripClose\?\.value, getDisplayTimezone\(\)\)/);
+check('trip forms read and write datetime-local in the trip zone', () => {
+  assert.match(adminSrc, /const toLocalInput = \(value, timeZone = getDisplayTimezone\(\)\)/);
+  assert.match(adminSrc, /fromZonedDateTimeInput\(closeRaw, timezone\)/);
+  assert.match(adminSrc, /fromZonedDateTimeInput\(els\.tripClose\?\.value, zone\)/);
   assert.doesNotMatch(adminSrc, /new Date\(closeRaw\)\.toISOString\(\)/);
+  assert.match(adminSrc, /const timezone = String\(els\.tripStartTimezone\?\.value/);
 });
 
 check('the timezone column and its migration are idempotent', () => {
@@ -2619,21 +2653,27 @@ check('the storefront asks for and applies the trip timezone', () => {
     'the zone must be set before the render notification');
 });
 
-check('the lookup page applies the zone returned by the RPC', () => {
+check('the lookup page applies the order trip zone returned by the RPC', () => {
+  assert.match(lookupFn, /'trip_timezone'/);
+  assert.match(lookupFn, /v_order\.trip_timezone/);
   assert.match(lookupFn, /'admin_timezone'/);
   assert.match(lookupFn, /to_jsonb\(ts\) ->> 'admin_timezone'/,
-    'a pre-0.18 project must still run the lookup function');
-  assert.match(cekSrc, /setDisplayTimezone\(order\?\.admin_timezone\)/);
-  assert.match(cekSrc, /setDisplayTimezone\(order\?\.admin_timezone\);\s*LookupUI\.renderResult\(order\)/,
+    'the legacy key keeps a pre-0.37 cached cek.js working');
+  assert.match(cekSrc, /setDisplayTimezone\(order\?\.trip_timezone \|\| order\?\.admin_timezone\)/);
+  assert.match(cekSrc, /setDisplayTimezone\(order\?\.trip_timezone \|\| order\?\.admin_timezone\);\s*LookupUI\.renderResult\(order\)/,
     'the zone must be set before the timestamps are formatted');
 });
 
 check('the order-code date follows the active trip zone with a WIB fallback', () => {
   const submit = sqlBlock(schemaSrc, 'create or replace function public.submit_jastip_order');
   assert.match(submit, /v_order_tz/);
-  assert.match(submit, /pg_timezone_names/);
+  assert.match(submit, /select t\.id, t\.city, t\.timezone into v_trip_id, v_trip_city, v_trip_tz/);
+  assert.match(submit, /public\.safe_timezone\(\s*coalesce\(v_trip_tz, v_settings\.admin_timezone\)/);
   assert.match(submit, /to_char\(\(now\(\) at time zone v_order_tz\), 'YYMMDD'\)/);
-  assert.match(submit, /'Asia\/Jakarta'/);
+  assert.match(submit, /trip_timezone/);
+  const safe = sqlBlock(schemaSrc, 'create or replace function public.safe_timezone');
+  assert.match(safe, /pg_timezone_names/);
+  assert.match(safe, /'Asia\/Jakarta'/);
 });
 
 /* ==========================================================================
@@ -3311,7 +3351,7 @@ check('cek.html shows fees and can print the invoice', () => {
 });
 
 check('the lookup invoice payload adds prices, fees and receipts, never PII', () => {
-  const fn = sqlBlock(migration036, 'create or replace function public.lookup_order');
+  const fn = sqlBlock(migration037, 'create or replace function public.lookup_order');
   for (const key of ["'price'", "'fee'", "'fees'", "'fees_amount'", "'items_total'", "'receipt'", "'purchase_receipts'", "'settled'", "'settled_at'"]) {
     assert.ok(fn.includes(key), `missing ${key}`);
   }
@@ -4020,7 +4060,7 @@ check('admin_dashboard is read-only, admin-only and identical in schema.sql and 
   assert.match(dashboardFn, /'overdue_count'[\s\S]*'overdue'/, 'DP aging is reported');
   assert.match(dashboardFn, /'out_of_stock'[\s\S]*'low_stock'/, 'stock is reported');
 
-  const migration = read('supabase/migrations/0.35.0-admin-dashboard.sql');
+  const migration = migration037;
   assert.equal(
     sqlBlock(migration, 'create or replace function public.admin_dashboard'),
     dashboardFn,

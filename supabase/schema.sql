@@ -286,6 +286,74 @@ comment on table public.trip_settings is
   'Single-row configuration of the currently active jastip trip. It is the storefront read model; the trip itself lives in public.trips.';
 
 -- ----------------------------------------------------------------------------
+-- 0.37.0 timezone helpers
+--
+-- safe_timezone() is the read-side fallback: any blank/unknown IANA value
+-- becomes Asia/Jakarta so Intl.DateTimeFormat never throws. require_timezone()
+-- is the write-side gate: an admin patch with an unknown zone is refused instead
+-- of silently changing the display. Both are internal; only the SECURITY DEFINER
+-- RPCs and triggers call them.
+-- ----------------------------------------------------------------------------
+create or replace function public.safe_timezone(p_tz text)
+returns text
+language sql
+stable
+set search_path = ''
+as $fn$
+  select coalesce(
+    (select name
+       from pg_timezone_names
+      where name = case upper(btrim(coalesce(p_tz, '')))
+                     when 'WIB'  then 'Asia/Jakarta'
+                     when 'WITA' then 'Asia/Makassar'
+                     when 'WIT'  then 'Asia/Jayapura'
+                     else nullif(btrim(coalesce(p_tz, '')), '')
+                   end),
+    'Asia/Jakarta'
+  );
+$fn$;
+
+create or replace function public.require_timezone(p_tz text)
+returns text
+language plpgsql
+stable
+set search_path = ''
+as $fn$
+declare
+  v_tz text;
+begin
+  v_tz := nullif(btrim(coalesce(p_tz, '')), '');
+  if v_tz is null then
+    raise exception 'Zona waktu trip wajib diisi.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+
+  v_tz := case upper(v_tz)
+            when 'WIB'  then 'Asia/Jakarta'
+            when 'WITA' then 'Asia/Makassar'
+            when 'WIT'  then 'Asia/Jayapura'
+            else v_tz
+          end;
+
+  if not exists (select 1 from pg_timezone_names where name = v_tz) then
+    raise exception 'Zona waktu trip tidak dikenal.'
+      using errcode = '22023', hint = 'VALIDATION_ERROR';
+  end if;
+  return v_tz;
+end;
+$fn$;
+
+comment on function public.safe_timezone(text) is
+  'Returns a valid IANA timezone from p_tz, or Asia/Jakarta when blank/unknown. Internal read fallback.';
+comment on function public.require_timezone(text) is
+  'Returns a valid IANA timezone from p_tz or raises 22023/VALIDATION_ERROR. Internal write gate.';
+
+revoke all on function public.safe_timezone(text)
+  from public, anon, authenticated, service_role;
+revoke all on function public.require_timezone(text)
+  from public, anon, authenticated, service_role;
+
+-- ----------------------------------------------------------------------------
 -- 1b. trips — one row per jastip trip (0.11.0)
 --
 --  trip_settings used to be the only description of "the trip", so editing the
@@ -293,11 +361,13 @@ comment on table public.trip_settings is
 --  trip now has an identity and orders point at it. Exactly one row is active
 --  (partial unique index), and admin_save_trip()/admin_start_trip() mirror the
 --  active row into trip_settings so the storefront keeps reading what it always
---  read.
+--  read. Since 0.37.0 the active trip's timezone is the authority for new orders
+--  and trip labels; trip_settings.admin_timezone is the mirror.
 -- ----------------------------------------------------------------------------
 create table if not exists public.trips (
   id               uuid        primary key default gen_random_uuid(),
   city             text        not null,
+  timezone         text        not null default 'Asia/Jakarta',
   close_date       timestamptz,
   arrival_estimate text,
   is_open          boolean     not null default true,
@@ -305,8 +375,82 @@ create table if not exists public.trips (
   created_at       timestamptz not null default now(),
   archived_at      timestamptz,
   constraint trips_city_len_chk check (length(btrim(city)) between 1 and 80),
+  constraint trips_timezone_len_chk check (length(btrim(timezone)) between 1 and 64),
   constraint trips_eta_len_chk  check (arrival_estimate is null or length(arrival_estimate) <= 120)
 );
+
+-- Existing deployments need the column added explicitly. A pre-0.37 trip never
+-- recorded a zone, so the current setting is the best available backfill (the
+-- same kind of documented guess as 0.11.0's order attribution).
+alter table public.trips add column if not exists timezone text;
+update public.trips
+   set timezone = public.safe_timezone(
+     (select admin_timezone from public.trip_settings where id = 1)
+   )
+ where timezone is null or btrim(timezone) = '';
+alter table public.trips alter column timezone set default 'Asia/Jakarta';
+alter table public.trips alter column timezone set not null;
+alter table public.trips drop constraint if exists trips_timezone_len_chk;
+alter table public.trips add constraint trips_timezone_len_chk
+  check (length(btrim(timezone)) between 1 and 64);
+
+comment on column public.trips.timezone is
+  'IANA display zone for this trip. New orders snapshot it into orders.trip_timezone; the active row is mirrored into trip_settings.admin_timezone.';
+
+create or replace function public.validate_trip_timezone()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+begin
+  new.timezone := public.require_timezone(new.timezone);
+  return new;
+end;
+$fn$;
+
+drop trigger if exists trips_validate_timezone on public.trips;
+create trigger trips_validate_timezone
+  before insert or update of timezone on public.trips
+  for each row execute function public.validate_trip_timezone();
+
+comment on function public.validate_trip_timezone() is
+  'BEFORE INSERT/UPDATE guard on trips: normalises and validates trips.timezone. Internal.';
+revoke all on function public.validate_trip_timezone()
+  from public, anon, authenticated, service_role;
+
+-- A cached pre-0.37 admin panel still writes trip_settings.admin_timezone
+-- directly. Keep the active trip in step with that legacy write; historical
+-- orders keep their own trip_timezone snapshot. Drop this bridge once old panels
+-- are no longer expected.
+create or replace function public.sync_active_trip_timezone()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $fn$
+declare
+  v_tz text;
+begin
+  if new.admin_timezone is distinct from old.admin_timezone then
+    v_tz := public.require_timezone(new.admin_timezone);
+    update public.trips
+       set timezone = v_tz
+     where is_active;
+  end if;
+  return new;
+end;
+$fn$;
+
+drop trigger if exists trip_settings_sync_active_timezone on public.trip_settings;
+create trigger trip_settings_sync_active_timezone
+  after update of admin_timezone on public.trip_settings
+  for each row execute function public.sync_active_trip_timezone();
+
+comment on function public.sync_active_trip_timezone() is
+  'Compatibility bridge: mirrors a legacy trip_settings.admin_timezone write into the active trip. Historical orders keep their snapshots. Internal.';
+revoke all on function public.sync_active_trip_timezone()
+  from public, anon, authenticated, service_role;
 
 -- One active trip, enforced by the database rather than by the panel.
 create unique index if not exists trips_one_active_idx
@@ -704,6 +848,29 @@ comment on column public.orders.terms_version is
 alter table public.orders add column if not exists trip_id uuid;
 alter table public.orders add column if not exists trip_city text;
 
+-- 0.37.0 — the trip's display zone at order time. A trip's zone can change and
+-- a later trip can run in another zone, so an old order must keep its own.
+-- Nullable: pre-0.37 rows and unknown history fall back to the current setting.
+alter table public.orders add column if not exists trip_timezone text;
+update public.orders o
+   set trip_timezone = coalesce(
+     (select t.timezone from public.trips t where t.id = o.trip_id),
+     public.safe_timezone(
+       (select admin_timezone from public.trip_settings where id = 1)
+     )
+   )
+ where o.trip_timezone is null or btrim(o.trip_timezone) = '';
+alter table public.orders drop constraint if exists orders_trip_timezone_len_chk;
+alter table public.orders add constraint orders_trip_timezone_len_chk
+  check (trip_timezone is null or length(btrim(trip_timezone)) between 1 and 64);
+
+comment on column public.orders.trip_id is
+  'The trip active when the order was placed. Nullable only for rows that predate the backfill below.';
+comment on column public.orders.trip_city is
+  'Snapshot of trips.city at order time, so an old order still reads correctly after a rename.';
+comment on column public.orders.trip_timezone is
+  'Snapshot of trips.timezone at order time. Nullable for pre-0.37 rows; readers fall back to trip_settings.admin_timezone.';
+
 do $do$
 begin
   if not exists (select 1 from pg_constraint where conname = 'orders_trip_fk') then
@@ -715,11 +882,6 @@ end;
 $do$;
 
 create index if not exists orders_trip_idx on public.orders (trip_id, created_at desc);
-
-comment on column public.orders.trip_id is
-  'The trip active when the order was placed. Nullable only for rows that predate the backfill below.';
-comment on column public.orders.trip_city is
-  'Snapshot of trips.city at order time, so an old order still reads correctly after a rename.';
 
 create index if not exists orders_status_idx     on public.orders (status);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
@@ -733,8 +895,9 @@ create index if not exists orders_pending_age_idx
 -- the trip that is active now — the only guess available, since nothing older
 -- recorded which trip an order was placed under. A fresh install has no orders,
 -- so no trip is invented here: the Trip tab creates the first one on save.
-insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
+insert into public.trips (city, timezone, close_date, arrival_estimate, is_open, is_active)
 select coalesce(nullif(btrim(ts.destination_city), ''), 'Trip sebelumnya'),
+       public.safe_timezone(ts.admin_timezone),
        ts.close_date,
        ts.arrival_estimate,
        coalesce(ts.is_open, false),
@@ -1359,7 +1522,8 @@ revoke all on function public.normalize_wa(text) from public, anon, authenticate
 --    client, so a tampered payload cannot buy on a 10% deposit.
 --
 --    Returns: { order_id, order_code, customer_name, total_amount, dp_amount,
---               dp_percentage, remaining_amount, payment_scheme, status }
+--               dp_percentage, remaining_amount, payment_scheme, status,
+--               trip_id, trip_city, trip_timezone }
 --
 --    Error codes (supabase-js exposes error.code / error.hint):
 --      22023  VALIDATION_ERROR     invalid payload
@@ -1384,6 +1548,7 @@ declare
   v_settings   public.trip_settings;
   v_trip_id    uuid;
   v_trip_city  text;
+  v_trip_tz    text;
   v_order_tz   text;
   v_scheme     text;
   v_pct        int;
@@ -1519,20 +1684,12 @@ begin
       using errcode = 'P0004', hint = 'TRIP_CLOSED';
   end if;
 
-  -- The date prefix is the trip's local date. to_jsonb() keeps this function
-  -- working on a project that has not added admin_timezone yet; an unknown or
-  -- blank zone falls back to WIB instead of failing checkout.
-  select coalesce(
-           (select name from pg_timezone_names
-             where name = nullif(to_jsonb(v_settings) ->> 'admin_timezone', '')),
-           'Asia/Jakarta'
-         )
-    into v_order_tz;
-
   -- ---- which trip is this? -------------------------------------------------
   -- Every order must belong to a trip: an unattributed order is exactly the
   -- problem this column exists to solve, so refuse rather than store null.
-  select t.id, t.city into v_trip_id, v_trip_city
+  -- The trip's zone is the order's display zone and the source of the order-code
+  -- date prefix; the current setting is only a fallback for a bad row.
+  select t.id, t.city, t.timezone into v_trip_id, v_trip_city, v_trip_tz
     from public.trips t
    where t.is_active;
 
@@ -1540,6 +1697,10 @@ begin
     raise exception 'Pengaturan trip belum dikonfigurasi oleh admin.'
       using errcode = 'P0005', hint = 'TRIP_NOT_CONFIGURED';
   end if;
+
+  v_order_tz := public.safe_timezone(
+    coalesce(v_trip_tz, v_settings.admin_timezone)
+  );
 
   -- ---- products must exist and still be on sale ----------------------------
   -- 0.21.0: an archived product is treated like a missing one. A stale cart or
@@ -1616,12 +1777,12 @@ begin
         id, order_code, customer_name, customer_wa, shipping_address, courier,
         total_amount, dp_amount, remaining_amount, payment_scheme, status,
         terms_accepted_at, terms_version,
-        trip_id, trip_city
+        trip_id, trip_city, trip_timezone
       ) values (
         v_order_id, v_order_code, v_name, v_wa, v_address, v_courier,
         v_total, v_dp, v_remaining, v_scheme, 'PENDING_DP',
         case when v_terms_ok then now() else null end, v_terms_ver,
-        v_trip_id, v_trip_city
+        v_trip_id, v_trip_city, v_order_tz
       );
       exit;
     exception when unique_violation then
@@ -1675,7 +1836,8 @@ begin
     'terms_accepted',   v_terms_ok,
     'terms_version',    v_terms_ver,
     'trip_id',          v_trip_id,
-    'trip_city',        v_trip_city
+    'trip_city',        v_trip_city,
+    'trip_timezone',    v_order_tz
   );
 
 exception
@@ -3083,6 +3245,7 @@ as $fn$
 declare
   v_trip  public.trips;
   v_city  text;
+  v_tz    text;
   v_open  boolean;
   v_close timestamptz;
   v_eta   text;
@@ -3146,6 +3309,10 @@ begin
     end if;
   end if;
 
+  if p_patch ? 'timezone' then
+    v_tz := public.require_timezone(p_patch ->> 'timezone');
+  end if;
+
   select * into v_trip from public.trips t where t.is_active for update;
 
   if not found then
@@ -3154,12 +3321,19 @@ begin
       raise exception 'Isi kota tujuan untuk memulai trip.'
         using errcode = '22023', hint = 'VALIDATION_ERROR';
     end if;
-    insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
-    values (v_city, v_close, v_eta, coalesce(v_open, true), true)
+    insert into public.trips (city, timezone, close_date, arrival_estimate, is_open, is_active)
+    values (
+      v_city,
+      coalesce(v_tz, public.safe_timezone(
+        (select admin_timezone from public.trip_settings where id = 1)
+      )),
+      v_close, v_eta, coalesce(v_open, true), true
+    )
     returning * into v_trip;
   else
     update public.trips
        set city             = coalesce(v_city, city),
+           timezone         = coalesce(v_tz, timezone),
            close_date       = case when p_patch ? 'close_date' then v_close else close_date end,
            arrival_estimate = case when p_patch ? 'arrival_estimate' then v_eta else arrival_estimate end,
            is_open          = coalesce(v_open, is_open)
@@ -3172,6 +3346,7 @@ begin
          close_date                  = v_trip.close_date,
          arrival_estimate            = v_trip.arrival_estimate,
          is_open                     = v_trip.is_open,
+         admin_timezone              = v_trip.timezone,
          admin_whatsapp              = case when p_patch ? 'admin_whatsapp'
                                             then v_wa else admin_whatsapp end,
          pending_dp_expiry_minutes   = coalesce(v_min, pending_dp_expiry_minutes)
@@ -3180,6 +3355,7 @@ begin
   return jsonb_build_object(
     'id',               v_trip.id,
     'city',             v_trip.city,
+    'timezone',         v_trip.timezone,
     'close_date',       v_trip.close_date,
     'arrival_estimate', v_trip.arrival_estimate,
     'is_open',          v_trip.is_open,
@@ -3205,11 +3381,17 @@ revoke all on function public.admin_save_trip(jsonb)
   from public, anon, authenticated, service_role;
 grant execute on function public.admin_save_trip(jsonb) to authenticated;
 
+-- 0.37.0: p_timezone is the new last argument. Drop the 4-argument signature
+-- first so PostgREST sees one function (PGRST203); a 4-argument call resolves to
+-- the new form and inherits the current setting.
+drop function if exists public.admin_start_trip(text, timestamptz, text, text);
+
 create or replace function public.admin_start_trip(
   p_city             text,
   p_close_date       timestamptz default null,
   p_arrival_estimate text default null,
-  p_product_mode     text default 'FRESH'
+  p_product_mode     text default 'FRESH',
+  p_timezone         text default null
 )
 returns jsonb
 language plpgsql
@@ -3220,6 +3402,7 @@ declare
   v_city      text;
   v_eta       text;
   v_mode      text;
+  v_tz        text;
   v_trip      public.trips;
   v_archived  int := 0;
   v_restocked int := 0;
@@ -3238,6 +3421,15 @@ begin
       using errcode = '22023', hint = 'VALIDATION_ERROR';
   end if;
 
+  -- Validate the zone before archiving: an invalid value must not leave the
+  -- project with no active trip.
+  v_tz := public.safe_timezone(
+    (select admin_timezone from public.trip_settings where id = 1)
+  );
+  if nullif(btrim(coalesce(p_timezone, '')), '') is not null then
+    v_tz := public.require_timezone(p_timezone);
+  end if;
+
   -- FRESH is the default: a new trip usually brings different souvenirs, so the
   -- old catalogue is archived (kept for order history) instead of restocked.
   -- KEEP is the explicit opt-in for a repeat trip with the same items.
@@ -3254,15 +3446,16 @@ begin
          archived_at = now()
    where is_active;
 
-  insert into public.trips (city, close_date, arrival_estimate, is_open, is_active)
-  values (v_city, p_close_date, v_eta, true, true)
+  insert into public.trips (city, timezone, close_date, arrival_estimate, is_open, is_active)
+  values (v_city, v_tz, p_close_date, v_eta, true, true)
   returning * into v_trip;
 
   update public.trip_settings
      set destination_city = v_trip.city,
          close_date       = v_trip.close_date,
          arrival_estimate = v_trip.arrival_estimate,
-         is_open          = true
+         is_open          = true,
+         admin_timezone   = v_trip.timezone
    where id = 1;
 
   if v_mode = 'FRESH' then
@@ -3285,6 +3478,7 @@ begin
   return jsonb_build_object(
     'id',               v_trip.id,
     'city',             v_trip.city,
+    'timezone',         v_trip.timezone,
     'close_date',       v_trip.close_date,
     'arrival_estimate', v_trip.arrival_estimate,
     'is_open',          v_trip.is_open,
@@ -3306,12 +3500,12 @@ exception
 end;
 $fn$;
 
-comment on function public.admin_start_trip(text, timestamptz, text, text) is
-  'Archives the active trip and opens a new one. FRESH (default) archives every active product so the catalogue starts empty; KEEP restocks them to quota_per_trip. Existing orders keep their trip_id. Admins only.';
+comment on function public.admin_start_trip(text, timestamptz, text, text, text) is
+  'Archives the active trip and opens a new one. FRESH (default) archives every active product so the catalogue starts empty; KEEP restocks them to quota_per_trip. p_timezone defaults to the current setting; invalid zones are refused before the old trip is archived. Existing orders keep their trip_id and trip_timezone. Admins only.';
 
-revoke all on function public.admin_start_trip(text, timestamptz, text, text)
+revoke all on function public.admin_start_trip(text, timestamptz, text, text, text)
   from public, anon, authenticated, service_role;
-grant execute on function public.admin_start_trip(text, timestamptz, text, text) to authenticated;
+grant execute on function public.admin_start_trip(text, timestamptz, text, text, text) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 6b1. admin_copy_products — duplicate selected products into the active trip
@@ -3482,6 +3676,7 @@ begin
     from (
       select t.id,
              t.city,
+             t.timezone,
              t.close_date,
              t.arrival_estimate,
              t.is_open,
@@ -3546,6 +3741,7 @@ begin
   return jsonb_build_object(
     'id', v_trip.id,
     'city', v_trip.city,
+    'timezone', v_trip.timezone,
     'is_active', v_trip.is_active,
     'archived_at', v_trip.archived_at
   );
@@ -4069,8 +4265,15 @@ begin
     -- The admin's number is already public on the storefront; carrying it here
     -- keeps the page to one round trip.
     'admin_whatsapp', (select ts.admin_whatsapp from public.trip_settings ts where ts.id = 1),
-    -- Display zone for the timestamps above. to_jsonb() tolerates a project
-    -- that has not added the column yet; the page then falls back to WIB.
+    -- The order's own snapshot, so an old order keeps its zone after a later
+    -- trip or a setting change. Fall back to the current setting for pre-0.37
+    -- rows; safe_timezone() keeps an invalid value from breaking Intl.
+    'trip_timezone', public.safe_timezone(coalesce(
+      v_order.trip_timezone,
+      (select ts.admin_timezone from public.trip_settings ts where ts.id = 1)
+    )),
+    -- Legacy key for cached cek.js clients: the current setting, not the order
+    -- snapshot. New clients prefer trip_timezone above.
     'admin_timezone', (
       select to_jsonb(ts) ->> 'admin_timezone'
         from public.trip_settings ts where ts.id = 1
@@ -4080,7 +4283,7 @@ end;
 $fn$;
 
 comment on function public.lookup_order(text, text) is
-  'Customer order status by order_code + WhatsApp number. Returns status, amounts, settlement state, item names/prices, additional fees and purchase receipts with their optional live links, the admin contact and the trip display timezone only — never customer PII — or null when nothing matches. Callable by anon.';
+  'Customer order status by order_code + WhatsApp number. Returns status, amounts, settlement state, item names/prices, additional fees and purchase receipts with their optional live links, the admin contact, the order''s trip timezone snapshot and the current admin zone only — never customer PII — or null when nothing matches. Callable by anon.';
 
 revoke all on function public.lookup_order(text, text) from public, anon, authenticated;
 grant execute on function public.lookup_order(text, text) to anon, authenticated;
@@ -4884,19 +5087,18 @@ begin
     from public.trip_settings ts
    where ts.id = 1;
 
-  select coalesce(
-           (select name from pg_timezone_names
-             where name = nullif(to_jsonb(ts) ->> 'admin_timezone', '')),
-           'Asia/Jakarta'
-         )
-    into v_tz
-    from public.trip_settings ts
-   where ts.id = 1;
-
   select * into v_active_trip from public.trips t where t.is_active limit 1;
   if p_trip_id is not null then
     select * into v_scope_trip from public.trips t where t.id = p_trip_id;
   end if;
+
+  -- A scoped old trip must read in its own zone. For "all trips" the top line
+  -- uses the active trip; each aging/event row carries its own snapshot.
+  v_tz := public.safe_timezone(coalesce(
+    v_scope_trip.timezone,
+    v_active_trip.timezone,
+    (select ts.admin_timezone from public.trip_settings ts where ts.id = 1)
+  ));
 
   with scoped as (
     select o.*
@@ -4953,12 +5155,13 @@ begin
                jsonb_build_object(
                  'order_code', t.order_code,
                  'created_at', t.created_at,
+                 'trip_timezone', t.trip_timezone,
                  'age_minutes', floor(extract(epoch from (v_now - t.created_at)) / 60)::int,
                  'dp_amount', t.dp_amount
                ) order by t.created_at
              ), '[]'::jsonb) as rows
       from (
-        select o.order_code, o.created_at, o.dp_amount
+        select o.order_code, o.created_at, o.trip_timezone, o.dp_amount
           from scoped o
          where o.status = 'PENDING_DP'
            and v_expiry > 0
@@ -5021,6 +5224,7 @@ begin
                jsonb_build_object(
                  'order_code', t.order_code,
                  'trip_city', t.trip_city,
+                 'trip_timezone', t.trip_timezone,
                  'from_status', t.from_status,
                  'to_status', t.to_status,
                  'actor', t.actor,
@@ -5029,7 +5233,7 @@ begin
              ), '[]'::jsonb) as rows
       from (
         select e.id, e.from_status, e.to_status, e.actor, e.created_at,
-               o.order_code, o.trip_city
+               o.order_code, o.trip_city, o.trip_timezone
           from public.order_events e
           join public.orders o on o.id = e.order_id
          where p_trip_id is null or o.trip_id = p_trip_id
@@ -5043,6 +5247,7 @@ begin
     'expiry_minutes', v_expiry,
     'scope', jsonb_build_object(
       'trip_id', p_trip_id,
+      'timezone', v_tz,
       'label', case
         when p_trip_id is null then 'Semua trip'
         else coalesce(v_scope_trip.city, 'Trip tidak ditemukan')
@@ -5053,6 +5258,7 @@ begin
       else jsonb_build_object(
         'id', v_active_trip.id,
         'city', v_active_trip.city,
+        'timezone', v_active_trip.timezone,
         'is_open', v_active_trip.is_open,
         'close_date', v_active_trip.close_date
       )

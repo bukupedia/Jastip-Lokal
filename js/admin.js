@@ -122,7 +122,11 @@ const AdminApi = (() => {
    * the panel may offer — an un-migrated database must show a note instead of
    * letting the operator pick a status its CHECK constraint would reject.
    */
-  let features = { tracking: false, templates: false, taxonomy: false, banks: false };
+  let features = { tracking: false, templates: false, taxonomy: false, banks: false, tripTimezone: false, orderTimezone: false };
+  // The trips/orders timezone columns arrive together in 0.37.0, but each read
+  // can fail independently; a positive row from either read wins over a transient
+  // probe failure.
+  let tripTimezoneSupported = null;
   // 0.23.x order edits are functions, not columns, so they are probed by calling
   // each RPC with a sentinel id: PGRST202/42883 means "not migrated", any other
   // answer means the function exists (P0002 for the sentinel).
@@ -133,6 +137,8 @@ const AdminApi = (() => {
   const supportsTemplates = () => features.templates;
   const supportsTaxonomy = () => features.taxonomy;
   const supportsBanks = () => features.banks;
+  const supportsTripTimezone = () => (tripTimezoneSupported === null ? features.tripTimezone : tripTimezoneSupported);
+  const supportsOrderTimezone = () => (orderTimezoneColumns === null ? features.orderTimezone : orderTimezoneColumns);
   const supportsOrderDetails = () => orderEditFeatures.details;
   const supportsOrderScheme = () => orderEditFeatures.scheme;
   const supportsOrderItems = () => orderEditFeatures.items;
@@ -160,11 +166,13 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, details, scheme, items, fees, receipts, purchaseReceipts, settlement] = await Promise.all([
+    const [tracking, templates, taxonomy, banks, tripTimezone, orderTimezone, details, scheme, items, fees, receipts, purchaseReceipts, settlement] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
       has('bank_accounts', 'id'),
+      has('trips', 'timezone'),
+      has('orders', 'trip_timezone'),
       hasRpc('admin_update_order_details', { p_order_id: sentinel, p_patch: {} }),
       hasRpc('admin_set_order_scheme', { p_order_id: sentinel, p_scheme: 'DP' }),
       hasRpc('admin_update_order_items', { p_order_id: sentinel, p_items: [{ product_id: sentinel, quantity: 1 }] }),
@@ -188,7 +196,7 @@ const AdminApi = (() => {
       }),
       hasRpc('admin_settle_order', { p_order_id: sentinel }),
     ]);
-    features = { tracking, templates, taxonomy, banks };
+    features = { tracking, templates, taxonomy, banks, tripTimezone, orderTimezone };
     orderEditFeatures = { details, scheme, items, fees, receipts, purchaseReceipts, settlement };
     return { ...features, orderEdits: orderEditFeatures };
   };
@@ -288,7 +296,24 @@ const AdminApi = (() => {
   };
 
   /** Columns of the trip entity itself (0.11.0), not the trip_settings mirror. */
-  const TRIP_LIST_COLUMNS = 'id, city, close_date, arrival_estimate, is_open, is_active, created_at, archived_at';
+  const TRIP_LIST_COLUMNS_BASE = 'id, city, close_date, arrival_estimate, is_open, is_active, created_at, archived_at';
+  /** 0.37.0 per-trip display zone; the Trips list and pickers format from it. */
+  const TRIP_LIST_COLUMNS = `${TRIP_LIST_COLUMNS_BASE}, timezone`;
+
+  /**
+   * Reads trip rows with the 0.37.0 timezone column, retrying without it on a
+   * pre-0.37 database so the Trips list still loads (just without a zone).
+   */
+  const readTripRows = async (build) => {
+    let result = await build(TRIP_LIST_COLUMNS);
+    if (result.error && isMissingSchema(result.error)) {
+      tripTimezoneSupported = false;
+      result = await build(TRIP_LIST_COLUMNS_BASE);
+    } else if (!result.error) {
+      tripTimezoneSupported = true;
+    }
+    return result;
+  };
 
   /** One Trips-list page; the pickers use the same call with a bigger limit. */
   const TRIP_PAGE_SIZE = 10;
@@ -318,6 +343,9 @@ const AdminApi = (() => {
       if (!error) {
         tripScaling = true;
         const rows = Array.isArray(data?.rows) ? data.rows : [];
+        if (rows.length) {
+          tripTimezoneSupported = rows.every((row) => row && 'timezone' in row);
+        }
         return { rows, total: Number(data?.total) || rows.length, scaling: true };
       }
       if (!isMissingSchema(error)) throw error;
@@ -326,10 +354,10 @@ const AdminApi = (() => {
 
     // Pre-0.22 has no server-side paging/search: keep the old unbounded read so
     // the order filter still reaches an old trip. The Trips list says so.
-    const { data, error } = await client
+    const { data, error } = await readTripRows((columns) => client
       .from('trips')
-      .select(TRIP_LIST_COLUMNS)
-      .order('created_at', { ascending: false });
+      .select(columns)
+      .order('created_at', { ascending: false }));
     if (error) throw error;
     const rows = Array.isArray(data) ? data : [];
     return { rows, total: rows.length, scaling: false };
@@ -343,7 +371,7 @@ const AdminApi = (() => {
       chunks.push(unique.slice(index, index + 100));
     }
     const results = await Promise.all(chunks.map((chunk) =>
-      getClient().from('trips').select(TRIP_LIST_COLUMNS).in('id', chunk)
+      readTripRows((columns) => getClient().from('trips').select(columns).in('id', chunk))
     ));
     const rows = [];
     for (const { data, error } of results) {
@@ -364,12 +392,12 @@ const AdminApi = (() => {
       if (!isMissingSchema(error)) throw error;
       tripScaling = false;
     }
-    const { data, error } = await client
+    const { data, error } = await readTripRows((columns) => client
       .from('trips')
       .update({ archived_at: archived ? new Date().toISOString() : null })
       .eq('id', tripId)
-      .select(TRIP_LIST_COLUMNS)
-      .single();
+      .select(columns)
+      .single());
     if (error) throw error;
     return data;
   };
@@ -393,10 +421,11 @@ const AdminApi = (() => {
       arrival_estimate: patch.arrival_estimate ?? null,
       is_open: Boolean(patch.is_open),
     };
+    if (supportsTripTimezone() && patch.timezone) tripFields.timezone = patch.timezone;
 
-    const { default_payment_scheme: scheme, ...legacyPatch } = patch;
+    const { default_payment_scheme: scheme, timezone, ...legacyPatch } = patch;
 
-    const { error } = await getClient().rpc('admin_save_trip', {
+    const { data, error } = await getClient().rpc('admin_save_trip', {
       p_patch: {
         ...tripFields,
         pending_dp_expiry_minutes: patch.pending_dp_expiry_minutes,
@@ -426,8 +455,13 @@ const AdminApi = (() => {
       if (settingsError) throw settingsError;
     }
 
-    // Read it back so the form and the banner agree.
-    return fetchTrip();
+    // Read it back so the form and the banner agree. The RPC response carries
+    // the trip row (including its 0.37.0 zone); the settings read does not.
+    const settings = await fetchTrip();
+    const tripZone = (data && typeof data === 'object' ? data.timezone : null)
+      || timezone
+      || settings?.admin_timezone;
+    return settings ? { ...settings, timezone: tripZone } : settings;
   };
 
   /**
@@ -441,7 +475,11 @@ const AdminApi = (() => {
   const saveSettings = async (patch) => {
     const values = { admin_whatsapp: patch.admin_whatsapp ?? null };
     if (termsSupported) values.terms_text = patch.terms_text ?? null;
-    if (timezoneSupported) values.admin_timezone = normalizeTimezone(patch.admin_timezone);
+    // On 0.37.0 the active trip is the authority. Writing the hidden Setting
+    // field could copy a stale zone back through the compatibility trigger.
+    if (timezoneSupported && !supportsTripTimezone()) {
+      values.admin_timezone = normalizeTimezone(patch.admin_timezone);
+    }
 
     const { error } = await getClient()
       .from('trip_settings')
@@ -495,7 +533,7 @@ const AdminApi = (() => {
    * argument against the old 3-arg signature answers PGRST202 and would break
    * starting a trip entirely.
    * @param {{ city: string, close_date?: string|null, arrival_estimate?: string|null,
-   *           product_mode?: 'FRESH'|'KEEP' }} trip
+   *           product_mode?: 'FRESH'|'KEEP', timezone?: string }} trip
    */
   const startTrip = async (trip) => {
     const params = {
@@ -505,6 +543,11 @@ const AdminApi = (() => {
     };
     if (supportsProductCatalog()) {
       params.p_product_mode = trip.product_mode === 'KEEP' ? 'KEEP' : 'FRESH';
+    }
+    // The 5th argument only exists from 0.37.0. Sending it earlier answers
+    // PGRST202 and would stop every new trip, so it is gated on the column probe.
+    if (supportsTripTimezone() && trip.timezone) {
+      params.p_timezone = trip.timezone;
     }
     const { data, error } = await getClient().rpc('admin_start_trip', params);
     if (error) throw error;
@@ -729,6 +772,8 @@ const AdminApi = (() => {
 
   /** 0.11.0 attribution, asked for separately so a database without it still lists orders. */
   const ORDER_SELECT_TRIP = ', trip_id, trip_city';
+  /** 0.37.0 per-order display zone, separate from attribution so 0.36 keeps trip labels. */
+  const ORDER_SELECT_TRIP_TIMEZONE = ', trip_timezone';
   /** 0.15.0 tracking, asked for separately for the same reason. */
   const ORDER_SELECT_TRACKING = ', tracking_number, tracking_url';
   /** 0.24.0 additional fees, embedded as rows so the invoice can itemise them. */
@@ -741,6 +786,7 @@ const AdminApi = (() => {
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
   let trackingColumns = null;
+  let orderTimezoneColumns = null;
   let feesColumns = null;
   let feeReceiptColumns = null;
   let settlementColumns = null;
@@ -802,11 +848,12 @@ const AdminApi = (() => {
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {
+    const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {
       const feeSelect = !withFees ? '' : withReceipts ? ORDER_SELECT_FEES : ORDER_SELECT_FEES_BASE;
       const columns = ORDER_SELECT_BASE
         + (withTracking ? ORDER_SELECT_TRACKING : '')
         + (withTrip ? ORDER_SELECT_TRIP : '')
+        + (withOrderTimezone ? ORDER_SELECT_TRIP_TIMEZONE : '')
         + (withSettlement ? ORDER_SELECT_SETTLEMENT : '')
         + feeSelect;
       let request = client.from('orders').select(columns, { count: 'exact' });
@@ -842,10 +889,10 @@ const AdminApi = (() => {
     // shape first, then drop whichever pair the database rejects, so an older
     // project still lists orders instead of blanking the tab.
     const attempts = [];
-    const addAttempt = (withTrip, withTracking, withFees, withReceipts, withSettlement) => {
-      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}${withSettlement ? 1 : 0}`;
+    const addAttempt = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {
+      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}${withSettlement ? 1 : 0}${withOrderTimezone ? 1 : 0}`;
       if (!attempts.some((attempt) => attempt.key === key)) {
-        attempts.push({ key, withTrip, withTracking, withFees, withReceipts, withSettlement });
+        attempts.push({ key, withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone });
       }
     };
     const canFees = feesColumns !== false;
@@ -857,12 +904,15 @@ const AdminApi = (() => {
         : [[true, false]];
     const tripOptions = tripAttribution === false ? [false] : [true, false];
     const trackingOptions = trackingColumns === false ? [false] : [true, false];
+    const timezoneOptions = orderTimezoneColumns === false ? [false] : [true, false];
     const settlementOptions = settlementColumns === false ? [false] : [true, false];
     tripOptions.forEach((withTrip) => {
       trackingOptions.forEach((withTracking) => {
         feeOptions.forEach(([withFees, withReceipts]) => {
           settlementOptions.forEach((withSettlement) => {
-            addAttempt(withTrip, withTracking, withFees, withReceipts, withSettlement);
+            timezoneOptions.forEach((withOrderTimezone) => {
+              addAttempt(withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone);
+            });
           });
         });
       });
@@ -871,7 +921,8 @@ const AdminApi = (() => {
     const [firstPage, pendingResult] = await Promise.all([
       buildPage(
         attempts[0].withTrip, attempts[0].withTracking,
-        attempts[0].withFees, attempts[0].withReceipts, attempts[0].withSettlement
+        attempts[0].withFees, attempts[0].withReceipts,
+        attempts[0].withSettlement, attempts[0].withOrderTimezone
       ),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
@@ -884,13 +935,15 @@ const AdminApi = (() => {
       chosen = attempts[index];
       pageResult = await buildPage(
         chosen.withTrip, chosen.withTracking,
-        chosen.withFees, chosen.withReceipts, chosen.withSettlement
+        chosen.withFees, chosen.withReceipts,
+        chosen.withSettlement, chosen.withOrderTimezone
       );
     }
 
     if (!pageResult.error) {
       tripAttribution = chosen.withTrip;
       trackingColumns = chosen.withTracking;
+      orderTimezoneColumns = chosen.withOrderTimezone;
       feesColumns = chosen.withFees;
       feeReceiptColumns = chosen.withReceipts;
       settlementColumns = chosen.withSettlement;
@@ -1303,6 +1356,7 @@ const AdminApi = (() => {
     setTripArchived, supportsTripScaling, tripScalingKnown, tripScalingMissing, startTrip, isMissingSchema,
     TRIP_PAGE_SIZE, TRIP_OPTION_LIMIT,
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier, supportsBranding,
+    supportsTripTimezone, supportsOrderTimezone,
     probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
     fetchDashboard,
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
@@ -1460,6 +1514,7 @@ const AdminUI = (() => {
       'tpl-dashboard-note', 'tpl-dash-status-row', 'tpl-dash-aging-row',
       'tpl-dash-stock-row', 'tpl-dash-event-row',
       'panel-trip', 'trip-form', 'trip-state-pill', 'trip-city', 'trip-expiry', 'trip-close', 'trip-close-hint',
+      'trip-timezone', 'trip-timezone-note',
       'trip-arrival', 'trip-open', 'trip-submit', 'trip-submit-spinner',
       'trip-submit-label', 'trip-saved-at',
       'panel-produk', 'product-form', 'product-form-title', 'product-cancel', 'product-id',
@@ -1482,13 +1537,14 @@ const AdminUI = (() => {
       'orders-prev', 'orders-next', 'orders-page-info',
       'orders-body', 'orders-empty', 'toast-region',
       'trip-default-scheme', 'trip-scheme-note',
-      'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-arrival',
+      'trip-start-form', 'trip-start-city', 'trip-start-close', 'trip-start-timezone',
+      'trip-start-timezone-note', 'trip-start-arrival',
       'trip-start-submit', 'trip-start-spinner', 'trip-start-label',
       'trip-start-products-fresh', 'trip-start-products-keep',
       'trip-start-archive-count', 'trip-start-products-note',
       'trips-search', 'trips-show-archived', 'trips-note', 'trips-body', 'trips-empty',
       'trips-page-info', 'trips-prev', 'trips-next',
-      'tpl-trip-start-products-note', 'tpl-trips-note', 'tpl-products-catalog-note', 'tpl-orders-trip-note',
+      'tpl-trip-start-products-note', 'tpl-trip-timezone-note', 'tpl-trips-note', 'tpl-products-catalog-note', 'tpl-orders-trip-note',
       'tpl-trip-scheme-note', 'tpl-setting-timezone-note', 'tpl-setting-terms-note',
       'panel-pesan', 'templates-list', 'templates-tokens',
       'templates-save', 'templates-save-label', 'templates-note', 'templates-error',
@@ -1607,7 +1663,10 @@ const AdminUI = (() => {
   };
 
   /* ----------------------------------------------------------------- trip */
-  const toLocalInput = (value) => toZonedDateTimeInput(value, getDisplayTimezone());
+  const toLocalInput = (value, timeZone = getDisplayTimezone()) => toZonedDateTimeInput(value, timeZone);
+
+  /** The active trip's zone; the Setting mirror is the pre-0.37 fallback. */
+  const tripTimezoneOf = (trip) => normalizeTimezone(trip?.timezone || trip?.admin_timezone || getDisplayTimezone());
 
   const TRIP_STATE_STYLES = {
     open: 'bg-emerald-50 text-emerald-700',
@@ -1631,7 +1690,7 @@ const AdminUI = (() => {
     els.tripStatePill.className = `badge ${TRIP_STATE_STYLES[state]}`;
     els.tripStatePill.title =
       state === 'schedule'
-        ? `Jadwal tutup ${formatDateTimeId(trip?.close_date)} sudah lewat, pemesanan ditutup otomatis.`
+        ? `Jadwal tutup ${formatDateTimeId(trip?.close_date, { timeZone: tripTimezoneOf(trip) })} sudah lewat, pemesanan ditutup otomatis.`
         : state === 'switch'
           ? 'Sakelar "PO dibuka" sedang dimatikan.'
           : '';
@@ -1640,16 +1699,19 @@ const AdminUI = (() => {
   /** Warns while the date typed into the form is already in the past. */
   const syncCloseHint = () => {
     if (!els.tripCloseHint) return;
-    const iso = fromZonedDateTimeInput(els.tripClose?.value, getDisplayTimezone());
+    const zone = els.tripTimezone?.value || getDisplayTimezone();
+    const iso = fromZonedDateTimeInput(els.tripClose?.value, zone);
     const closesAt = iso ? new Date(iso).getTime() : NaN;
     els.tripCloseHint.classList.toggle('hidden', !(Number.isFinite(closesAt) && closesAt <= Date.now()));
   };
 
   const fillTripForm = (trip) => {
     if (!trip) return;
+    const zone = tripTimezoneOf(trip);
     els.tripCity.value = String(trip.destination_city ?? '');
     els.tripExpiry.value = String(clampInt(trip.pending_dp_expiry_minutes ?? 60, 0, 20160));
-    els.tripClose.value = toLocalInput(trip.close_date);
+    renderTripTimezoneOptions(zone);
+    els.tripClose.value = toLocalInput(trip.close_date, zone);
     els.tripArrival.value = String(trip.arrival_estimate ?? '');
     if (els.tripDefaultScheme) {
       els.tripDefaultScheme.value = normalizePaymentScheme(trip.default_payment_scheme);
@@ -2262,7 +2324,7 @@ const AdminUI = (() => {
     row.dataset.id = String(order.id);
 
     row.querySelector('[data-code]').textContent = String(order.order_code ?? '—');
-    row.querySelector('[data-date]').textContent = formatDateTimeId(order.created_at);
+    row.querySelector('[data-date]').textContent = formatDateTimeId(order.created_at, { timeZone: order.trip_timezone });
     row.querySelector('[data-courier]').textContent = `Kurir: ${String(order.courier ?? '—')}`;
 
     // Which trip this order was placed under. Falls back to the snapshot when
@@ -2967,7 +3029,7 @@ const AdminUI = (() => {
     const lowCount = Number(stock.low_stock_count) || 0;
     putText(els.dashKpiStock, outCount + lowCount);
     putText(els.dashKpiStockHint, `${outCount} habis · ${lowCount} menipis`);
-    putText(els.dashUpdated, data.generated_at ? `Diperbarui ${formatDateTimeId(data.generated_at)}` : '');
+    putText(els.dashUpdated, data.generated_at ? `Diperbarui ${formatDateTimeId(data.generated_at, { timeZone: data.timezone })}` : '');
 
     if (els.dashStatusList) {
       els.dashStatusList.replaceChildren();
@@ -3000,7 +3062,7 @@ const AdminUI = (() => {
         putText(node.querySelector('.dash-aging-age'), formatDurationId(row.age_minutes));
         putText(
           node.querySelector('.dash-aging-detail'),
-          `Nilai ${formatRupiah(row.dp_amount ?? 0)} · dibuat ${formatDateTimeId(row.created_at, { withTime: false })}`,
+          `Nilai ${formatRupiah(row.dp_amount ?? 0)} · dibuat ${formatDateTimeId(row.created_at, { withTime: false, timeZone: row.trip_timezone || data.timezone })}`,
         );
         els.dashAgingList.append(node);
       });
@@ -3040,7 +3102,7 @@ const AdminUI = (() => {
           : 'Baru';
         const to = ORDER_STATUS_LABELS[event.to_status] ?? event.to_status;
         putText(node.querySelector('.dash-event-change'), `${from} → ${to} · ${event.actor ? 'Admin' : 'Sistem'}`);
-        putText(node.querySelector('.dash-event-time'), formatDateTimeId(event.created_at));
+        putText(node.querySelector('.dash-event-time'), formatDateTimeId(event.created_at, { timeZone: event.trip_timezone || data.timezone }));
         els.dashEventsList.append(node);
       });
     }
@@ -3350,11 +3412,10 @@ const AdminUI = (() => {
 
   /* -------------------------------------------------------------- timezone */
   /**
-   * Rebuilds the timezone menu and keeps a stored zone outside it selectable,
+   * Rebuilds one timezone menu and keeps a stored zone outside it selectable,
    * so an older IANA value is never silently rewritten by a save.
    */
-  const renderTimezoneOptions = (selectedZone = CONFIG.TIMEZONE) => {
-    const select = els.settingTimezone;
+  const fillTimezoneSelect = (select, selectedZone) => {
     if (!select) return;
     const zone = normalizeTimezone(selectedZone);
     const exact = TIMEZONE_OPTIONS.some((option) => option.value === zone);
@@ -3372,9 +3433,34 @@ const AdminUI = (() => {
     select.value = zone;
   };
 
+  const renderTimezoneOptions = (selectedZone = CONFIG.TIMEZONE) => {
+    fillTimezoneSelect(els.settingTimezone, selectedZone);
+  };
+
+  const renderTripTimezoneOptions = (selectedZone = getDisplayTimezone()) => {
+    fillTimezoneSelect(els.tripTimezone, selectedZone);
+  };
+
+  const renderStartTripTimezoneOptions = (selectedZone = getDisplayTimezone()) => {
+    fillTimezoneSelect(els.tripStartTimezone, selectedZone);
+  };
+
+  /** The Setting field is the pre-0.37 fallback, not a second source of truth. */
+  const setTimezoneMode = (perTrip) => {
+    els.settingTimezoneField?.classList.toggle('hidden', Boolean(perTrip));
+  };
+
   const setTimezoneAvailable = (available) => {
     if (els.settingTimezone) els.settingTimezone.disabled = !available;
     setMigrationNote(els.settingTimezoneNote, els.tplSettingTimezoneNote, !available);
+  };
+
+  const setTripTimezoneAvailable = (available) => {
+    const enabled = Boolean(available);
+    if (els.tripTimezone) els.tripTimezone.disabled = !enabled;
+    if (els.tripStartTimezone) els.tripStartTimezone.disabled = !enabled;
+    setMigrationNote(els.tripTimezoneNote, els.tplTripTimezoneNote, !enabled);
+    setMigrationNote(els.tripStartTimezoneNote, els.tplTripTimezoneNote, !enabled);
   };
 
   /* ----------------------------------------------------------- bank accounts */
@@ -4405,7 +4491,7 @@ const AdminUI = (() => {
     const meta = invoiceEl('div', 'text-right text-[11px] text-slate-500');
     meta.append(
       invoiceEl('p', 'font-mono text-xs font-bold text-slate-800', summary.code || '—'),
-      invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt) : ''),
+      invoiceEl('p', '', summary.createdAt ? formatDateTimeId(summary.createdAt, { timeZone: summary.timeZone }) : ''),
       invoiceEl('p', '', summary.tripCity ? `Trip ${summary.tripCity}` : '')
     );
     // The workflow status stays off the bill; a voided order still has to say so.
@@ -4469,7 +4555,7 @@ const AdminUI = (() => {
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Skema: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
     if (summary.settled && summary.settledAt) {
-      totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
+      totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt, { timeZone: summary.timeZone })));
     }
     if (summary.showRemaining) totals.append(invoiceRow('Sisa', formatRupiah(summary.remaining)));
     sheet.append(totals);
@@ -4809,7 +4895,11 @@ const AdminUI = (() => {
     setTemplatesAvailable,
     showTemplatesError,
     renderTimezoneOptions,
+    renderTripTimezoneOptions,
+    renderStartTripTimezoneOptions,
     setTimezoneAvailable,
+    setTripTimezoneAvailable,
+    setTimezoneMode,
     showBankError,
     setBankBusy,
     renderBankForm,
@@ -5123,12 +5213,9 @@ const AdminApp = (() => {
     if (!session || AdminStore.get().session !== session) return;
     const features = probe.status === 'fulfilled'
       ? probe.value
-      : { tracking: false, templates: false, taxonomy: false, banks: false };
+      : { tracking: false, templates: false, taxonomy: false, banks: false, tripTimezone: false, orderTimezone: false };
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
-    // Dates are formatted after this, so switch the shared formatter before the
-    // store notification paints the first order row.
-    setDisplayTimezone(trip?.admin_timezone);
     const orders =
       ordersResult.status === 'fulfilled'
         ? ordersResult.value
@@ -5145,6 +5232,12 @@ const AdminApp = (() => {
     const tripOptions = tripOptionsResult.status === 'fulfilled'
       ? tripOptionsResult.value
       : { rows: [], total: 0, scaling: false };
+    const activeTrip = [...trips.rows, ...tripOptions.rows].find((item) => item?.is_active) ?? null;
+    // The active trip is the display authority from 0.37.0. Fall back to the
+    // setting mirror when the trips reads failed or the project is older.
+    const tripZone = activeTrip?.timezone || trip?.admin_timezone;
+    const tripForForm = trip ? { ...trip, timezone: tripZone } : null;
+    setDisplayTimezone(tripZone);
     // The orders select is the authority: a failed trips read must not claim
     // 0.11.0 is missing when the columns answered.
     const attribution = orders.attribution !== false;
@@ -5188,7 +5281,7 @@ const AdminApp = (() => {
       : {};
 
     AdminStore.set({
-      trip,
+      trip: tripForForm,
       settingsLoaded: tripResult.status === 'fulfilled',
       trips: attribution ? trips.rows : [],
       tripsTotal: attribution ? trips.total : 0,
@@ -5213,14 +5306,17 @@ const AdminApp = (() => {
       loadDashboard();
     }
 
-    if (trip) {
-      AdminUI.fillTripForm(trip);
-      AdminUI.fillSettingsForm(trip);
+    if (tripForForm) {
+      AdminUI.fillTripForm(tripForForm);
+      AdminUI.fillSettingsForm(tripForForm);
     }
-    AdminUI.fillBrandingForm(trip);
+    AdminUI.renderStartTripTimezoneOptions(tripForForm?.timezone || getDisplayTimezone());
+    AdminUI.fillBrandingForm(tripForForm);
     AdminUI.setTaglineAvailable(AdminApi.supportsTagline());
     AdminUI.setTermsAvailable(AdminApi.supportsTerms());
     AdminUI.setTimezoneAvailable(AdminApi.supportsTimezone());
+    AdminUI.setTripTimezoneAvailable(AdminApi.supportsTripTimezone());
+    AdminUI.setTimezoneMode(AdminApi.supportsTripTimezone());
     AdminUI.setSchemeAvailable(AdminApi.supportsScheme());
     AdminUI.setCourierDefaultAvailable(AdminApi.supportsDefaultCourier());
     AdminUI.renderCourierDefaultOptions();
@@ -5849,12 +5945,15 @@ const AdminApp = (() => {
     AdminUI.renderOrderQuery(AdminStore.get().ordersQuery);
     AdminUI.renderTokens();
     AdminUI.renderTimezoneOptions();
+    AdminUI.renderTripTimezoneOptions();
+    AdminUI.renderStartTripTimezoneOptions();
     AdminUI.selectTab('trip');
     bindEvents();
     AdminStore.subscribe(render);
 
     // The schedule closes the PO on its own, so a panel left open has to follow.
     els.tripClose?.addEventListener('input', AdminUI.syncCloseHint);
+    els.tripTimezone?.addEventListener('change', AdminUI.syncCloseHint);
     window.setInterval(() => AdminUI.renderTripState(AdminStore.get().trip), 15_000);
 
     if (!isConfigReady()) {
@@ -5914,6 +6013,7 @@ const AdminApp = (() => {
     const closeRaw = String(els.tripClose.value ?? '').trim();
     const arrival = String(els.tripArrival.value ?? '').trim();
     const scheme = normalizePaymentScheme(els.tripDefaultScheme?.value);
+    const timezone = String(els.tripTimezone?.value ?? '').trim() || getDisplayTimezone();
 
     if (city.length < 1 || city.length > 80) {
       return { ok: false, message: 'Lokasi wajib diisi, maksimal 80 karakter.', focus: els.tripCity };
@@ -5922,9 +6022,12 @@ const AdminApp = (() => {
     if (!expiryRaw || !Number.isInteger(expiry) || expiry < 0 || expiry > 20160) {
       return { ok: false, message: 'Batas bayar DP harus angka bulat 0–20160 menit.', focus: els.tripExpiry };
     }
-    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, getDisplayTimezone()) : null;
+    if (AdminApi.supportsTripTimezone() && !isValidTimezone(timezone)) {
+      return { ok: false, message: 'Zona waktu trip tidak dikenal. Pilih zona dari daftar.', focus: els.tripTimezone };
+    }
+    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, timezone) : null;
     if (closeRaw && !closeIso) {
-      return { ok: false, message: 'Tanggal tutup PO tidak valid di zona waktu admin.', focus: els.tripClose };
+      return { ok: false, message: 'Tanggal tutup PO tidak valid di zona waktu trip.', focus: els.tripClose };
     }
     if (arrival.length > 120) {
       return { ok: false, message: 'Estimasi tiba maksimal 120 karakter.', focus: els.tripArrival };
@@ -5938,6 +6041,7 @@ const AdminApp = (() => {
         close_date: closeIso,
         arrival_estimate: arrival || null,
         default_payment_scheme: scheme,
+        timezone,
         is_open: Boolean(els.tripOpen.checked),
       },
     };
@@ -5963,9 +6067,10 @@ const AdminApp = (() => {
 
     try {
       const saved = await AdminApi.saveTrip(values.patch);
-      setDisplayTimezone(saved?.admin_timezone);
+      setDisplayTimezone(saved?.timezone || saved?.admin_timezone);
       AdminStore.set({ trip: saved });
       AdminUI.fillTripForm(saved);
+      AdminUI.renderStartTripTimezoneOptions(saved?.timezone || saved?.admin_timezone);
       AdminUI.setTripSavedAt(new Date());
       AdminUI.showToast('Pengaturan trip disimpan.', 'success');
       // The city or the close date may have changed the filter's labels.
@@ -6028,12 +6133,16 @@ const AdminApp = (() => {
 
     try {
       const saved = await AdminApi.saveSettings(values.patch);
-      setDisplayTimezone(saved?.admin_timezone);
-      AdminStore.set({ trip: saved });
+      const currentZone = AdminStore.get().trip?.timezone;
+      const next = saved
+        ? { ...saved, timezone: AdminApi.supportsTripTimezone() ? (currentZone || saved.admin_timezone) : saved.admin_timezone }
+        : saved;
+      setDisplayTimezone(next?.timezone || next?.admin_timezone);
+      AdminStore.set({ trip: next });
       // The trip form's datetime-local value is interpreted in the display
       // timezone, so it has to be repainted when that zone changes.
-      AdminUI.fillTripForm(saved);
-      AdminUI.fillSettingsForm(saved);
+      AdminUI.fillTripForm(next);
+      AdminUI.fillSettingsForm(next);
       // Trip labels in the Pesanan filter carry formatted dates too.
       const selected = AdminStore.get().ordersQuery.trip;
       const options = AdminStore.get().tripOptions;
@@ -6233,6 +6342,7 @@ const AdminApp = (() => {
     const city = String(els.tripStartCity?.value ?? '').trim();
     const closeRaw = String(els.tripStartClose?.value ?? '').trim();
     const eta = String(els.tripStartArrival?.value ?? '').trim();
+    const timezone = String(els.tripStartTimezone?.value ?? '').trim() || getDisplayTimezone();
     const mode = document.querySelector('input[name="trip-start-products"]:checked')?.value === 'KEEP'
       ? 'KEEP'
       : 'FRESH';
@@ -6242,9 +6352,14 @@ const AdminApp = (() => {
       els.tripStartCity?.focus();
       return;
     }
-    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, getDisplayTimezone()) : null;
+    if (AdminApi.supportsTripTimezone() && !isValidTimezone(timezone)) {
+      AdminUI.showToast('Zona waktu trip tidak dikenal. Pilih zona dari daftar.', 'error');
+      els.tripStartTimezone?.focus();
+      return;
+    }
+    const closeIso = closeRaw ? fromZonedDateTimeInput(closeRaw, timezone) : null;
     if (closeRaw && !closeIso) {
-      AdminUI.showToast('Tanggal tutup PO tidak valid di zona waktu admin.', 'error');
+      AdminUI.showToast('Tanggal tutup PO tidak valid di zona waktu trip.', 'error');
       els.tripStartClose?.focus();
       return;
     }
@@ -6271,6 +6386,7 @@ const AdminApp = (() => {
         close_date: closeIso,
         arrival_estimate: eta || null,
         product_mode: mode,
+        timezone,
       });
       if (AdminStore.get().session !== session) return;
 
@@ -6288,14 +6404,17 @@ const AdminApp = (() => {
       await refreshProductQuotas();
       const mirror = await AdminApi.fetchTrip().catch(() => null);
       if (AdminStore.get().session !== session) return;
-      setDisplayTimezone(mirror?.admin_timezone);
+      const tripZone = started?.timezone || timezone || mirror?.admin_timezone;
+      const nextTrip = mirror ? { ...mirror, timezone: tripZone } : null;
+      setDisplayTimezone(tripZone);
       AdminStore.set({
-        trip: mirror,
-        settingsLoaded: Boolean(mirror),
+        trip: nextTrip,
+        settingsLoaded: Boolean(nextTrip),
         ordersQuery: { ...AdminStore.get().ordersQuery, trip: 'ALL', page: 1 },
       });
-      if (mirror) AdminUI.fillTripForm(mirror);
+      if (nextTrip) AdminUI.fillTripForm(nextTrip);
       els.tripStartForm?.reset();
+      AdminUI.renderStartTripTimezoneOptions(tripZone);
       // form.reset() restores the markup default (FRESH); re-apply the
       // capability so an older database lands back on KEEP.
       AdminUI.setProductCatalogAvailable(AdminApi.supportsProductCatalog(), AdminApi.productCatalogMissing());

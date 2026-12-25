@@ -142,28 +142,28 @@ insert into public.bank_accounts (id, bank_name, account_holder_name, account_nu
 
 -- ----------------------------------------------------------------------------
 -- 4. Trips: one active, one upcoming, one closed, two archived.
---    The schema stores one display timezone (trip_settings.admin_timezone) for
---    the active trip; the other trips' zones are shown in arrival_estimate and
---    in their close_date offsets.
+--    Each trip carries its own display zone; trip_settings.admin_timezone is the
+--    active Bali trip's mirror (WITA).
 -- ----------------------------------------------------------------------------
-insert into public.trips (id, city, close_date, arrival_estimate, is_open, is_active, created_at, archived_at) values
-  ('a1000000-0000-4000-8000-000000000001', 'Bali',
+insert into public.trips (id, city, timezone, close_date, arrival_estimate, is_open, is_active, created_at, archived_at) values
+  ('a1000000-0000-4000-8000-000000000001', 'Bali', 'Asia/Makassar',
    now() + interval '14 days', 'Estimasi tiba: 3 hari setelah PO ditutup (WITA)',
    true, true, now() - interval '2 days', null),
-  ('a1000000-0000-4000-8000-000000000002', 'Tokyo',
+  ('a1000000-0000-4000-8000-000000000002', 'Tokyo', 'Asia/Tokyo',
    now() + interval '45 days', 'Estimasi tiba: 7 hari setelah PO ditutup (JST)',
    false, false, now() - interval '1 day', null),
-  ('a1000000-0000-4000-8000-000000000003', 'Kupang',
+  ('a1000000-0000-4000-8000-000000000003', 'Kupang', 'Asia/Jayapura',
    now() - interval '20 days', 'Estimasi tiba: 4 hari setelah PO ditutup (WIT)',
    false, false, now() - interval '40 days', null),
-  ('a1000000-0000-4000-8000-000000000004', 'Bandung',
+  ('a1000000-0000-4000-8000-000000000004', 'Bandung', 'Asia/Jakarta',
    now() - interval '70 days', 'Estimasi tiba: 2 hari setelah PO ditutup (WIB)',
    false, false, now() - interval '90 days', now() - interval '60 days'),
-  ('a1000000-0000-4000-8000-000000000005', 'Surabaya',
+  ('a1000000-0000-4000-8000-000000000005', 'Surabaya', 'Asia/Jakarta',
    now() - interval '130 days', 'Estimasi tiba: 2 hari setelah PO ditutup (WIB)',
    false, false, now() - interval '150 days', now() - interval '120 days')
 on conflict (id) do update set
   city             = excluded.city,
+  timezone         = excluded.timezone,
   close_date       = excluded.close_date,
   arrival_estimate = excluded.arrival_estimate,
   is_open          = excluded.is_open,
@@ -488,7 +488,7 @@ insert into public.orders (
   id, order_code, customer_name, customer_wa, shipping_address, courier,
   total_amount, dp_amount, remaining_amount, payment_scheme, status,
   tracking_number, tracking_url, terms_accepted_at, terms_version,
-  settled_at, settled_by, trip_id, trip_city, created_at, updated_at
+  settled_at, settled_by, trip_id, trip_city, trip_timezone, created_at, updated_at
 )
 select
   o.id, o.order_code, o.customer_name, o.customer_wa, o.shipping_address, o.courier,
@@ -502,6 +502,7 @@ select
   case when o.settled then o.created_at + interval '2 days' end,
   case when o.settled then (select id from _seed_admin) end,
   o.trip_id, o.trip_city,
+  (select tr.timezone from public.trips tr where tr.id = o.trip_id),
   o.created_at,
   case
     when o.status = 'CANCELLED'
