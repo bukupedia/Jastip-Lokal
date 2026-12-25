@@ -3696,7 +3696,7 @@ const AdminUI = (() => {
     const editable = els.orderScheme && !els.orderScheme.dataset.locked;
     if (els.orderSchemeSave) els.orderSchemeSave.disabled = busy || !editable;
     if (els.orderScheme) els.orderScheme.disabled = busy || !editable;
-    if (els.orderSchemeSave) els.orderSchemeSave.textContent = busy ? 'Menyimpan…' : 'Simpan metode';
+    if (els.orderSchemeSave) els.orderSchemeSave.textContent = busy ? 'Menyimpan…' : 'Simpan skema';
   };
 
   /** DP/FULL is only editable while PENDING_DP; after that the deposit is history. */
@@ -3723,8 +3723,8 @@ const AdminUI = (() => {
       els.orderSchemeNote.textContent = !supported
         ? 'Fitur ini belum ada di database. Jalankan supabase/migrations/0.23.2-order-scheme-edit.sql.'
         : editable
-          ? 'DP 50% atau lunas 100%. Mengubah metode menghitung ulang tagihan dan sisa.'
-          : 'Metode pembayaran terkunci setelah pembayaran pertama.';
+          ? 'DP 50% atau lunas 100%. Mengubah skema menghitung ulang tagihan dan sisa.'
+          : 'Skema pembayaran terkunci setelah pembayaran pertama.';
     }
     showOrderSchemeError('');
   };
@@ -4274,7 +4274,7 @@ const AdminUI = (() => {
       totals.append(invoiceRow('Biaya tambahan', formatRupiah(summary.feesTotal)));
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
-    totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    totals.append(invoiceRow(`Skema: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
     if (summary.settled && summary.settledAt) {
       totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
     }
@@ -4834,7 +4834,7 @@ const AdminApp = (() => {
     if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
     if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
     if (error?.hint === 'ORDER_FINAL') return 'Pesanan yang sudah selesai atau dibatalkan tidak bisa diubah.';
-    if (error?.hint === 'SCHEME_LOCKED') return 'Metode pembayaran terkunci setelah pembayaran pertama.';
+    if (error?.hint === 'SCHEME_LOCKED') return 'Skema pembayaran terkunci setelah pembayaran pertama.';
     if (error?.hint === 'TRIP_ARCHIVED') return 'Pesanan dari trip yang sudah diarsipkan tidak bisa diubah.';
     if (error?.hint === 'ORDER_LOCKED') return 'Pesanan yang sudah dikirim tidak bisa diubah produknya.';
     if (error?.hint === 'TOTAL_BELOW_DEPOSIT') return 'Total baru lebih kecil dari DP yang sudah dibayar.';
@@ -7117,7 +7117,7 @@ const AdminApp = (() => {
 
     const scheme = AdminUI.orderSchemeValue();
     if (scheme === order.payment_scheme) {
-      AdminUI.showToast('Metode pembayaran sudah sama.', 'info');
+      AdminUI.showToast('Skema pembayaran sudah sama.', 'info');
       return;
     }
 
@@ -7126,10 +7126,10 @@ const AdminApp = (() => {
     try {
       const result = await AdminApi.setOrderScheme(orderId, scheme);
       if (result?.changed === false) {
-        AdminUI.showToast('Metode pembayaran sudah sama.', 'info');
+        AdminUI.showToast('Skema pembayaran sudah sama.', 'info');
       } else {
         applySchemeLocally(orderId, result);
-        AdminUI.showToast('Metode pembayaran diperbarui.', 'success');
+        AdminUI.showToast('Skema pembayaran diperbarui.', 'success');
       }
       AdminUI.closeOrderEditDialog();
       orderEditRequest.orderId = '';

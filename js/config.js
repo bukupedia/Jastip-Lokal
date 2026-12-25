@@ -1312,7 +1312,7 @@ function invoiceText(summary) {
     out.push(`Biaya tambahan: ${formatRupiah(summary.feesTotal)}`);
   }
   out.push(`Total: ${formatRupiah(summary.total)}`);
-  out.push(`Metode: ${summary.schemeText}`);
+  out.push(`Skema: ${summary.schemeText}`);
   out.push(`${summary.paidLabel}: ${formatRupiah(summary.paid)}`);
   if (summary.settled && summary.settledAt) {
     out.push(`Lunas pada: ${formatDateTimeId(summary.settledAt)}`);

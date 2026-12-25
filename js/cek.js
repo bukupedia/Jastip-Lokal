@@ -391,7 +391,7 @@ const LookupUI = (() => {
       totals.append(invoiceRow('Biaya tambahan', formatRupiah(summary.feesTotal)));
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
-    totals.append(invoiceRow(`Metode: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    totals.append(invoiceRow(`Skema: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
     if (summary.settled && summary.settledAt) {
       totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
     }

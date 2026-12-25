@@ -11,6 +11,15 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Changed
 
+- **The DP/FULL choice is labelled "Skema Pembayaran".** `Metode Pembayaran` is
+  reserved for actual payment channels (bank transfer, QRIS, cards), which do
+  not exist yet. The storefront checkout legend, the banner stat, the admin Trip
+  form's default select, the per-order scheme dialog (title, save button, notes,
+  toasts and `SCHEME_LOCKED` message) and the printed invoices (`Skema: …`) now
+  read **Skema pembayaran** / **Skema pembayaran default** / **Simpan skema**.
+  Frontend copy only: the column is still `default_payment_scheme` and the RPC
+  still takes `payment_scheme`, so no migration.
+
 - **The Pesanan trip filter is a searchable combobox (0.34.0).** The search
   input now lives inside the dropdown panel instead of sitting above the
   `<select>`, Select2-style: clicking **Trip** opens a panel with an

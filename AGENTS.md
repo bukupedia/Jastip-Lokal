@@ -932,6 +932,22 @@ Error mapping (`error.code` / `error.hint`):
 | 23505 | ORDER_CODE_FAILED    | order_code collision             |
 | P0001 | INTERNAL_ERROR       | unexpected (details in PG logs)  |
 
+### UI wording: "Skema Pembayaran", not "Metode Pembayaran"
+
+The `DP 50%` / `Full Payment` choice is a **payment scheme**, so every label
+that names it reads **Skema Pembayaran** (admin default select: **Skema
+pembayaran default**; checkout legend, banner stat, per-order dialog title, the
+invoice `Skema:` row, the save button **Simpan skema**, and the locked/saved
+toasts and notes). Reserve **Metode Pembayaran** for the *how* — bank transfer,
+QRIS, e-wallet, card — which do not exist yet.
+
+This is copy only: `orders.payment_scheme`,
+`trip_settings.default_payment_scheme`, `admin_set_order_scheme()` and the
+`SCHEME_LOCKED` hint are unchanged, so a label rename never needs a migration.
+Wording that is genuinely about paying money — status labels like "Menunggu
+Pembayaran", the `Pengingat pembayaran`/sisa templates, and the invoice
+`Nilai pembayaran`/`Nilai DP` paid label — keeps the word "pembayaran".
+
 ### Jastip terms and consent (0.17.0)
 
 `trip_settings.terms_text` is the buyer-facing rules. It is site copy like the
