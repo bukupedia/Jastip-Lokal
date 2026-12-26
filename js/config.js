@@ -25,7 +25,8 @@
  * normalizeTheme, sanitizeFaClass, normalizeBranding, buildBrandTitle,
  * applyTheme, faviconHref, applyBranding,
  * normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl,
- * safeImageUrl, normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
+ * safeImageUrl, copyTextToClipboard, downloadQrImage, qrDownloadName,
+ * normalizePhoneId, isValidWaNumber, calcDp, clampInt, debounce,
  * sanitizeFilterTerm, pageBounds.
  * ==========================================================================*/
 
@@ -790,6 +791,96 @@ function safeImageUrl(value) {
     /* malformed URL — fall through to the placeholder */
   }
   return '';
+}
+
+/**
+ * Copies text to the clipboard. The async API needs a secure context, so a
+ * plain-http origin or an older Safari falls back to a throwaway textarea.
+ * @param {unknown} text
+ * @returns {Promise<boolean>} true when the browser accepted the copy
+ */
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (!value) return false;
+
+  try {
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (error) {
+    /* permission denied — try the textarea path before giving up */
+  }
+
+  const field = document.createElement('textarea');
+  field.value = value;
+  field.setAttribute('readonly', '');
+  field.style.position = 'fixed';
+  field.style.top = '-1000px';
+  document.body.append(field);
+  field.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch (error) {
+    copied = false;
+  }
+  field.remove();
+  return copied;
+}
+
+/** `qris-bca-1234567890` — no extension: downloadQrImage picks one from the MIME type. */
+function qrDownloadName(label) {
+  const slug = String(label ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return `qris-${slug || 'pembayaran'}`;
+}
+
+const QR_IMAGE_EXTENSIONS = Object.freeze({
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+});
+
+/**
+ * Saves a payment QR image to disk. The `payment-assets` bucket is
+ * cross-origin, where the `download` attribute on a remote URL is ignored, so
+ * the bytes are fetched as a Blob and saved from an object URL. A failed fetch
+ * (offline, blocked CORS, expired object) opens the image in a new tab: the
+ * buyer can still save it, and a screenshot stays possible either way.
+ * @param {unknown} url
+ * @param {unknown} label used for the file name
+ * @returns {Promise<'downloaded'|'opened'|'failed'>}
+ */
+async function downloadQrImage(url, label) {
+  const src = safeImageUrl(url);
+  if (!src) return 'failed';
+
+  try {
+    const response = await fetch(src, { mode: 'cors', credentials: 'omit' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    if (!blob.size) throw new Error('empty image');
+
+    const extension = QR_IMAGE_EXTENSIONS[String(blob.type).toLowerCase()] ?? 'png';
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = `${qrDownloadName(label)}.${extension}`;
+    link.rel = 'noopener';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    // Revoking immediately can cancel the save in Safari.
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    return 'downloaded';
+  } catch (error) {
+    const opened = window.open(src, '_blank', 'noopener');
+    return opened ? 'opened' : 'failed';
+  }
 }
 
 /**

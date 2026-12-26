@@ -525,6 +525,23 @@
         </div>
       </dl>
 
+      <div id="success-pay" class="mt-3 hidden rounded-2xl bg-slate-50 p-4 ring-1 ring-inset ring-slate-200">
+        <p class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Metode pembayaran</p>
+        <p id="success-pay-detail" class="mt-1 hidden break-words font-mono text-[11px] font-semibold text-slate-700"></p>
+        <img id="success-pay-qr" class="mx-auto mt-2 hidden max-h-56 w-full max-w-56 rounded-xl border border-slate-200 bg-white object-contain" loading="lazy" decoding="async" alt="" />
+        <p id="success-pay-instructions" class="mt-1 text-[11px] leading-relaxed text-slate-500"></p>
+        <div class="mt-2 flex flex-wrap gap-2">
+          <button id="success-pay-copy" type="button"
+                  class="btn-ghost hidden px-2.5 py-1.5 text-[11px]">
+            <i class="fa-regular fa-copy mr-1" aria-hidden="true"></i><span>Salin</span>
+          </button>
+          <button id="success-pay-download" type="button"
+                  class="btn-ghost hidden px-2.5 py-1.5 text-[11px]">
+            <i class="fa-solid fa-download mr-1" aria-hidden="true"></i><span>Unduh QRIS</span>
+          </button>
+        </div>
+      </div>
+
       <p class="mt-4 text-xs leading-relaxed text-slate-500">
         Transfer sesuai nominal di atas, lalu kirim bukti transfer ke admin lewat WhatsApp agar pesanan segera diproses.
       </p>
@@ -646,12 +663,20 @@
           <img data-channel-qr class="mt-2 hidden max-h-56 w-full max-w-56 rounded-xl border border-slate-200 bg-white object-contain" loading="lazy" decoding="async" alt="" />
         </span>
       </label>
-      <button type="button" data-copy-channel
-              class="btn-ghost shrink-0 self-start px-2 py-1 text-[11px]"
-              aria-label="Salin detail pembayaran">
-        <i class="fa-regular fa-copy mr-1" aria-hidden="true"></i>
-        <span>Salin</span>
-      </button>
+      <div class="flex shrink-0 flex-col items-end gap-1 self-start">
+        <button type="button" data-copy-channel
+                class="btn-ghost px-2 py-1 text-[11px]"
+                aria-label="Salin detail pembayaran">
+          <i class="fa-regular fa-copy mr-1" aria-hidden="true"></i>
+          <span>Salin</span>
+        </button>
+        <button type="button" data-download-qr
+                class="btn-ghost hidden px-2 py-1 text-[11px]"
+                aria-label="Unduh gambar QRIS">
+          <i class="fa-solid fa-download mr-1" aria-hidden="true"></i>
+          <span>Unduh QRIS</span>
+        </button>
+      </div>
     </div>
   </template>
 

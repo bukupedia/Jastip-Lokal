@@ -1886,6 +1886,55 @@ off, re-checked every 15 s so an open panel does not lie. The form warns when th
 date typed in is already past, because the "PO dibuka" switch stays checked in
 that state — the date wins, and the hint is what stops that looking like a bug.
 
+### Payment actions: copy the number, save the QR (0.41.0)
+
+Every surface that shows a destination now offers the action that kind needs,
+and the rule lives in one place (`renderPaymentChannels()` in `app.js`,
+`renderSuccessPayment()` for the success screen, `renderPaymentChannel()` in
+`cek.js`):
+
+| kind | action | feedback |
+|------|--------|----------|
+| `BANK` | **Salin** copies `formatPaymentChannel()` (`BCA 1234567890 a.n. …`) | `Detail pembayaran disalin.` |
+| `EWALLET` | **Salin** copies `channel.accountNumber` only | `Nomor e-wallet disalin.` |
+| `QRIS` | **Unduh QRIS** saves the image; no copy button | `Gambar QRIS diunduh.` |
+
+An e-wallet copies the number, not the sentence, because that is what a wallet
+app pastes; a bank keeps the whole line because a buyer forwards it to whoever
+pays. A QRIS row has nothing worth copying, so its button is hidden rather than
+copying a URL. A QRIS row with **no** `qrImageUrl` shows neither button — the
+instructions still say to scan, which is the honest state of a half-filled row.
+
+`downloadQrImage(url, label)` in `config.js` is the downloader. It refuses a
+non-`http(s)` URL through `safeImageUrl()`, `fetch`es the object (the
+`payment-assets` bucket answers `access-control-allow-origin: *`, and
+`connect-src https://*.supabase.co` already covers it), saves the Blob through
+an object URL — the `download` attribute is ignored on a cross-origin URL — and
+names the file `qris-<slug>.<ext>` with the extension taken from the blob MIME
+type (`image/jpeg` → `.jpg`). The object URL is revoked after 10 s because
+revoking immediately cancels the save in Safari. Failure degrades twice: a
+failed fetch falls back to `window.open(src, '_blank', 'noopener')`, and a
+blocked popup returns `'failed'` so the caller can tell the buyer to ask the
+admin for the image. Nothing here writes an attribute from data: the file name
+is a slug, and the URL passed `safeImageUrl()` first.
+
+`copyTextToClipboard()` also moved into `config.js` (it was a private
+`writeClipboard` in `app.js`), so the order-code copy, the payment copy, the
+`cek.html` invoice share and the new e-wallet button share one implementation
+and one fallback chain: async clipboard → hidden textarea + `execCommand`.
+
+The success screen repeats the destination on purpose. A buyer closes WhatsApp
+between placing the order and paying, and the code chip alone does not say
+where the money goes; `#success-pay` shows the detail line, the QR image, and
+the same two actions. `cek.html` gets the same card (`#result-pay`) because the
+invoice only prints the QR *URL*, which nobody can scan from paper.
+
+`npm test` covers the three surfaces in jsdom: the per-kind buttons and their
+payloads on the checkout card, the no-image QRIS row, the downloader's four
+endings (saved PNG, saved JPEG extension, opened tab, blocked popup) with a
+stubbed `fetch`/`URL`, the success card for bank/e-wallet/QRIS/no-channel, and
+the lookup card rendered by the real `LookupUI`.
+
 ### Customer order lookup (`cek.html`)
 
 The buyer knows two things: the order code from the success screen, and the

@@ -135,6 +135,8 @@ const LookupUI = (() => {
       'result-tracking', 'result-tracking-number', 'result-tracking-link',
       'result-fees', 'result-fees-list', 'result-print', 'result-share',
       'result-purchases', 'result-purchases-list',
+      'result-pay', 'result-pay-detail', 'result-pay-qr', 'result-pay-instructions',
+      'result-pay-copy', 'result-pay-download',
       'result-action-note', 'invoice-print',
     ];
     ids.forEach((id) => {
@@ -459,6 +461,60 @@ const LookupUI = (() => {
     els.resultActionNote.classList.toggle('hidden', !message);
   };
 
+  /**
+   * Where the buyer sends the money, with the same actions as checkout: copy a
+   * bank line or an e-wallet number, download a QRIS image. The invoice prints
+   * the same destination, but a URL on paper is not something anyone scans.
+   */
+  const renderPaymentChannel = (channel) => {
+    const card = els.resultPay;
+    if (!card) return;
+
+    const value = normalizePaymentChannel(channel);
+    card.classList.toggle('hidden', !value);
+    if (!value) return;
+
+    const wallet = value.kind === PAYMENT_CHANNEL_KINDS.EWALLET;
+    const qr = value.kind === PAYMENT_CHANNEL_KINDS.QRIS;
+    const detail = qr ? '' : formatPaymentChannel(value);
+
+    if (els.resultPayDetail) {
+      els.resultPayDetail.textContent = detail;
+      els.resultPayDetail.classList.toggle('hidden', !detail);
+    }
+    if (els.resultPayInstructions) {
+      els.resultPayInstructions.textContent = paymentChannelInstructions(value);
+    }
+
+    const qrImage = qr ? safeImageUrl(value.qrImageUrl) : '';
+    if (els.resultPayQr) {
+      els.resultPayQr.classList.toggle('hidden', !qrImage);
+      if (qrImage) {
+        els.resultPayQr.src = qrImage;
+        els.resultPayQr.alt = `QRIS ${value.label}`;
+      } else {
+        els.resultPayQr.removeAttribute('src');
+      }
+    }
+
+    const copy = els.resultPayCopy;
+    if (copy) {
+      const copyText = qrImage ? '' : (wallet ? value.accountNumber : formatPaymentChannel(value));
+      copy.classList.toggle('hidden', !copyText);
+      copy.dataset.copyChannel = copyText;
+      copy.dataset.copyMessage = wallet ? 'Nomor e-wallet disalin.' : 'Detail pembayaran disalin.';
+      copy.setAttribute('aria-label', wallet ? 'Salin nomor e-wallet' : 'Salin detail pembayaran');
+    }
+
+    const download = els.resultPayDownload;
+    if (download) {
+      download.classList.toggle('hidden', !qrImage);
+      download.dataset.downloadQr = qrImage;
+      download.dataset.qrLabel = value.label;
+      download.setAttribute('aria-label', 'Unduh gambar QRIS');
+    }
+  };
+
   const renderResult = (order) => {
     const status = String(order?.status ?? '');
     const scheme = order?.payment_scheme === PAYMENT.FULL ? PAYMENT.FULL : PAYMENT.DP;
@@ -512,6 +568,8 @@ const LookupUI = (() => {
     renderFees(order?.fees);
     renderPurchaseReceipts(order?.purchase_receipts);
     setActionNote('');
+
+    renderPaymentChannel(order?.payment_channel);
 
     if (els.resultMeta) {
       const courier = String(order?.courier ?? '—');
@@ -627,6 +685,7 @@ const LookupUI = (() => {
     currentInvoice,
     setBranding,
     setActionNote,
+    renderPaymentChannel,
   };
 })();
 
@@ -786,15 +845,36 @@ const LookupApp = (() => {
       }
     }
 
-    try {
-      await navigator.clipboard.writeText(text);
+    const copied = await copyTextToClipboard(text);
+    if (copied) {
       LookupUI.setActionNote('Invoice disalin. Tempel di chat atau catatan.');
       return;
-    } catch (error) {
-      console.warn('[Lookup] clipboard unavailable', error);
     }
 
     LookupUI.setActionNote('Bagikan tidak tersedia di browser ini. Gunakan Cetak / PDF.');
+  };
+
+  const copyPayment = async (button) => {
+    const text = String(button?.dataset.copyChannel ?? '').trim();
+    if (!text) return;
+    const copied = await copyTextToClipboard(text);
+    LookupUI.setActionNote(copied
+      ? (button.dataset.copyMessage || 'Detail pembayaran disalin.')
+      : `Tidak bisa menyalin otomatis. Salin manual: ${text}`);
+  };
+
+  const downloadPaymentQr = async (button) => {
+    const url = String(button?.dataset.downloadQr ?? '').trim();
+    if (!url || button.dataset.busy === '1') return;
+    button.dataset.busy = '1';
+    LookupUI.setActionNote('Menyiapkan gambar QRIS…');
+
+    const result = await downloadQrImage(url, button.dataset.qrLabel);
+
+    delete button.dataset.busy;
+    if (result === 'downloaded') LookupUI.setActionNote('Gambar QRIS diunduh.');
+    else if (result === 'opened') LookupUI.setActionNote('Gambar QRIS dibuka di tab baru. Simpan dari sana ya.');
+    else LookupUI.setActionNote('Gambar QRIS tidak bisa diunduh. Minta admin mengirim gambarnya lewat WhatsApp.');
   };
 
   const bind = () => {
@@ -802,6 +882,8 @@ const LookupApp = (() => {
     els.lookupForm?.addEventListener('submit', submit);
     els.resultPrint?.addEventListener('click', printInvoice);
     els.resultShare?.addEventListener('click', shareInvoice);
+    els.resultPayCopy?.addEventListener('click', (event) => copyPayment(event.currentTarget));
+    els.resultPayDownload?.addEventListener('click', (event) => downloadPaymentQr(event.currentTarget));
 
     els.lookupCode?.addEventListener('input', () => {
       const input = els.lookupCode;

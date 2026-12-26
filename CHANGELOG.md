@@ -119,6 +119,23 @@ Versions track the build phases: the minor number moves when a phase lands, and
 
 ### Added
 
+- **Checkout, the success screen and `cek.html` act on the payment method
+  (0.41.0).** A bank row keeps its **Salin** button (copies
+  `BCA 1234567890 a.n. …`); an e-wallet row copies just the number and answers
+  **Nomor e-wallet disalin.**; a QRIS row offers **Unduh QRIS** instead of a
+  copy button. The download fetches the bucket image as a Blob — the
+  `payment-assets` bucket is cross-origin, where the `download` attribute on a
+  remote URL is ignored — and saves it as `qris-<label>.<ext>`; a failed fetch
+  opens the image in a new tab, and a blocked popup is reported rather than
+  silently doing nothing. The work lives in `downloadQrImage()` and
+  `copyTextToClipboard()` in `js/config.js`, so three surfaces behave the same:
+  the checkout card, the new **Metode pembayaran** block on the success screen
+  (a buyer who closed the WhatsApp chat still knows where to pay) and the
+  destination card on `cek.html` (the invoice prints the QR URL, which nobody
+  scans). Frontend only: no column, no RPC, no migration. The CSP needs no
+  change — `connect-src https://*.supabase.co` already allows the fetch and an
+  anchor download is not a CSP-governed subresource.
+
 - **Payment channels: bank transfer, static QRIS and e-wallet (0.38.0).**
   `public.payment_channels` is the admin-managed list of destinations the buyer
   can pay to. It replaces the two-slot `bank_accounts` selection with one

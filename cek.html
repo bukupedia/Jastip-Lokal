@@ -268,6 +268,21 @@
           <p id="result-action-note" class="hidden text-center text-xs text-slate-500" role="status"></p>
 
           <div class="space-y-3">
+            <div id="result-pay" class="hidden space-y-2 rounded-2xl bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
+              <p class="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Metode pembayaran</p>
+              <p id="result-pay-detail" class="hidden break-words font-mono text-[11px] font-semibold text-slate-700"></p>
+              <img id="result-pay-qr" class="mx-auto hidden max-h-56 w-full max-w-56 rounded-xl border border-slate-200 bg-white object-contain" loading="lazy" decoding="async" alt="" />
+              <p id="result-pay-instructions" class="text-[11px] leading-relaxed text-slate-500"></p>
+              <div class="flex flex-wrap gap-2">
+                <button id="result-pay-copy" type="button" class="btn-ghost hidden px-2.5 py-1.5 text-[11px]">
+                  <i class="fa-regular fa-copy mr-1" aria-hidden="true"></i><span>Salin</span>
+                </button>
+                <button id="result-pay-download" type="button" class="btn-ghost hidden px-2.5 py-1.5 text-[11px]">
+                  <i class="fa-solid fa-download mr-1" aria-hidden="true"></i><span>Unduh QRIS</span>
+                </button>
+              </div>
+            </div>
+
             <p id="result-meta" class="text-xs text-slate-500"></p>
             <a id="result-wa" class="btn-wa w-full" target="_blank" rel="noopener noreferrer" href="#">
               <i class="fa-brands fa-whatsapp" aria-hidden="true"></i>

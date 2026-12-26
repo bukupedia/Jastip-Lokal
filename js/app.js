@@ -630,7 +630,10 @@ const UI = (() => {
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
       'success-track',
       'success-deadline', 'success-deadline-text',
-      'success-wa-note', 'success-close', 'toast-region',
+      'success-wa-note', 'success-close',
+      'success-pay', 'success-pay-detail', 'success-pay-qr', 'success-pay-instructions',
+      'success-pay-copy', 'success-pay-download',
+      'toast-region',
     ];
 
     ids.forEach((id) => {
@@ -1026,15 +1029,25 @@ const UI = (() => {
         qr.classList.remove('hidden');
       }
 
+      // One action per kind: a bank copies the whole account line, an e-wallet
+      // copies just the number (that is what a wallet app pastes), and a QRIS
+      // row saves the image instead.
       const copy = find('[data-copy-channel]');
-      if (copy) {
-        if (channel.kind === PAYMENT_CHANNEL_KINDS.QRIS) {
-          copy.classList.add('hidden');
-        } else {
-          const copyText = formatPaymentChannel(channel);
-          copy.dataset.copyChannel = copyText;
-          copy.setAttribute('aria-label', `Salin ${channel.label}`);
+      const download = find('[data-download-qr]');
+      if (channel.kind === PAYMENT_CHANNEL_KINDS.QRIS) {
+        copy?.classList.add('hidden');
+        if (download && channel.qrImageUrl) {
+          download.dataset.downloadQr = channel.qrImageUrl;
+          download.dataset.qrLabel = channel.label;
+          download.classList.remove('hidden');
         }
+      } else if (copy) {
+        const wallet = channel.kind === PAYMENT_CHANNEL_KINDS.EWALLET;
+        const copyText = wallet ? channel.accountNumber : formatPaymentChannel(channel);
+        copy.classList.toggle('hidden', !copyText);
+        copy.dataset.copyChannel = copyText;
+        copy.dataset.copyMessage = wallet ? 'Nomor e-wallet disalin.' : 'Detail pembayaran disalin.';
+        copy.setAttribute('aria-label', wallet ? `Salin nomor e-wallet ${channel.label}` : `Salin ${channel.label}`);
       }
 
       fragment.append(node);
@@ -1168,42 +1181,11 @@ const UI = (() => {
     if (icon) icon.className = 'fa-regular fa-copy';
   };
 
-  const writeClipboard = async (text) => {
-    let copied = false;
-    try {
-      if (window.isSecureContext && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-
-    if (!copied) {
-      // Plain-http origins and older Safari lack the async clipboard; a
-      // throwaway textarea plus execCommand is the last resort.
-      const field = document.createElement('textarea');
-      field.value = text;
-      field.setAttribute('readonly', '');
-      field.style.position = 'fixed';
-      field.style.top = '-1000px';
-      document.body.append(field);
-      field.select();
-      try {
-        copied = document.execCommand('copy');
-      } catch {
-        copied = false;
-      }
-      field.remove();
-    }
-    return copied;
-  };
-
   const copyOrderCode = async () => {
     const code = (els.successCode?.textContent ?? '').trim();
     if (!code || code === '—') return;
 
-    const copied = await writeClipboard(code);
+    const copied = await copyTextToClipboard(code);
     if (!copied) {
       showToast(`Tidak bisa menyalin otomatis. Salin manual: ${code}`, 'info');
       return;
@@ -1226,11 +1208,11 @@ const UI = (() => {
     if (icon) icon.className = 'fa-regular fa-copy';
   };
 
-  const copyPaymentDetail = async (button, text) => {
+  const copyPaymentDetail = async (button, text, message = 'Detail pembayaran disalin.') => {
     const value = String(text ?? '').trim();
     if (!button || !value) return;
 
-    const copied = await writeClipboard(value);
+    const copied = await copyTextToClipboard(value);
     if (!copied) {
       showToast(`Tidak bisa menyalin otomatis. Salin manual: ${value}`, 'info');
       return;
@@ -1242,7 +1224,82 @@ const UI = (() => {
     if (icon) icon.className = 'fa-solid fa-check';
     window.clearTimeout(Number(button.dataset.resetTimer) || 0);
     button.dataset.resetTimer = String(window.setTimeout(() => resetPaymentCopyButton(button), 2000));
-    showToast('Detail pembayaran disalin.', 'success');
+    showToast(message, 'success');
+  };
+
+  /** Waits for the save and says which of the three endings happened. */
+  const downloadPaymentQr = async (button, url, label) => {
+    if (!button || button.dataset.busy === '1') return;
+    button.dataset.busy = '1';
+    const text = button.querySelector('span');
+    const icon = button.querySelector('i');
+    const originalText = text?.textContent ?? 'Unduh QRIS';
+    const originalIcon = icon?.className ?? 'fa-solid fa-download mr-1';
+    if (text) text.textContent = 'Menyiapkan…';
+    if (icon) icon.className = 'fa-solid fa-spinner fa-spin mr-1';
+
+    const result = await downloadQrImage(url, label);
+
+    if (text) text.textContent = originalText;
+    if (icon) icon.className = originalIcon;
+    delete button.dataset.busy;
+
+    if (result === 'downloaded') showToast('Gambar QRIS diunduh.', 'success');
+    else if (result === 'opened') showToast('Gambar QRIS dibuka di tab baru. Simpan dari sana ya.', 'info');
+    else showToast('Gambar QRIS tidak bisa diunduh. Minta admin mengirim gambarnya lewat WhatsApp.', 'error');
+  };
+
+  /**
+   * The destination the buyer just chose, repeated on the success screen: the
+   * order code lives in a WhatsApp chat people close, but they still have to
+   * pay now. Same three actions as the checkout card.
+   */
+  const renderSuccessPayment = (channel) => {
+    const card = els.successPay;
+    if (!card) return;
+
+    const value = normalizePaymentChannel(channel);
+    card.classList.toggle('hidden', !value);
+    if (!value) return;
+
+    const wallet = value.kind === PAYMENT_CHANNEL_KINDS.EWALLET;
+    const qr = value.kind === PAYMENT_CHANNEL_KINDS.QRIS;
+    const detail = qr ? '' : formatPaymentChannel(value);
+    if (els.successPayDetail) {
+      els.successPayDetail.textContent = detail;
+      els.successPayDetail.classList.toggle('hidden', !detail);
+    }
+    if (els.successPayInstructions) {
+      els.successPayInstructions.textContent = paymentChannelInstructions(value);
+    }
+
+    const qrImage = qr ? safeImageUrl(value.qrImageUrl) : '';
+    if (els.successPayQr) {
+      els.successPayQr.classList.toggle('hidden', !qrImage);
+      if (qrImage) {
+        els.successPayQr.src = qrImage;
+        els.successPayQr.alt = `QRIS ${value.label}`;
+      } else {
+        els.successPayQr.removeAttribute('src');
+      }
+    }
+
+    const copy = els.successPayCopy;
+    if (copy) {
+      const copyText = qrImage ? '' : (wallet ? value.accountNumber : formatPaymentChannel(value));
+      copy.classList.toggle('hidden', !copyText);
+      copy.dataset.copyChannel = copyText;
+      copy.dataset.copyMessage = wallet ? 'Nomor e-wallet disalin.' : 'Detail pembayaran disalin.';
+      copy.setAttribute('aria-label', wallet ? 'Salin nomor e-wallet' : 'Salin detail pembayaran');
+    }
+
+    const download = els.successPayDownload;
+    if (download) {
+      download.classList.toggle('hidden', !qrImage);
+      download.dataset.downloadQr = qrImage;
+      download.dataset.qrLabel = value.label;
+      download.setAttribute('aria-label', 'Unduh gambar QRIS');
+    }
   };
 
   const renderSuccess = (order, trip) => {
@@ -1279,6 +1336,8 @@ const UI = (() => {
         els.successWa.setAttribute('aria-disabled', 'true');
       }
     }
+    renderSuccessPayment(order.paymentChannel);
+
     if (els.successWaNote) {
       const channel = normalizePaymentChannel(order.paymentChannel);
       els.successWaNote.textContent = canConfirm
@@ -1398,6 +1457,7 @@ const UI = (() => {
     renderSuccess,
     copyOrderCode,
     copyPaymentDetail,
+    downloadPaymentQr,
     showToast,
     openCart,
     closeCart,
@@ -1892,12 +1952,33 @@ const App = (() => {
       Store.setPaymentChannel(radio.value);
     });
 
+    // The card is a label, so every action button must stop the click from
+    // re-dispatching a radio change.
     els.checkoutChannelList?.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-copy-channel]');
-      if (!button || !button.dataset.copyChannel) return;
-      event.preventDefault();
-      event.stopPropagation();
-      UI.copyPaymentDetail(button, button.dataset.copyChannel);
+      const copy = event.target.closest('[data-copy-channel]');
+      if (copy) {
+        if (!copy.dataset.copyChannel) return;
+        event.preventDefault();
+        event.stopPropagation();
+        UI.copyPaymentDetail(copy, copy.dataset.copyChannel, copy.dataset.copyMessage);
+        return;
+      }
+
+      const download = event.target.closest('[data-download-qr]');
+      if (download) {
+        event.preventDefault();
+        event.stopPropagation();
+        UI.downloadPaymentQr(download, download.dataset.downloadQr, download.dataset.qrLabel);
+      }
+    });
+
+    els.successPayCopy?.addEventListener('click', (event) => {
+      const button = event.currentTarget;
+      UI.copyPaymentDetail(button, button.dataset.copyChannel, button.dataset.copyMessage);
+    });
+    els.successPayDownload?.addEventListener('click', (event) => {
+      const button = event.currentTarget;
+      UI.downloadPaymentQr(button, button.dataset.downloadQr, button.dataset.qrLabel);
     });
 
     els.cartStepCheckout?.addEventListener('submit', handleCheckoutSubmit);

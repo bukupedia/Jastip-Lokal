@@ -2862,10 +2862,190 @@ check('checkout copies a payment detail without changing the message payload', (
   const doc = new JSDOM(html).window.document;
   assert.ok(doc.getElementById('checkout-channel-list'));
   assert.match(appSrc, /copy\.dataset\.copyChannel = copyText/);
-  assert.match(appSrc, /const copyPaymentDetail = async \(button, text\) =>/);
-  assert.match(appSrc, /UI\.copyPaymentDetail\(button, button\.dataset\.copyChannel\)/);
-  assert.match(appSrc, /const writeClipboard = async \(text\) =>/);
-  assert.match(appSrc, /const copied = await writeClipboard\(code\)/, 'order-code copy uses the same helper');
+  assert.match(appSrc, /const copyPaymentDetail = async \(button, text, message = 'Detail pembayaran disalin\.'\) =>/);
+  assert.match(appSrc, /UI\.copyPaymentDetail\(copy, copy\.dataset\.copyChannel, copy\.dataset\.copyMessage\)/);
+  assert.match(configSrc, /async function copyTextToClipboard\(text\)/);
+  assert.match(appSrc, /const copied = await copyTextToClipboard\(code\)/, 'order-code copy uses the same helper');
+  assert.doesNotMatch(appSrc, /writeClipboard/, 'one clipboard implementation, in config.js');
+});
+
+/* ----------------------------------------------------------------- storefront cards */
+const makeStorefrontUi = () => {
+  const dom = new JSDOM(html);
+  const { window } = dom;
+  const uiBody = blockAt(appSrc, 'const UI = (() => {');
+  assert.ok(uiBody, 'UI is where the tests expect it');
+  const ctx = vm.createContext({
+    console,
+    document: window.document,
+    window,
+    navigator: window.navigator,
+    URL: window.URL,
+    Store: { get: () => ({}), isTripOpen: () => true, getCartSummary: () => ({}) },
+  });
+  vm.runInContext(`${configSrc}\n${uiBody})();\nglobalThis.__ui = UI;`, ctx);
+  const ui = ctx.__ui;
+  ui.cacheElements();
+  return { window, document: window.document, ui };
+};
+
+const CHANNEL_FIXTURES = Object.freeze({
+  bank: {
+    id: 'bank-1', kind: 'BANK', provider: 'BCA', label: 'BCA',
+    accountNumber: '1234567890', accountHolderName: 'Jastip Lokal Bali',
+  },
+  wallet: {
+    id: 'wallet-1', kind: 'EWALLET', provider: 'GoPay', label: 'GoPay',
+    accountNumber: '081200000000', accountHolderName: 'Jastip Lokal Bali',
+  },
+  qris: {
+    id: 'qris-1', kind: 'QRIS', label: 'QRIS Toko',
+    qrImageUrl: 'https://jnqpvvftuodmtgdtxooq.supabase.co/storage/v1/object/public/payment-assets/qris/a.png',
+  },
+});
+
+check('the checkout card offers one action per payment kind', () => {
+  const { document, ui } = makeStorefrontUi();
+  ui.renderPaymentChannels({
+    channels: [CHANNEL_FIXTURES.bank, CHANNEL_FIXTURES.wallet, CHANNEL_FIXTURES.qris],
+    selectedId: CHANNEL_FIXTURES.bank.id,
+    supported: true,
+  });
+
+  const cards = [...document.querySelectorAll('#checkout-channel-list > [data-channel-id]')];
+  assert.equal(cards.length, 3, 'three destinations render');
+  const [bank, wallet, qris] = cards;
+  const copy = (card) => card.querySelector('[data-copy-channel]');
+  const download = (card) => card.querySelector('[data-download-qr]');
+
+  assert.equal(copy(bank).classList.contains('hidden'), false, 'a bank keeps its Salin button');
+  assert.equal(copy(bank).dataset.copyChannel, 'BCA 1234567890 a.n. Jastip Lokal Bali');
+  assert.equal(copy(bank).dataset.copyMessage, 'Detail pembayaran disalin.');
+  assert.equal(download(bank).classList.contains('hidden'), true, 'only QRIS can be downloaded');
+
+  assert.equal(copy(wallet).classList.contains('hidden'), false, 'an e-wallet gets a Salin button');
+  assert.equal(copy(wallet).dataset.copyChannel, '081200000000', 'it copies the number, not the sentence');
+  assert.equal(copy(wallet).dataset.copyMessage, 'Nomor e-wallet disalin.');
+  assert.match(copy(wallet).getAttribute('aria-label'), /nomor e-wallet GoPay/);
+  assert.equal(download(wallet).classList.contains('hidden'), true);
+
+  assert.equal(copy(qris).classList.contains('hidden'), true, 'a QRIS row has no number to copy');
+  assert.equal(download(qris).classList.contains('hidden'), false, 'a QRIS row can save its image');
+  assert.equal(download(qris).dataset.downloadQr, CHANNEL_FIXTURES.qris.qrImageUrl);
+  assert.equal(download(qris).dataset.qrLabel, 'QRIS Toko');
+  assert.match(download(qris).textContent, /Unduh QRIS/);
+  assert.equal(download(qris).getAttribute('type'), 'button', 'a tap never submits the checkout form');
+});
+
+check('a QRIS row without an image offers no dead download', () => {
+  const { document, ui } = makeStorefrontUi();
+  ui.renderPaymentChannels({
+    channels: [{ id: 'q2', kind: 'QRIS', label: 'QRIS Kosong' }],
+    selectedId: 'q2',
+    supported: true,
+  });
+  const card = document.querySelector('#checkout-channel-list > [data-channel-id]');
+  assert.equal(card.querySelector('[data-download-qr]').classList.contains('hidden'), true);
+  assert.equal(card.querySelector('[data-copy-channel]').classList.contains('hidden'), true);
+  assert.match(card.querySelector('[data-channel-instructions]').textContent, /Scan gambar QRIS/);
+});
+
+await checkAsync('the QRIS download saves a blob and falls back to a new tab', async () => {
+  const dom = new JSDOM(html);
+  const { window } = dom;
+  const downloads = [];
+  window.HTMLAnchorElement.prototype.click = function click() {
+    downloads.push({ download: this.download, href: this.href });
+  };
+  window.URL.createObjectURL = () => 'blob:mock-qr';
+  const revoked = [];
+  window.URL.revokeObjectURL = (url) => revoked.push(url);
+  window.setTimeout = (fn) => { fn(); return 0; };
+
+  const boot = ({ fetchImpl, openImpl }) => {
+    const calls = { fetch: [], opened: [] };
+    window.open = (url) => {
+      calls.opened.push(url);
+      return openImpl ? openImpl(url) : {};
+    };
+    const ctx = vm.createContext({
+      console,
+      document: window.document,
+      window,
+      navigator: window.navigator,
+      URL: window.URL,
+      fetch: async (url, options) => {
+        calls.fetch.push({ url, options });
+        return fetchImpl();
+      },
+    });
+    vm.runInContext(`${configSrc}\nglobalThis.__dl = downloadQrImage;`, ctx);
+    return { run: ctx.__dl, calls };
+  };
+
+  const ok = boot({ fetchImpl: async () => ({ ok: true, blob: async () => ({ size: 2048, type: 'image/png' }) }) });
+  assert.equal(await ok.run(CHANNEL_FIXTURES.qris.qrImageUrl, 'QRIS Toko'), 'downloaded');
+  assert.equal(downloads.length, 1, 'the save is triggered by a synthetic anchor');
+  assert.equal(downloads[0].download, 'qris-qris-toko.png', 'the file is named after the channel');
+  assert.equal(downloads[0].href, 'blob:mock-qr', 'it saves the fetched bytes, not the remote URL');
+  assert.equal(ok.calls.fetch[0].url, CHANNEL_FIXTURES.qris.qrImageUrl, 'the bucket is fetched once');
+  assert.deepEqual(revoked, ['blob:mock-qr'], 'the object URL is released');
+
+  // JPEG keeps its real extension instead of claiming to be a PNG.
+  const jpeg = boot({ fetchImpl: async () => ({ ok: true, blob: async () => ({ size: 2048, type: 'image/jpeg' }) }) });
+  assert.equal(await jpeg.run(CHANNEL_FIXTURES.qris.qrImageUrl, 'QRIS Toko'), 'downloaded');
+  assert.equal(downloads.at(-1).download, 'qris-qris-toko.jpg');
+
+  const offline = boot({ fetchImpl: async () => { throw new Error('network down'); } });
+  assert.equal(await offline.run(CHANNEL_FIXTURES.qris.qrImageUrl, 'QRIS Toko'), 'opened');
+  assert.deepEqual(offline.calls.opened, [CHANNEL_FIXTURES.qris.qrImageUrl], 'the image opens in a new tab instead');
+
+  // Both escapes closed: the fetch fails and the popup is blocked.
+  const blocked = boot({
+    fetchImpl: async () => { throw new Error('network down'); },
+    openImpl: () => null,
+  });
+  assert.equal(await blocked.run(CHANNEL_FIXTURES.qris.qrImageUrl, 'QRIS Toko'), 'failed',
+    'a blocked popup is reported, not swallowed');
+
+  const unsafe = boot({ fetchImpl: async () => ({ ok: true, blob: async () => ({ size: 1, type: 'image/png' }) }) });
+  assert.equal(await unsafe.run('javascript:alert(1)', 'x'), 'failed', 'only http(s) images are fetched');
+  assert.equal(unsafe.calls.fetch.length, 0);
+});
+
+check('the success screen repeats the chosen destination with its actions', () => {
+  const { document, ui } = makeStorefrontUi();
+  const trip = { admin_whatsapp: '08123456789', pending_dp_expiry_minutes: 120 };
+  const order = { code: 'JL261226-AAAAAA', total: 50000, due: 25000, remaining: 25000, scheme: 'DP', items: [] };
+
+  ui.renderSuccess({ ...order, paymentChannel: CHANNEL_FIXTURES.wallet }, trip);
+  const card = document.getElementById('success-pay');
+  assert.equal(card.classList.contains('hidden'), false, 'the destination is shown after checkout');
+  assert.equal(document.getElementById('success-pay-detail').textContent, 'GoPay 081200000000 a.n. Jastip Lokal Bali');
+  const copy = document.getElementById('success-pay-copy');
+  assert.equal(copy.classList.contains('hidden'), false);
+  assert.equal(copy.dataset.copyChannel, '081200000000');
+  assert.equal(copy.dataset.copyMessage, 'Nomor e-wallet disalin.');
+  assert.equal(document.getElementById('success-pay-download').classList.contains('hidden'), true);
+  assert.equal(document.getElementById('success-pay-qr').classList.contains('hidden'), true);
+
+  ui.renderSuccess({ ...order, paymentChannel: CHANNEL_FIXTURES.qris }, trip);
+  const qr = document.getElementById('success-pay-qr');
+  assert.equal(qr.classList.contains('hidden'), false, 'the QR image is visible on the success screen');
+  assert.equal(qr.getAttribute('src'), CHANNEL_FIXTURES.qris.qrImageUrl);
+  const download = document.getElementById('success-pay-download');
+  assert.equal(download.classList.contains('hidden'), false);
+  assert.equal(download.dataset.downloadQr, CHANNEL_FIXTURES.qris.qrImageUrl);
+  assert.equal(copy.classList.contains('hidden'), true, 'no number to copy on a QRIS order');
+  assert.equal(document.getElementById('success-pay-detail').classList.contains('hidden'), true);
+
+  ui.renderSuccess({ ...order, paymentChannel: CHANNEL_FIXTURES.bank }, trip);
+  assert.equal(document.getElementById('success-pay-copy').dataset.copyChannel, 'BCA 1234567890 a.n. Jastip Lokal Bali');
+  assert.equal(document.getElementById('success-pay-copy').dataset.copyMessage, 'Detail pembayaran disalin.');
+
+  // An order without a destination (a pre-0.38 row) hides the card entirely.
+  ui.renderSuccess({ ...order, paymentChannel: null }, trip);
+  assert.equal(card.classList.contains('hidden'), true);
 });
 
 check('the akun_bank aliases are gone, in code and in stored overrides', () => {
@@ -4312,6 +4492,55 @@ await checkAsync('a normal miss or error keeps the old copy and never shows the 
   assert.match(document.getElementById('lookup-rate-count').textContent, /^(0:5[89]|1:00)$/);
   assert.equal(document.getElementById('lookup-submit').disabled, true);
   ui.clearRateLimit();
+});
+
+check('cek.html shows the destination with copy and a QRIS download', () => {
+  const cekDoc = new JSDOM(read('cek.html')).window.document;
+  ['result-pay', 'result-pay-detail', 'result-pay-qr', 'result-pay-instructions',
+    'result-pay-copy', 'result-pay-download'].forEach((id) => {
+    assert.ok(cekDoc.getElementById(id), `#${id} is missing from cek.html`);
+  });
+  const cekSrc = read('js/cek.js');
+  assert.match(cekSrc, /renderPaymentChannel\(order\?\.payment_channel\)/, 'the result paints the destination');
+  assert.match(cekSrc, /els\.resultPayCopy\?\.addEventListener/, 'the Salin button is wired');
+  assert.match(cekSrc, /els\.resultPayDownload\?\.addEventListener/, 'the download button is wired');
+  assert.match(cekSrc, /downloadQrImage\(url, button\.dataset\.qrLabel\)/, 'it uses the shared downloader');
+  assert.match(cekSrc, /Nomor e-wallet disalin\./);
+  assert.doesNotMatch(cekSrc, /\.innerHTML\s*=/, 'the lookup still never assigns innerHTML');
+});
+
+await checkAsync('the lookup card swaps its action per channel kind', async () => {
+  const h = makeLookupHarness();
+  const { document, ui } = h;
+
+  ui.renderPaymentChannel({
+    kind: 'BANK', provider: 'BCA', label: 'BCA',
+    account_number: '1234567890', account_holder_name: 'Jastip Lokal Bali',
+  });
+  assert.equal(document.getElementById('result-pay').classList.contains('hidden'), false);
+  const copy = document.getElementById('result-pay-copy');
+  assert.equal(copy.classList.contains('hidden'), false);
+  assert.equal(copy.dataset.copyChannel, 'BCA 1234567890 a.n. Jastip Lokal Bali');
+  assert.equal(copy.dataset.copyMessage, 'Detail pembayaran disalin.');
+  assert.equal(document.getElementById('result-pay-download').classList.contains('hidden'), true);
+
+  ui.renderPaymentChannel({ kind: 'EWALLET', provider: 'GoPay', label: 'GoPay', account_number: '081200000000' });
+  assert.equal(copy.dataset.copyChannel, '081200000000', 'the e-wallet number, not the sentence');
+  assert.equal(copy.dataset.copyMessage, 'Nomor e-wallet disalin.');
+
+  const qrUrl = 'https://jnqpvvftuodmtgdtxooq.supabase.co/storage/v1/object/public/payment-assets/qris/a.png';
+  ui.renderPaymentChannel({ kind: 'QRIS', label: 'QRIS Toko', qr_image_url: qrUrl });
+  const qr = document.getElementById('result-pay-qr');
+  assert.equal(qr.classList.contains('hidden'), false, 'the QR image renders on the lookup page');
+  assert.equal(qr.getAttribute('src'), qrUrl);
+  const download = document.getElementById('result-pay-download');
+  assert.equal(download.classList.contains('hidden'), false);
+  assert.equal(download.dataset.downloadQr, qrUrl);
+  assert.equal(document.getElementById('result-pay-copy').classList.contains('hidden'), true);
+
+  // An order placed before payment channels has no destination to show.
+  ui.renderPaymentChannel(null);
+  assert.equal(document.getElementById('result-pay').classList.contains('hidden'), true);
 });
 
 /* ==========================================================================
