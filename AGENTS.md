@@ -1935,6 +1935,18 @@ endings (saved PNG, saved JPEG extension, opened tab, blocked popup) with a
 stubbed `fetch`/`URL`, the success card for bank/e-wallet/QRIS/no-channel, and
 the lookup card rendered by the real `LookupUI`.
 
+Verified live on 2026-12-26 against Pages (`main` at `05cb30d`) and staging:
+the checkout card showed **Salin** on BCA and Mandiri and only **Unduh QRIS** on
+the QRIS row; that button saved `qris-qris-e2e-staging.png` (68 B, byte-identical
+to the bucket object) under the real CSP, so the fetch → Blob → object-URL path
+works cross-origin, and the copy button flipped to **Tersalin** without changing
+the selected destination. A QRIS order (`JL261226-B58DB4`) rendered the
+**Metode pembayaran** card on the success screen (QR preview, instructions,
+**Unduh QRIS**) and the same card on `cek.html` with the QR image and no copy
+button, and its `Unduh QRIS` saved the file again. The e-wallet variant has no
+active row on staging, so it is covered by the jsdom checks rather than live;
+the test order stays `PENDING_DP` and expires through `release_expired_orders()`.
+
 ### Customer order lookup (`cek.html`)
 
 The buyer knows two things: the order code from the success screen, and the
