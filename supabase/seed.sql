@@ -325,7 +325,7 @@ select
   'Demo data: Bali, Bandung, Kupang, Tokyo, dan Surabaya. Titip beli produk lokal langsung dari kota tujuan.',
   'DP', 60,
   $templates${
-    "confirmed": "Halo {{nama}}, pesanan {{kode}} sudah masuk. Total {{total}}, dibayar sekarang {{dibayar}}. Transfer ke {{akun_bank}} ya. Terima kasih!",
+    "confirmed": "Halo {{nama}}, pesanan {{kode}} sudah masuk. Total {{total}}, dibayar sekarang {{dibayar}}. Bayar lewat {{metode_pembayaran}} ya. Terima kasih!",
     "shipped": "Halo {{nama}}, paket {{kode}} sudah dikirim via {{kurir}}. Resi: {{resi}}. Lacak di {{link}}."
   }$templates$::jsonb,
   $demo_terms$Syarat & Ketentuan Jastip Lokal (demo)

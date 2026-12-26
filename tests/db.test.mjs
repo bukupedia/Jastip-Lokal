@@ -35,6 +35,10 @@ const retireBankMigration = readFileSync(
   new URL('../supabase/migrations/0.39.0-retire-bank-accounts.sql', import.meta.url),
   'utf8',
 );
+const tokenRenameMigration = readFileSync(
+  new URL('../supabase/migrations/0.40.0-message-token-rename.sql', import.meta.url),
+  'utf8',
+);
 const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
@@ -998,6 +1002,34 @@ await test('0.39.0 copies a leftover bank row, then drops the table and its help
     'a re-run on a retired database is a no-op');
   await pg('update public.trip_settings set default_payment_channel = null where id = 1');
   await pg('delete from public.payment_channels where id = $1', [leftover]);
+});
+
+await test('0.40.0 rewrites saved akun_bank tokens and leaves the rest alone', async () => {
+  await pg(`update public.trip_settings set message_templates = $1::jsonb where id = 1`, [JSON.stringify({
+    confirmed: 'Halo {{nama}}, bayar ke {{akun_bank}} ya.',
+    payment_reminder: 'Transfer ke {{ akun_bank_1 }} sebelum besok.',
+    remaining_balance: 'Sisa {{sisa}} — kirim ke {{akun_bank_2}} sekarang.',
+    custom_second: 'Akun kedua: {{akun_bank_2}}.',
+    shipped: 'Resi {{resi}} sudah aktif.',
+  })]);
+
+  await db.exec(tokenRenameMigration);
+  const after = asObj((await pg('select message_templates from public.trip_settings where id = 1')).rows[0].message_templates);
+  assert.equal(after.confirmed, 'Halo {{nama}}, bayar ke {{metode_pembayaran}} ya.');
+  assert.equal(after.payment_reminder, 'Transfer ke {{metode_pembayaran}} sebelum besok.');
+  assert.equal(after.remaining_balance, 'Sisa {{sisa}} — kirim ke  sekarang.', 'the empty second slot is dropped');
+  assert.equal(after.custom_second, 'Akun kedua: .', 'a custom key is rewritten too');
+  assert.equal(after.shipped, 'Resi {{resi}} sudah aktif.', 'an untouched template keeps its exact text');
+
+  const snapshot = asObj((await pg('select message_templates from public.trip_settings where id = 1')).rows[0].message_templates);
+  await db.exec(tokenRenameMigration);
+  assert.deepEqual(asObj((await pg('select message_templates from public.trip_settings where id = 1')).rows[0].message_templates),
+    snapshot, 'a re-run is a no-op');
+
+  await pg(`update public.trip_settings set message_templates = '{}'::jsonb where id = 1`);
+  await db.exec(tokenRenameMigration);
+  assert.deepEqual(asObj((await pg('select message_templates from public.trip_settings where id = 1')).rows[0].message_templates), {},
+    'an empty override object is left as an empty object');
 });
 
 // Helper defined late so the RLS test reads naturally.

@@ -968,12 +968,14 @@ is wrapped in `to_regclass('public.bank_accounts') is not null` for the same
 reason: that file must stay replayable after the table is dropped.
 
 The buyer-facing destination is the order's `payment_channel` snapshot
-(`payment_channels` is the editable roster). `{{akun_bank}}` and
-`{{akun_bank_1}}` survive as legacy aliases of that snapshot through
-`legacyBankTokens()`, and `{{akun_bank_2}}` resolves to an empty string — one
-method per order, so there is no second account to name. `formatPaymentChannel()`
-falls back to the literal `rekening admin`, so an order whose channel row was
-deleted still prints an instruction instead of a blank.
+(`payment_channels` is the editable roster). `formatPaymentChannel()` falls back
+to the literal `rekening admin`, so an order whose channel row was deleted still
+prints an instruction instead of a blank.
+
+0.39.0 also kept `{{akun_bank}}`/`{{akun_bank_1}}`/`{{akun_bank_2}}` as aliases of
+that snapshot through `legacyBankTokens()` for overrides saved before payment
+channels. **0.40.0 removed them** — see *The akun_bank aliases are retired*
+below.
 
 This release is **not** frontend-first-safe: the new panel and storefront no
 longer read `bank_accounts`, so apply `0.38.0`, `0.38.1` and `0.39.0` before
@@ -994,13 +996,51 @@ URL in its wa.me message, while `JL261226-36D6D7` (default BCA) stored
 Lokal Bali` / `Metode: QRIS E2E Staging`. Running the deployed `config.js`
 against the live BCA payload rendered `{{akun_bank}}` and `{{akun_bank_1}}` as
 that bank label, `{{akun_bank_2}}` as an empty string, and
-`unknownMessageTokens()` flagged nothing. Two gaps in that pass: no e-wallet is
+`unknownMessageTokens()` flagged nothing. That alias check is history: 0.40.0
+removed the tokens (next section). Two gaps in that pass: no e-wallet is
 active on staging (its copy was checked through the deployed helpers only —
 `E-wallet`, `GoPay 081200000000 a.n. …`), and the signed-in **Metode** tab
 click-through was not repeated for want of the staging admin password; the
 deployed `admin.html` carries `#tab-metode`/`#panel-metode` and no `tab-bank`
 or `panel-bank`. Both test orders are `PENDING_DP` and will expire on their own,
 returning stock.
+
+### The akun_bank aliases are retired (0.40.0)
+
+Staging carries no real trips, products, orders or customers, so the
+one-release compatibility window 0.39.0 opened has no data worth protecting.
+0.40.0 closes it: `legacyBankTokens()` is deleted, `{{akun_bank}}`,
+`{{akun_bank_1}}` and `{{akun_bank_2}}` are gone from `MESSAGE_TOKENS`, and the
+three defaults that used them (`confirmed`, `payment_reminder`,
+`remaining_balance`) now say `{{metode_pembayaran}}`. `buildContactLink()` fills
+only `metode_pembayaran` (the formatted snapshot, `—` when the order has none),
+`instruksi_pembayaran` (`paymentChannelInstructions()`) and `qris_url` (the QR
+image URL, `—` for bank and e-wallet orders). `supabase/seed.sql`'s demo
+override uses the same token.
+
+Removing a token is not cosmetic. `renderMessageTemplate()` leaves an unknown
+token visible on purpose, so a saved override that still says `{{akun_bank}}`
+would send the buyer a literal placeholder, and `unknownMessageTokens()` now
+refuses to save one. `supabase/migrations/0.40.0-message-token-rename.sql` is the
+data half: a `do` block that rewrites `trip_settings.message_templates`, mapping
+`{{akun_bank}}`/`{{akun_bank_1}}` to `{{metode_pembayaran}}` and deleting
+`{{akun_bank_2}}` (it was always empty), tolerating spacing inside the braces,
+skipping non-string values, and leaving the row untouched when nothing matched.
+It is idempotent and reports a no-op the second time. It only touches the saved
+overrides; the defaults live in `config.js`.
+
+Apply the delta **before** deploying the frontend. A frontend-first deploy is
+survivable rather than fatal (the storefront never rendered these tokens), but
+until it runs the panel's `confirmed` override keeps the dead token and its save
+is refused until the operator rewrites the body by hand.
+
+`npm test` covers both halves: the web suite asserts no source file still names
+`akun_bank`/`legacyBankTokens`, that the three default bodies use
+`{{metode_pembayaran}}`, that `buildContactLink()` fills the three live tokens,
+and that the delta still knows the old spellings; the DB suite seeds five
+overrides (including a custom key and a non-matching one), runs the delta twice,
+and checks the rewrite, the untouched template, the empty-object case and the
+no-op re-run.
 
 `normalizePaymentScheme()` in `config.js` is the only place that decides what a
 scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
@@ -1603,7 +1643,8 @@ Run these in order, and all of them are safe to re-run:
    `0.37.0-trip-timezone-snapshot.sql`,
    `0.38.0-payment-channels.sql`,
    `0.38.1-payment-assets-storage.sql`,
-   `0.39.0-retire-bank-accounts.sql`) — an existing project needs these even
+   `0.39.0-retire-bank-accounts.sql`,
+   `0.40.0-message-token-rename.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do

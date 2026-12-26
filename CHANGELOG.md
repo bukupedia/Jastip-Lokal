@@ -85,10 +85,11 @@ Versions track the build phases: the minor number moves when a phase lands, and
   form/list/handlers are deleted — **Metode** is the only destination editor;
   the storefront checkout renders `payment_channels` only (bank, e-wallet,
   QRIS), sends `payment_channel_id`, and its success panel and invoices read the
-  order's `payment_channel` snapshot. The `{{akun_bank}}`, `{{akun_bank_1}}` and
-  `{{akun_bank_2}}` tokens still resolve, now from that snapshot, so saved
-  message overrides keep working; `{{akun_bank_2}}` is always empty. The demo
-  seed and `reset-demo.sql` swap the bank rows for channels (two active banks,
+  order's `payment_channel` snapshot. For one release the `{{akun_bank}}`,
+  `{{akun_bank_1}}` and `{{akun_bank_2}}` tokens still resolved from that
+  snapshot, so saved message overrides kept working; 0.40.0 removed them (see
+  below). The demo seed and `reset-demo.sql` swap the bank rows for channels
+  (two active banks,
   an inactive e-wallet and an inactive QRIS) and clear
   `default_payment_channel` before deleting. Apply the 0.39.0 delta after
   0.38.0/0.38.1 and **before** deploying the frontend: this one is not
@@ -96,6 +97,25 @@ Versions track the build phases: the minor number moves when a phase lands, and
   old table. Existing projects keep every account through the copy step; the
   only loss is the two-slot `selected_rank` model, which channels already
   replaced with `is_active` + `sort_order`.
+
+- **The `{{akun_bank}}` template tokens are gone (0.40.0).** Staging carries no
+  real trips, products, orders or customers, so the compatibility window 0.39.0
+  opened protects nothing. `legacyBankTokens()` is deleted, the three tokens are
+  out of `MESSAGE_TOKENS`, and the `confirmed`, `payment_reminder` and
+  `remaining_balance` defaults say `{{metode_pembayaran}}` instead. The panel now
+  fills only `{{metode_pembayaran}}` (the order's formatted snapshot, `—` when
+  it has none), `{{instruksi_pembayaran}}` (`paymentChannelInstructions()`) and
+  `{{qris_url}}` (the QR image link, `—` for bank and e-wallet orders); the demo
+  seed's override uses the same token. `renderMessageTemplate()` leaves an
+  unknown token visible on purpose, so
+  `supabase/migrations/0.40.0-message-token-rename.sql` rewrites the saved
+  `trip_settings.message_templates` overrides: `{{akun_bank}}` and
+  `{{akun_bank_1}}` become `{{metode_pembayaran}}`, `{{akun_bank_2}}` (always
+  empty) is deleted, spacing inside the braces is tolerated, non-string values
+  are skipped and a row with nothing to rewrite is not touched. Run it before
+  deploying — a saved override that still names an old token would otherwise
+  print the placeholder literally in a buyer's chat, and the panel now refuses
+  to save one.
 
 ### Added
 

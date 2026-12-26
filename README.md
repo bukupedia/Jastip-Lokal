@@ -222,13 +222,16 @@ error — PostgREST answers `PGRST202` for a function that is not there.
 5. **Kategori** and **Kurir** — one editor each, shaped like Produk (form above,
    list below). Renames cascade to products and old orders; deletes are refused
    while a row is still in use.
-6. **Bank** — transfer accounts, also shaped like Produk. Tick at most two to
-   show them at checkout and in the order-confirmation WhatsApp message; the
-   database enforces the limit. Hidden accounts stay out of the storefront.
+6. **Metode** — payment destinations, shaped like Produk. A row is a bank
+   account, a static QRIS image or an e-wallet number; active rows are what the
+   buyer can pick at checkout, and one of them is the default. Orders keep a
+   snapshot of the row they were placed with, so editing or deactivating a
+   destination never rewrites an old bill.
 7. **Pesan** — WhatsApp templates. The defaults ship in `js/config.js`; the
    admin's edits are stored as overrides, so a blank textarea means "use the
    default". Unknown `{{tokens}}` are refused at save time. Payment templates
-   can use `{{akun_bank}}`, `{{akun_bank_1}}` and `{{akun_bank_2}}`.
+   can use `{{metode_pembayaran}}`, `{{instruksi_pembayaran}}` and
+   `{{qris_url}}`.
 
 When the terms text is filled in, checkout shows a consent block. The buyer can
 open the full text in a dialog and must tick the box before `Buat Pesanan` is

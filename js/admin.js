@@ -2300,8 +2300,7 @@ const AdminUI = (() => {
     const lookup = new URL('cek.html', window.location.href);
     lookup.searchParams.set('kode', code);
 
-    // From 0.39.0 the order snapshot is the only destination. The old
-    // akun_bank tokens stay as aliases for saved overrides (0.40 removes them).
+    // From 0.39.0 the order snapshot is the only destination.
     const channel = normalizePaymentChannel(order?.payment_channel);
     const channelLabel = channel ? formatPaymentChannel(channel) : '';
 
@@ -2336,7 +2335,6 @@ const AdminUI = (() => {
         rincian_biaya: feeRows ? (feeBreakdown || '—') : '—',
         dibayar: formatRupiah(settledOrder ? totalAmount : order?.dp_amount),
         sisa: formatRupiah(outstanding ? order?.remaining_amount : 0),
-        ...legacyBankTokens(channel),
         metode_pembayaran: channelLabel || '—',
         instruksi_pembayaran: channel ? paymentChannelInstructions(channel) : '—',
         qris_url: channel?.kind === PAYMENT_CHANNEL_KINDS.QRIS && channel.qrImageUrl

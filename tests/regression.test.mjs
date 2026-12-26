@@ -112,6 +112,7 @@ const migration036 = read('supabase/migrations/0.36.0-lookup-rate-limit.sql');
 const migration037 = read('supabase/migrations/0.37.0-trip-timezone-snapshot.sql');
 const migration038 = read('supabase/migrations/0.38.0-payment-channels.sql');
 const migration0381 = read('supabase/migrations/0.38.1-payment-assets-storage.sql');
+const migration040 = read('supabase/migrations/0.40.0-message-token-rename.sql');
 
 const doc = new JSDOM(html).window.document;
 
@@ -2792,16 +2793,18 @@ check('the seed and reset use payment channels', () => {
 
 check('payment templates can name the destination from the order snapshot', () => {
   const tokens = MESSAGE_TOKENS.map((entry) => entry.token);
-  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2', 'metode_pembayaran']) {
+  for (const token of ['metode_pembayaran', 'instruksi_pembayaran', 'qris_url']) {
     assert.ok(tokens.includes(token), `missing token: ${token}`);
   }
   for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
     const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
-    assert.match(template.body, /\{\{akun_bank\}\}/, `${id} should tell the buyer where to transfer`);
+    assert.match(template.body, /\{\{metode_pembayaran\}\}/, `${id} should tell the buyer where to pay`);
   }
   const link = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) =>');
   assert.match(link, /normalizePaymentChannel\(order\?\.payment_channel\)/);
-  assert.match(link, /\.\.\.legacyBankTokens\(channel\)/);
+  assert.match(link, /metode_pembayaran: channelLabel \|\| '—'/);
+  assert.match(link, /instruksi_pembayaran: channel \? paymentChannelInstructions\(channel\) : '—'/);
+  assert.match(link, /qris_url: channel\?\.kind === PAYMENT_CHANNEL_KINDS\.QRIS/);
   assert.doesNotMatch(link, /bankAccounts/);
 });
 
@@ -2865,15 +2868,18 @@ check('checkout copies a payment detail without changing the message payload', (
   assert.match(appSrc, /const copied = await writeClipboard\(code\)/, 'order-code copy uses the same helper');
 });
 
-check('the bank placeholders are documented as legacy aliases', () => {
-  const labels = Object.fromEntries(MESSAGE_TOKENS.map((entry) => [entry.token, entry.label]));
-  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2']) {
-    assert.match(labels[token], /\(lama\)/, token);
+check('the akun_bank aliases are gone, in code and in stored overrides', () => {
+  for (const src of [configSrc, adminSrc, appSrc, seedSql, schemaSrc]) {
+    assert.doesNotMatch(src, /akun_bank/, 'no source file may still name the old tokens');
+    assert.doesNotMatch(src, /legacyBankTokens/, 'the alias helper is removed');
   }
-  assert.equal(labels.akun_bank_2, '(lama) Tidak dipakai — satu metode per pesanan');
-  const legacy = blockAt(configSrc, 'function legacyBankTokens(channel) {');
-  assert.match(legacy, /akun_bank: label \|\| 'rekening admin'/);
-  assert.match(legacy, /akun_bank_2: ''/);
+  assert.doesNotMatch(adminSrc, /legacyBankTokens/, 'buildContactLink no longer spreads the aliases');
+
+  assert.match(migration040, /akun_bank_2/, 'the delta still knows what to clean up');
+  assert.match(migration040, /'\{\{metode_pembayaran\}\}'/, 'old tokens map to the live one');
+  assert.match(migration040, /from public\.trip_settings/, 'it rewrites the saved overrides');
+  assert.match(migration040, /set message_templates = v_fixed/, 'and writes them back once');
+  assert.match(migration040, /if not v_changed then/, 'a second run is a no-op');
 });
 
 

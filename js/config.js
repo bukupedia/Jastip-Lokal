@@ -9,9 +9,8 @@
  * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
  * timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
  * timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
- * legacyBankTokens,
- * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, tripCode,
  * quotaAvailableForCapacity,
+ * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, tripCode,
  * sumAdditionalFees, invoiceSummary, invoiceText,
  * ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, statusLabel,
  * statusTargets, statusHint,
@@ -213,21 +212,6 @@ function paymentChannelInstructions(channel) {
     return 'Scan gambar QRIS ini dengan aplikasi pembayaran, lalu simpan bukti pembayarannya.';
   }
   return `Transfer ke ${formatPaymentChannel(value)}, lalu simpan bukti transfernya.`;
-}
-
-/**
- * Deprecated 0.39.0 aliases kept for template overrides saved before payment
- * channels. An order has one destination, so the second slot stays empty.
- * @param {unknown} channel live row or order snapshot
- * @returns {{akun_bank: string, akun_bank_1: string, akun_bank_2: string}}
- */
-function legacyBankTokens(channel) {
-  const label = formatPaymentChannel(channel);
-  return {
-    akun_bank: label || 'rekening admin',
-    akun_bank_1: label,
-    akun_bank_2: '',
-  };
 }
 
 /**
@@ -1567,9 +1551,6 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'rincian_biaya', label: 'Rincian biaya tambahan + link bukti' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
-  { token: 'akun_bank', label: '(lama) Rekening dari metode pesanan' },
-  { token: 'akun_bank_1', label: '(lama) Rekening dari metode pesanan' },
-  { token: 'akun_bank_2', label: '(lama) Tidak dipakai — satu metode per pesanan' },
   { token: 'metode_pembayaran', label: 'Metode pembayaran pesanan (bank, QRIS, atau e-wallet)' },
   { token: 'instruksi_pembayaran', label: 'Instruksi pembayaran lengkap untuk metode pesanan' },
   { token: 'qris_url', label: 'Link gambar QRIS pesanan (— jika bukan QRIS)' },
@@ -1599,13 +1580,13 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'confirmed',
     label: 'Konfirmasi pesanan',
     statuses: ['PENDING_DP'],
-    body: 'Halo {{nama}}, pesanan {{kode}} sudah kami terima. Total {{total}}, dibayar sekarang {{dibayar}}. Mohon transfer ke {{akun_bank}} lalu kirim bukti transfernya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, pesanan {{kode}} sudah kami terima. Total {{total}}, dibayar sekarang {{dibayar}}. Mohon bayar lewat {{metode_pembayaran}} lalu kirim bukti transfernya di chat ini ya. Terima kasih!',
   },
   {
     id: 'payment_reminder',
     label: 'Pengingat pembayaran',
     statuses: ['PENDING_DP'],
-    body: 'Halo {{nama}}, kami belum menerima pembayaran pesanan {{kode}}. Yang perlu ditransfer {{dibayar}} dari total {{total}}. Mohon transfer ke {{akun_bank}} lalu kirim buktinya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, kami belum menerima pembayaran pesanan {{kode}}. Yang perlu ditransfer {{dibayar}} dari total {{total}}. Mohon bayar lewat {{metode_pembayaran}} lalu kirim buktinya di chat ini ya. Terima kasih!',
   },
   {
     id: 'paid',
@@ -1642,7 +1623,7 @@ const MESSAGE_TEMPLATES = Object.freeze([
     id: 'remaining_balance',
     label: 'Tagih sisa pelunasan',
     statuses: [],
-    body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon transfer sisa pembayaran ke {{akun_bank}} lalu kirim buktinya di chat ini ya. Terima kasih!',
+    body: 'Halo {{nama}}, sisa pelunasan pesanan {{kode}} adalah {{sisa}} dari total {{total}}. Mohon bayar sisa pembayarannya lewat {{metode_pembayaran}} lalu kirim buktinya di chat ini ya. Terima kasih!',
   },
   {
     id: 'fees_info',
