@@ -979,6 +979,29 @@ This release is **not** frontend-first-safe: the new panel and storefront no
 longer read `bank_accounts`, so apply `0.38.0`, `0.38.1` and `0.39.0` before
 deploying. Compare 0.13.0–0.38.x, where a missing column disabled one field.
 
+Verified live on 2026-12-26 against staging (migration applied in the SQL
+Editor) and Pages (`main` at `764532a`): `bank_accounts` answers
+`404/PGRST205`, `admin_set_bank_selection` answers `404`, the anon channel read
+returns exactly BCA, Mandiri and QRIS E2E Staging, and the unchanged security
+probes still answer `401` for `orders`, `apply_order_status` and `admins`. The
+storefront checkout headed **Skema Pembayaran** and **Metode Pembayaran** and
+offered the three live channels with BCA preselected; choosing QRIS swapped the
+card to the QR image and `JL261226-C08E6C` stored `kind: QRIS` with the image
+URL in its wa.me message, while `JL261226-36D6D7` (default BCA) stored
+`kind: BANK` with `account_number`/`account_holder_name`. Both payloads from
+`lookup_order()` carried the snapshot and no PII, `cek.html` showed
+`Metode BCA`, and `invoiceText()` printed `Metode: BCA 1234567890 a.n. Jastip
+Lokal Bali` / `Metode: QRIS E2E Staging`. Running the deployed `config.js`
+against the live BCA payload rendered `{{akun_bank}}` and `{{akun_bank_1}}` as
+that bank label, `{{akun_bank_2}}` as an empty string, and
+`unknownMessageTokens()` flagged nothing. Two gaps in that pass: no e-wallet is
+active on staging (its copy was checked through the deployed helpers only —
+`E-wallet`, `GoPay 081200000000 a.n. …`), and the signed-in **Metode** tab
+click-through was not repeated for want of the staging admin password; the
+deployed `admin.html` carries `#tab-metode`/`#panel-metode` and no `tab-bank`
+or `panel-bank`. Both test orders are `PENDING_DP` and will expire on their own,
+returning stock.
+
 `normalizePaymentScheme()` in `config.js` is the only place that decides what a
 scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
 trip row and the buyer's radio all pass through it, which is what keeps a third
