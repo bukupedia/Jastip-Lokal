@@ -30,10 +30,10 @@ delete from public.orders;
 -- order_items references products with ON DELETE RESTRICT, so orders go first.
 delete from public.products;
 
--- guard_bank_account_delete() refuses to delete a selected account; unhide them
--- first, then remove the rows.
-update public.bank_accounts set selected_rank = null where selected_rank is not null;
-delete from public.bank_accounts;
+-- Payment channels are the buyer-facing destinations. The default references
+-- one with ON DELETE SET NULL, but clearing it first keeps the reset explicit.
+update public.trip_settings set default_payment_channel = null;
+delete from public.payment_channels;
 
 -- products.trip_id and orders.trip_id reference trips with ON DELETE RESTRICT.
 delete from public.trips;

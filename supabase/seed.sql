@@ -124,21 +124,37 @@ where not exists (select 1 from public.couriers c where c.name = v.name)
   and (select count(*) from public.couriers) < 10;
 
 -- ----------------------------------------------------------------------------
--- 3. Bank accounts: two selected (rank 1 and 2) plus one hidden account.
---    guard_bank_account_delete() refuses a ranked delete, so unhide first.
+-- 3. Payment channels: two active banks, plus inactive e-wallet and QRIS rows
+--    so the demo covers all three kinds. Fixed ids match the retired bank seed,
+--    so a database that ran the 0.38 backfill updates the same rows.
 -- ----------------------------------------------------------------------------
-update public.bank_accounts set selected_rank = null where selected_rank is not null;
-delete from public.bank_accounts
- where id in (
-   'f1000000-0000-4000-8000-000000000001',
-   'f1000000-0000-4000-8000-000000000002',
-   'f1000000-0000-4000-8000-000000000003'
- );
-
-insert into public.bank_accounts (id, bank_name, account_holder_name, account_number, selected_rank) values
-  ('f1000000-0000-4000-8000-000000000001', 'BCA',     'Jastip Lokal Bali', '1234567890', 1),
-  ('f1000000-0000-4000-8000-000000000002', 'Mandiri', 'Jastip Lokal Bali', '9876543210', 2),
-  ('f1000000-0000-4000-8000-000000000003', 'BNI',     'Jastip Lokal Bali', '5555666677', null);
+insert into public.payment_channels (
+  id, kind, provider, label, account_number, account_holder_name,
+  qr_object_path, qr_image_url, instructions, is_active, sort_order
+) values
+  ('f1000000-0000-4000-8000-000000000001', 'BANK', 'BCA',
+   'Transfer BCA', '1234567890', 'Jastip Lokal Bali', null, null, null, true, 1),
+  ('f1000000-0000-4000-8000-000000000002', 'BANK', 'Mandiri',
+   'Transfer Mandiri', '9876543210', 'Jastip Lokal Bali', null, null, null, true, 2),
+  ('f1000000-0000-4000-8000-000000000003', 'EWALLET', 'GoPay',
+   'GoPay Demo', '081234567890', 'Jastip Lokal Bali', null, null,
+   'Kirim ke nomor GoPay di atas, lalu simpan bukti pembayaran.', false, 100),
+  ('f1000000-0000-4000-8000-000000000004', 'QRIS', 'QRIS Demo',
+   'QRIS Demo', null, null, null,
+   'https://placehold.co/600x600/png?text=QRIS+Demo',
+   'Scan gambar QRIS ini, lalu simpan bukti pembayaran.', false, 101)
+on conflict (id) do update set
+  kind               = excluded.kind,
+  provider           = excluded.provider,
+  label              = excluded.label,
+  account_number     = excluded.account_number,
+  account_holder_name = excluded.account_holder_name,
+  qr_object_path     = excluded.qr_object_path,
+  qr_image_url       = excluded.qr_image_url,
+  instructions       = excluded.instructions,
+  is_active          = excluded.is_active,
+  sort_order         = excluded.sort_order,
+  updated_at         = now();
 
 -- ----------------------------------------------------------------------------
 -- 4. Trips: one active, one upcoming, one closed, two archived.
@@ -300,7 +316,8 @@ update public.products p
 insert into public.trip_settings (
   id, destination_city, is_open, close_date, arrival_estimate, dp_percentage,
   admin_whatsapp, footer_tagline, default_payment_scheme, pending_dp_expiry_minutes,
-  message_templates, terms_text, admin_timezone, branding, default_courier
+  message_templates, terms_text, admin_timezone, branding, default_courier,
+  default_payment_channel
 )
 select
   1, t.city, t.is_open, t.close_date, t.arrival_estimate, 50,
@@ -359,7 +376,8 @@ Dengan menekan "Buat Pesanan", kamu menyatakan sudah membaca dan menyetujui Syar
     "invoice_note": "Ini data demo. Komplain kerusakan wajib menyertakan video unboxing tanpa jeda.",
     "theme": "navy"
   }$branding$::jsonb,
-  'JNE'
+  'JNE',
+  'f1000000-0000-4000-8000-000000000001'
 from public.trips t
 where t.is_active
 on conflict (id) do update set
@@ -376,7 +394,8 @@ on conflict (id) do update set
   terms_text                = excluded.terms_text,
   admin_timezone            = excluded.admin_timezone,
   branding                  = excluded.branding,
-  default_courier           = excluded.default_courier;
+  default_courier           = excluded.default_courier,
+  default_payment_channel   = excluded.default_payment_channel;
 
 -- ----------------------------------------------------------------------------
 -- 7. Keep the staging admin listed, without touching anyone else.

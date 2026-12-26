@@ -97,8 +97,8 @@ package.json          # dev-only: jsdom + @electric-sql/pglite, `npm test`. No b
 
 `supabase/reset-demo.sql` clears every app table in dependency order — orders
 before products before trips, and `trip_settings` before `couriers` because of
-`default_courier` — and unhides bank accounts before deleting them because
-`guard_bank_account_delete()` refuses a ranked row. It never touches
+`default_courier` — and nulls `default_payment_channel` before deleting
+`payment_channels` because of that foreign key. It never touches
 `auth.users` or `public.admins`, so `admin-test@example.com` stays an admin and
 `user01@example.com` stays a plain user. It also restarts the two identity
 columns (`order_events`, `order_edits`) and deletes the ephemeral
@@ -677,10 +677,12 @@ limits files to 2 MB JPEG/PNG/WebP. `schema.sql` carries the table and RPCs;
 `0.38.0-payment-channels.sql` adds them to an existing project, then
 `0.38.1-payment-assets-storage.sql` creates the bucket and policies.
 
-A pre-0.38 project degrades: `fetchPaymentChannels()` treats the missing table
-as an empty list, the storefront keeps its legacy ranked `bank_accounts` block,
-the panel hides the **Metode** tab with the migration note, and
-`submit_jastip_order()` without the channel key still creates the order. The
+The 0.38.0 frontend degraded on a pre-0.38 project: `fetchPaymentChannels()`
+treated the missing table as an empty list, the storefront kept its legacy
+ranked `bank_accounts` block, the panel hid the **Metode** tab with the
+migration note, and `submit_jastip_order()` without the channel key still
+created the order. **0.39.0 removed that fallback** — the panel and storefront
+read `payment_channels` only, so the migrations must land first. The
 channel fallbacks `normalizePaymentChannel()`, `paymentChannelKindLabel()`,
 `formatPaymentChannel()`, `paymentChannelInstructions()` and
 `PAYMENT_CHANNEL_KINDS` live in `config.js`, so the storefront, `cek.html` and
@@ -945,28 +947,37 @@ returned `trip_timezone: "Asia/Makassar"` for `JL261210-A10001`. The same pass
 caught the missing `setting-timezone-field` handle; it is fixed in `8df89ac` and
 covered by a jsdom toggle test.
 
-### Bank accounts are a public read model (0.18.0)
+### The legacy bank roster is retired (0.39.0)
 
-`public.bank_accounts` holds every account the admin has entered.
-`selected_rank` is `1` or `2` for the accounts shown to buyers and `NULL` for a
-hidden account; a partial unique index (`bank_accounts_selected_rank_idx`) is
-what enforces "at most two". `admin_set_bank_selection(uuid[])` assigns both
-ranks in one transaction, clears the old ones first, and rejects more than two
-ids or an id that no longer exists (`22023` / `P0002`). The panel never writes
-`selected_rank` directly.
+0.18.0–0.38.x shipped `public.bank_accounts` as a two-slot public read model
+(`selected_rank` 1/2 = shown to buyers, `NULL` = hidden) with
+`admin_set_bank_selection(uuid[])` as the only rank writer. 0.38.0 copied those
+rows into `payment_channels` and kept the table for one release; 0.39.0 drops
+it. Do not reintroduce it, and do not read `bank_accounts` from any client: the
+panel's **Bank** tab, its form/list, `fetchBankAccounts()`, the checkout
+`#checkout-banks` block and `formatBankAccount(s)` are all gone.
 
-Buyers — `anon` or a signed-in non-admin — can read **only** rows with a
-non-null rank, so the full roster cannot be enumerated. Admins get all rows
-through `is_admin()`. There is no service-role grant on the selection RPC on
-purpose; it is an operator action, not a backend integration.
+`supabase/migrations/0.39.0-retire-bank-accounts.sql` is the only historical
+bridge. It copies any bank row whose id is not already a channel, sets the
+former rank 1 as `trip_settings.default_payment_channel` **only when no default
+exists**, then drops `admin_set_bank_selection()`, the table (and its indexes,
+policies, grants, limit trigger and delete guard) and the two helper functions.
+It returns early when the table is already gone, so a re-run is a no-op, and it
+raises `PAYMENT_CHANNELS_MISSING` when 0.38.0 never ran. The `0.38.0` backfill
+is wrapped in `to_regclass('public.bank_accounts') is not null` for the same
+reason: that file must stay replayable after the table is dropped.
 
-Checkout shows the selected accounts, the success message appends
-`Transfer ke: BCA … / Mandiri …`, and the WhatsApp templates can use
-`{{akun_bank}}` (the combined list), `{{akun_bank_1}}` or `{{akun_bank_2}}`.
-`formatBankAccounts()` falls back to the literal `rekening admin` when no account
-is selected, so a template never renders an empty instruction. The storefront
-treats a missing table as an empty list — a frontend-first deploy loses the
-transfer block, not the shop.
+The buyer-facing destination is the order's `payment_channel` snapshot
+(`payment_channels` is the editable roster). `{{akun_bank}}` and
+`{{akun_bank_1}}` survive as legacy aliases of that snapshot through
+`legacyBankTokens()`, and `{{akun_bank_2}}` resolves to an empty string — one
+method per order, so there is no second account to name. `formatPaymentChannel()`
+falls back to the literal `rekening admin`, so an order whose channel row was
+deleted still prints an instruction instead of a blank.
+
+This release is **not** frontend-first-safe: the new panel and storefront no
+longer read `bank_accounts`, so apply `0.38.0`, `0.38.1` and `0.39.0` before
+deploying. Compare 0.13.0–0.38.x, where a missing column disabled one field.
 
 `normalizePaymentScheme()` in `config.js` is the only place that decides what a
 scheme value means (`'FULL'`, everything else → `'DP'`). The admin select, the
@@ -1517,21 +1528,13 @@ which failed on a project that already held `SETTLEMENT` / `UNPAID_SHIP` /
 (the final constraint still lists every kind and is validated), so re-running
 `schema.sql` never re-checks history.
 
-### Bank accounts and limits (0.19.0)
+### Courier limits and the default courier (0.19.0)
 
-`bank_accounts.account_holder_name` is nullable so 0.18.0 rows keep working, but
-the panel requires a trimmed 1-80 character name on every save. The storefront
-selects the holder first and retries the pre-0.19 column list on `42703`/
-`PGRST204`; the panel tracks `bankHolderSupported` the same way, disables the
-field with a note, and omits `account_holder_name` from the write. The holder is
-printed after `a.n.` in transfer information and the money templates.
-
-At most five bank accounts and ten couriers. `enforce_bank_account_limit()` and
-`enforce_courier_limit()` are `SECURITY DEFINER` triggers (advisory lock per
-table), so direct PostgREST writes hit the same `22023` plus
-`BANK_LIMIT_REACHED`/`COURIER_LIMIT_REACHED` hint as the panel. Deleting a bank
-with `selected_rank is not null` is refused with `BANK_ACTIVE`; hide it first.
-The panel additionally refuses at the limit, but the trigger is the authority.
+At most ten couriers. `enforce_courier_limit()` is a `SECURITY DEFINER` trigger
+(advisory lock per table), so a direct PostgREST write hits the same `22023` plus
+`COURIER_LIMIT_REACHED` hint as the panel. The five-bank rule and its
+`enforce_bank_account_limit()` / `guard_bank_account_delete()` helpers were
+retired with the table in 0.39.0.
 
 `trip_settings.default_courier` is the checkout preselect. It references
 `couriers(name)` `on update cascade on delete restrict`, so a rename follows and
@@ -1542,10 +1545,9 @@ does not exist answers `23503` and the panel says to add it on the Kurir tab.
 The Pesanan tab loads 25 rows per page (`ORDER_PAGE_SIZE`). Keep the pending
 badge as a separate `head: true` count; never derive it from the loaded page.
 
-On 2026-12-05 the live staging project still answered `42703` for
-`trip_settings.default_courier` and `bank_accounts.account_holder_name`. The
-panel therefore showed the 0.19 notes and the storefront used the legacy bank
-read; apply the migration before calling the 0.19 columns verified in production.
+The 0.19.0 migration keeps its name in the panel's migration note even though it
+also carried the bank columns; those columns and their notes are gone, but the
+courier default still arrives in that file.
 
 ### Deployment order
 
@@ -1577,7 +1579,8 @@ Run these in order, and all of them are safe to re-run:
    `0.36.0-lookup-rate-limit.sql`,
    `0.37.0-trip-timezone-snapshot.sql`,
    `0.38.0-payment-channels.sql`,
-   `0.38.1-payment-assets-storage.sql`) — an existing project needs these even
+   `0.38.1-payment-assets-storage.sql`,
+   `0.39.0-retire-bank-accounts.sql`) — an existing project needs these even
    though `schema.sql` already contains their objects
 3. `select public.grant_admin('<operator-email>');` — otherwise the panel locks
    you out (fails closed) until you do
@@ -1610,14 +1613,10 @@ consent only when the payload carries it. Apply the migration first if you want
 the gate on day one. The order RPC itself never requires the key, so a client
 that loaded before the deploy is not locked out.
 
-0.18.0 adds `admin_timezone` and `bank_accounts`. A frontend-first deploy is
-safe: `fetchTrip()` falls back one list, disables the timezone field and shows
-the migration name; the Bank tab shows the same note and disables its form; the
-storefront's `fetchBankAccounts()` treats `PGRST205` as an empty list and hides
-`#checkout-banks`. The cost is that timezone and bank settings cannot be saved
-until the SQL runs — the panel keeps WIB and the WhatsApp templates fall back to
-`rekening admin`. Apply the migration first if you want either feature on day
-one.
+0.18.0 added `admin_timezone` and `bank_accounts`. Its frontend-first fallback
+is history: the Bank tab and `#checkout-banks` were retired in 0.39.0. Only the
+timezone half still exists, and it degrades as described (`fetchTrip()` falls
+back one list and disables the field).
 
 0.20.0 is a function-only delta. A frontend-first deploy is safe: the storefront
 reads the existing `admin_timezone` column and shows the trip zone immediately;
@@ -1652,7 +1651,7 @@ the order list still works meanwhile, because its columns degrade one at a time.
 | order_edits    | —              | SELECT (append-only)       |
 | order_fees     | —              | SELECT                     |
 | order_purchase_receipts | —     | SELECT                     |
-| bank_accounts  | SELECT (ranked)| all                        |
+| payment_channels | SELECT (active) | all                      |
 | admins         | —              | — (owner only)             |
 
 A signed-in non-admin can read `trip_settings` and `products` and nothing else:
@@ -1946,8 +1945,8 @@ security.
 ### Tabs
 
 `#panel-ringkasan`, `#panel-trip`, `#panel-produk`, `#panel-pesanan`,
-`#panel-pesan`, `#panel-kategori`, `#panel-kurir`, `#panel-bank` and
-`#panel-setting` toggled by `AdminUI.selectTab` via `aria-selected` on the
+`#panel-pesan`, `#panel-kategori`, `#panel-kurir`, `#panel-metode`,
+`#panel-setting` and `#panel-tampilan` toggled by `AdminUI.selectTab` via `aria-selected` on the
 `[role="tab"]` buttons. The orders tab shows a badge with the count of
 `PENDING_DP` orders. **Ringkasan** is the first tab and the post-login default
 when `admin_dashboard()` exists; a pre-0.35 project lands on **Pesanan** (see
@@ -2068,7 +2067,7 @@ panel was concerned.
   and a search term that `sanitizeFilterTerm()` reduces to nothing does not make
   the summary claim "(difilter)". Reset appears for a courier or sort change too.
 - `renderOrders()` memoises its last inputs. Unrelated store notifications
-  (templates, banks, lookups) must not rebuild the rows, or a staged status or
+  (templates, channels, lookups) must not rebuild the rows, or a staged status or
   message selection disappears mid-edit.
 - Sign-out clears the queue, revision and tracking dialog; `loadOrders()` refuses
   to run without a session.

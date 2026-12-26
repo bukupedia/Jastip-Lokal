@@ -31,6 +31,10 @@ const paymentChannelMigration = readFileSync(
   new URL('../supabase/migrations/0.38.0-payment-channels.sql', import.meta.url),
   'utf8',
 );
+const retireBankMigration = readFileSync(
+  new URL('../supabase/migrations/0.39.0-retire-bank-accounts.sql', import.meta.url),
+  'utf8',
+);
 const STATUS_KEYS = ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
 const asObj = (v) => (typeof v === 'string' ? JSON.parse(v) : v);
 const n = (v) => Number(v);
@@ -237,7 +241,7 @@ await test('schema.sql applies and is re-runnable', async () => {
       where table_schema = 'public'
         and table_name in ('orders','order_items','order_events','order_edits',
                            'order_fees','order_fee_receipts','order_purchase_receipts',
-                           'trip_settings','products','trips','admins','bank_accounts',
+                           'trip_settings','products','trips','admins','payment_channels',
                            'lookup_rate_config','lookup_attempts')`,
   );
   assert.equal(rows.rows[0].c, 14);
@@ -958,6 +962,42 @@ await test('payment channels are admin-managed, public only when active, and sna
 
   await callAs('authenticated', ADMIN_ID,
     'select public.admin_set_default_payment_channel(null::uuid)');
+});
+
+await test('0.39.0 copies a leftover bank row, then drops the table and its helpers', async () => {
+  assert.equal((await pg("select to_regclass('public.bank_accounts') as t")).rows[0].t, null,
+    'schema.sql no longer creates the legacy table');
+  assert.equal((await pg("select count(*)::int as c from pg_proc where proname = 'admin_set_bank_selection'")).rows[0].c, 0);
+
+  // Rebuild a 0.38-era table holding one account the channel copy never saw.
+  await pg(`create table public.bank_accounts (
+    id uuid primary key default gen_random_uuid(),
+    bank_name text not null,
+    account_number text not null,
+    account_holder_name text,
+    selected_rank smallint
+  )`);
+  const leftover = (await pg(`insert into public.bank_accounts
+      (bank_name, account_number, account_holder_name, selected_rank)
+      values ('BRI', '0099887766', 'Siti Aminah', 1) returning id`)).rows[0].id;
+  await pg('update public.trip_settings set default_payment_channel = null where id = 1');
+
+  await db.exec(retireBankMigration);
+  const copied = (await pg('select kind, provider, label, account_holder_name, is_active, sort_order from public.payment_channels where id = $1', [leftover])).rows[0];
+  assert.deepEqual({ ...copied }, {
+    kind: 'BANK', provider: 'BRI', label: 'BRI',
+    account_holder_name: 'Siti Aminah', is_active: true, sort_order: 1,
+  }, 'a ranked leftover becomes an active channel');
+  assert.equal((await pg('select default_payment_channel from public.trip_settings where id = 1'))
+    .rows[0].default_payment_channel, leftover, 'rank 1 becomes the default when none exists');
+  assert.equal((await pg("select to_regclass('public.bank_accounts') as t")).rows[0].t, null);
+
+  const before = (await pg('select count(*)::int as c from public.payment_channels')).rows[0].c;
+  await db.exec(retireBankMigration);
+  assert.equal((await pg('select count(*)::int as c from public.payment_channels')).rows[0].c, before,
+    'a re-run on a retired database is a no-op');
+  await pg('update public.trip_settings set default_payment_channel = null where id = 1');
+  await pg('delete from public.payment_channels where id = $1', [leftover]);
 });
 
 // Helper defined late so the RLS test reads naturally.

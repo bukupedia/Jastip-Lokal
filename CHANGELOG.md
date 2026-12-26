@@ -71,6 +71,32 @@ Versions track the build phases: the minor number moves when a phase lands, and
   default (whitespace-normalised, so the live CRLF copy matches) and leaves a
   customized or blank row alone.
 
+### Removed
+
+- **The legacy `bank_accounts` roster is gone (0.39.0).** 0.38.0 copied it into
+  `payment_channels` and kept the table as a one-release compatibility layer;
+  this release finishes the swap. `supabase/migrations/0.39.0-retire-bank-accounts.sql`
+  copies any bank row whose id is not already a channel, promotes the former
+  rank 1 to `trip_settings.default_payment_channel` only when no default exists,
+  then drops `admin_set_bank_selection()`, the table (with its indexes, policies,
+  grants and triggers) and the limit/delete-guard helpers. `schema.sql` no
+  longer creates any of it, and the `0.38.0` backfill is now guarded by
+  `to_regclass()` so that file stays replayable. The admin **Bank** tab and its
+  form/list/handlers are deleted — **Metode** is the only destination editor;
+  the storefront checkout renders `payment_channels` only (bank, e-wallet,
+  QRIS), sends `payment_channel_id`, and its success panel and invoices read the
+  order's `payment_channel` snapshot. The `{{akun_bank}}`, `{{akun_bank_1}}` and
+  `{{akun_bank_2}}` tokens still resolve, now from that snapshot, so saved
+  message overrides keep working; `{{akun_bank_2}}` is always empty. The demo
+  seed and `reset-demo.sql` swap the bank rows for channels (two active banks,
+  an inactive e-wallet and an inactive QRIS) and clear
+  `default_payment_channel` before deleting. Apply the 0.39.0 delta after
+  0.38.0/0.38.1 and **before** deploying the frontend: this one is not
+  frontend-first-safe, because the new panel and storefront no longer read the
+  old table. Existing projects keep every account through the copy step; the
+  only loss is the two-slot `selected_rank` model, which channels already
+  replaced with `is_active` + `sort_order`.
+
 ### Added
 
 - **Payment channels: bank transfer, static QRIS and e-wallet (0.38.0).**

@@ -32,7 +32,6 @@ const ORDER_STATUS_ORDER = Object.freeze([...ORDER_STATUS_FLOW, 'CANCELLED']);
 const ORDER_STATUS_TERMINAL = Object.freeze(['COMPLETED', 'CANCELLED']);
 
 /** Mirrors the database triggers in 0.19.0; the server is the real gate. */
-const BANK_ACCOUNT_LIMIT = 5;
 const COURIER_LIMIT = 10;
 
 /* ==========================================================================
@@ -125,7 +124,7 @@ const AdminApi = (() => {
    * the panel may offer — an un-migrated database must show a note instead of
    * letting the operator pick a status its CHECK constraint would reject.
    */
-  let features = { tracking: false, templates: false, taxonomy: false, banks: false, tripTimezone: false, orderTimezone: false };
+  let features = { tracking: false, templates: false, taxonomy: false, tripTimezone: false, orderTimezone: false };
   // The trips/orders timezone columns arrive together in 0.37.0, but each read
   // can fail independently; a positive row from either read wins over a transient
   // probe failure.
@@ -139,7 +138,6 @@ const AdminApi = (() => {
   const supportsTracking = () => (trackingColumns === null ? features.tracking : trackingColumns);
   const supportsTemplates = () => features.templates;
   const supportsTaxonomy = () => features.taxonomy;
-  const supportsBanks = () => features.banks;
   const supportsTripTimezone = () => (tripTimezoneSupported === null ? features.tripTimezone : tripTimezoneSupported);
   const supportsOrderTimezone = () => (orderTimezoneColumns === null ? features.orderTimezone : orderTimezoneColumns);
   const supportsOrderDetails = () => orderEditFeatures.details;
@@ -169,11 +167,10 @@ const AdminApi = (() => {
       }
     };
     const sentinel = '00000000-0000-4000-8000-000000000000';
-    const [tracking, templates, taxonomy, banks, tripTimezone, orderTimezone, details, scheme, items, fees, receipts, purchaseReceipts, settlement] = await Promise.all([
+    const [tracking, templates, taxonomy, tripTimezone, orderTimezone, details, scheme, items, fees, receipts, purchaseReceipts, settlement] = await Promise.all([
       has('orders', 'tracking_number'),
       has('trip_settings', 'message_templates'),
       has('categories', 'id'),
-      has('bank_accounts', 'id'),
       has('trips', 'timezone'),
       has('orders', 'trip_timezone'),
       hasRpc('admin_update_order_details', { p_order_id: sentinel, p_patch: {} }),
@@ -199,7 +196,7 @@ const AdminApi = (() => {
       }),
       hasRpc('admin_settle_order', { p_order_id: sentinel }),
     ]);
-    features = { tracking, templates, taxonomy, banks, tripTimezone, orderTimezone };
+    features = { tracking, templates, taxonomy, tripTimezone, orderTimezone };
     orderEditFeatures = { details, scheme, items, fees, receipts, purchaseReceipts, settlement };
     return { ...features, orderEdits: orderEditFeatures };
   };
@@ -790,6 +787,8 @@ const AdminApi = (() => {
   const ORDER_SELECT_FEES = ', order_fees(id, label, amount, order_fee_receipts(id, object_path, mime_type, byte_size, signed_url, signed_url_expires_at))';
   /** 0.32.0 settlement, asked for separately so a pre-migration database still lists orders. */
   const ORDER_SELECT_SETTLEMENT = ', settled_at, settled_by';
+  /** 0.38.0 payment snapshot, asked for separately for the same reason. */
+  const ORDER_SELECT_CHANNEL = ', payment_channel, payment_channel_id';
 
   /** null until the first answer; false once the API says the columns are missing. */
   let tripAttribution = null;
@@ -798,6 +797,7 @@ const AdminApi = (() => {
   let feesColumns = null;
   let feeReceiptColumns = null;
   let settlementColumns = null;
+  let paymentChannelColumns = null;
 
   /** One screenful: enough to scan, small enough to stay quick on a phone. */
   const ORDER_PAGE_SIZE = 25;
@@ -856,13 +856,14 @@ const AdminApi = (() => {
     const { from, to } = pageBounds(query.page, ORDER_PAGE_SIZE);
     const term = sanitizeFilterTerm(query.search);
 
-    const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {
+    const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone, withChannel) => {
       const feeSelect = !withFees ? '' : withReceipts ? ORDER_SELECT_FEES : ORDER_SELECT_FEES_BASE;
       const columns = ORDER_SELECT_BASE
         + (withTracking ? ORDER_SELECT_TRACKING : '')
         + (withTrip ? ORDER_SELECT_TRIP : '')
         + (withOrderTimezone ? ORDER_SELECT_TRIP_TIMEZONE : '')
         + (withSettlement ? ORDER_SELECT_SETTLEMENT : '')
+        + (withChannel ? ORDER_SELECT_CHANNEL : '')
         + feeSelect;
       let request = client.from('orders').select(columns, { count: 'exact' });
       if (status !== 'ALL') request = request.eq('status', status);
@@ -894,44 +895,50 @@ const AdminApi = (() => {
     };
 
     // Each optional column pair arrived in its own migration. Try the newest
-    // shape first, then drop whichever pair the database rejects, so an older
-    // project still lists orders instead of blanking the tab.
-    const attempts = [];
-    const addAttempt = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {
-      const key = `${withTrip ? 1 : 0}${withTracking ? 1 : 0}${withFees ? 1 : 0}${withReceipts ? 1 : 0}${withSettlement ? 1 : 0}${withOrderTimezone ? 1 : 0}`;
-      if (!attempts.some((attempt) => attempt.key === key)) {
-        attempts.push({ key, withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone });
-      }
-    };
+    // shape first, then drop pairs newest-to-oldest. A linear walk keeps a very
+    // old project to at most eight requests; a Cartesian product of seven pairs
+    // would make 64.
     const canFees = feesColumns !== false;
     const canReceipts = canFees && feeReceiptColumns !== false;
-    const feeOptions = !canFees
-      ? [[false, false]]
-      : canReceipts
-        ? [[true, true], [true, false]]
-        : [[true, false]];
-    const tripOptions = tripAttribution === false ? [false] : [true, false];
-    const trackingOptions = trackingColumns === false ? [false] : [true, false];
-    const timezoneOptions = orderTimezoneColumns === false ? [false] : [true, false];
-    const settlementOptions = settlementColumns === false ? [false] : [true, false];
-    tripOptions.forEach((withTrip) => {
-      trackingOptions.forEach((withTracking) => {
-        feeOptions.forEach(([withFees, withReceipts]) => {
-          settlementOptions.forEach((withSettlement) => {
-            timezoneOptions.forEach((withOrderTimezone) => {
-              addAttempt(withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone);
-            });
-          });
-        });
-      });
+    const base = {
+      withTrip: tripAttribution !== false,
+      withTracking: trackingColumns !== false,
+      withFees: canFees,
+      withReceipts: canReceipts,
+      withSettlement: settlementColumns !== false,
+      withOrderTimezone: orderTimezoneColumns !== false,
+      withChannel: paymentChannelColumns !== false,
+    };
+    const attempts = [];
+    const seen = new Set();
+    [
+      base,
+      { ...base, withChannel: false },
+      { ...base, withChannel: false, withOrderTimezone: false },
+      { ...base, withChannel: false, withOrderTimezone: false, withSettlement: false },
+      { ...base, withChannel: false, withOrderTimezone: false, withSettlement: false, withReceipts: false },
+      { ...base, withChannel: false, withOrderTimezone: false, withSettlement: false, withReceipts: false, withFees: false },
+      { ...base, withChannel: false, withOrderTimezone: false, withSettlement: false, withReceipts: false, withFees: false, withTracking: false },
+      { ...base, withChannel: false, withOrderTimezone: false, withSettlement: false, withReceipts: false, withFees: false, withTracking: false, withTrip: false },
+    ].forEach((candidate) => {
+      const key = [
+        candidate.withTrip, candidate.withTracking, candidate.withFees,
+        candidate.withReceipts, candidate.withSettlement,
+        candidate.withOrderTimezone, candidate.withChannel,
+      ].map((value) => (value ? 1 : 0)).join('');
+      if (seen.has(key)) return;
+      seen.add(key);
+      attempts.push(candidate);
     });
+    const runAttempt = (attempt) => buildPage(
+      attempt.withTrip, attempt.withTracking,
+      attempt.withFees, attempt.withReceipts,
+      attempt.withSettlement, attempt.withOrderTimezone,
+      attempt.withChannel
+    );
 
     const [firstPage, pendingResult] = await Promise.all([
-      buildPage(
-        attempts[0].withTrip, attempts[0].withTracking,
-        attempts[0].withFees, attempts[0].withReceipts,
-        attempts[0].withSettlement, attempts[0].withOrderTimezone
-      ),
+      runAttempt(attempts[0]),
       // The badge used to count PENDING_DP among the loaded rows. Once a page is
       // a slice, that number means nothing, so ask for the real total.
       client.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'PENDING_DP'),
@@ -941,11 +948,7 @@ const AdminApi = (() => {
     let chosen = attempts[0];
     for (let index = 1; index < attempts.length && pageResult.error && isMissingSchema(pageResult.error); index += 1) {
       chosen = attempts[index];
-      pageResult = await buildPage(
-        chosen.withTrip, chosen.withTracking,
-        chosen.withFees, chosen.withReceipts,
-        chosen.withSettlement, chosen.withOrderTimezone
-      );
+      pageResult = await runAttempt(chosen);
     }
 
     if (!pageResult.error) {
@@ -955,6 +958,7 @@ const AdminApi = (() => {
       feesColumns = chosen.withFees;
       feeReceiptColumns = chosen.withReceipts;
       settlementColumns = chosen.withSettlement;
+      paymentChannelColumns = chosen.withChannel;
     }
 
     if (pageResult.error) throw pageResult.error;
@@ -1248,80 +1252,6 @@ const AdminApi = (() => {
     if (error) throw error;
   };
 
-  /* ------------------------------------------------------------ bank accounts */
-  const BANK_COLUMNS =
-    'id, bank_name, account_holder_name, account_number, selected_rank, created_at';
-  const BANK_COLUMNS_LEGACY = 'id, bank_name, account_number, selected_rank, created_at';
-  let bankHolderSupported = false;
-  const supportsBankHolder = () => bankHolderSupported;
-
-  const sortBanks = (rows) => [...rows].sort((left, right) => {
-    const leftRank = Number(left?.selected_rank);
-    const rightRank = Number(right?.selected_rank);
-    const leftSelected = Number.isFinite(leftRank) && leftRank > 0;
-    const rightSelected = Number.isFinite(rightRank) && rightRank > 0;
-    if (leftSelected !== rightSelected) return leftSelected ? -1 : 1;
-    if (leftSelected && leftRank !== rightRank) return leftRank - rightRank;
-    return String(left?.bank_name ?? '').localeCompare(String(right?.bank_name ?? ''), 'id');
-  });
-
-  const fetchBankAccounts = async () => {
-    const read = (columns) => getClient()
-      .from('bank_accounts')
-      .select(columns)
-      .order('created_at', { ascending: true });
-
-    let { data, error } = await read(BANK_COLUMNS);
-    if (error && isMissingSchema(error)) {
-      // 0.18.0 without 0.19.0: keep the list editable, with the holder field off.
-      bankHolderSupported = false;
-      ({ data, error } = await read(BANK_COLUMNS_LEGACY));
-    } else if (!error) {
-      bankHolderSupported = true;
-    }
-    if (error) throw error;
-    return sortBanks(Array.isArray(data) ? data : []);
-  };
-
-  // The select must match the schema fetchBankAccounts detected: asking for
-  // account_holder_name on a 0.18.0 database makes an otherwise valid save fail.
-  const bankWriteColumns = () => (bankHolderSupported ? BANK_COLUMNS : BANK_COLUMNS_LEGACY);
-
-  const createBankAccount = async (row) => {
-    const { data, error } = await getClient()
-      .from('bank_accounts')
-      .insert(row)
-      .select(bankWriteColumns())
-      .single();
-    if (error) throw error;
-    return data;
-  };
-
-  const updateBankAccount = async (id, row) => {
-    const { data, error } = await getClient()
-      .from('bank_accounts')
-      .update(row)
-      .eq('id', id)
-      .select(bankWriteColumns())
-      .single();
-    if (error) throw error;
-    return data;
-  };
-
-  const deleteBankAccount = async (id) => {
-    const { error } = await getClient().from('bank_accounts').delete().eq('id', id);
-    if (error) throw error;
-  };
-
-  /** @param {string[]} ids in display order; at most two */
-  const saveBankSelection = async (ids) => {
-    const { data, error } = await getClient().rpc('admin_set_bank_selection', {
-      p_ids: Array.isArray(ids) ? ids.slice(0, 2) : [],
-    });
-    if (error) throw error;
-    return sortBanks(Array.isArray(data) ? data : []);
-  };
-
   /* ---------------------------------------------------- payment channels */
   const PAYMENT_CHANNELS_COLUMNS =
     'id, kind, provider, label, account_number, account_holder_name, ' +
@@ -1462,7 +1392,7 @@ const AdminApi = (() => {
     supportsTagline, supportsScheme, supportsTerms, supportsTimezone, supportsDefaultCourier, supportsBranding,
     supportsPaymentChannel,
     supportsTripTimezone, supportsOrderTimezone,
-    probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy, supportsBanks,
+    probeFeatures, supportsTracking, supportsTemplates, supportsTaxonomy,
     fetchDashboard,
     supportsOrderDetails, supportsOrderScheme, supportsOrderItems, supportsOrderFees,
     supportsFeeReceipts, uploadFeeReceipt, setOrderFeeReceipt, clearOrderFeeReceipt,
@@ -1473,8 +1403,6 @@ const AdminApi = (() => {
     supportsSettlement, settleOrder,
     RECEIPT_BUCKET, RECEIPT_MAX_BYTES, RECEIPT_MIME, RECEIPT_URL_TTL_SECONDS,
     fetchMessageTemplates, saveMessageTemplates,
-    fetchBankAccounts, supportsBankHolder, createBankAccount, updateBankAccount, deleteBankAccount,
-    saveBankSelection,
     fetchPaymentChannels, savePaymentChannel, setPaymentChannelActive,
     deletePaymentChannel, setDefaultPaymentChannel, uploadQrisImage, removePaymentAsset,
     fetchLookupRows, createLookupRow, renameLookupRow, deleteLookupRow,
@@ -1515,14 +1443,12 @@ const AdminStore = (() => {
     ordersPending: 0,  // PENDING_DP across all pages
     ordersQuery: { status: 'ALL', search: '', trip: 'ALL', courier: 'ALL', sort: AdminApi.ORDER_SORT_DEFAULT, page: 1 },
     // WhatsApp overrides (template id -> body), the two editable lists and the
-    // bank accounts buyers may be told to transfer to.
+    // buyer-facing payment destinations.
     messageTemplates: {},
     settingsLoaded: false,   // false after a failed trip/settings read
     templatesLoaded: false,  // false when the overrides could not be read
     lookups: { categories: [], couriers: [] },
-    bankAccounts: [],
     paymentChannels: [],
-    editingBankId: null,
     editingId: null,
     // Ringkasan (0.35.0). `dashboardSupported` is tri-state: null until the
     // first read answers, so a network blip never claims the RPC is missing.
@@ -1578,9 +1504,7 @@ const AdminStore = (() => {
       settingsLoaded: false,
       templatesLoaded: false,
       lookups: { categories: [], couriers: [] },
-      bankAccounts: [],
       paymentChannels: [],
-      editingBankId: null,
       editingId: null,
       loaded: false,
     });
@@ -1662,10 +1586,6 @@ const AdminUI = (() => {
       'panel-kurir', 'courier-note', 'courier-form', 'courier-new', 'courier-add',
       'courier-list', 'courier-error', 'couriers-count', 'couriers-empty',
       'courier-default', 'courier-default-note', 'courier-default-error', 'courier-limit-note',
-      'panel-bank', 'bank-note', 'bank-form', 'bank-form-title', 'bank-cancel', 'bank-id',
-      'bank-name', 'bank-holder', 'bank-holder-note', 'bank-number', 'bank-limit-note',
-      'bank-error', 'bank-error-text', 'bank-submit',
-      'bank-submit-spinner', 'bank-submit-label', 'banks-count', 'banks-body', 'banks-empty',
       'panel-metode', 'channel-note', 'channel-form', 'channel-form-title', 'channel-cancel',
       'channel-id', 'channel-kind', 'channel-provider', 'channel-label', 'channel-number',
       'channel-holder', 'channel-instructions', 'channel-active', 'channel-sort',
@@ -1731,7 +1651,7 @@ const AdminUI = (() => {
       ringkasan: els.panelRingkasan,
       trip: els.panelTrip, produk: els.panelProduk, pesanan: els.panelPesanan,
       pesan: els.panelPesan, kategori: els.panelKategori, kurir: els.panelKurir,
-      bank: els.panelBank, setting: els.panelSetting, tampilan: els.panelTampilan,
+      setting: els.panelSetting, tampilan: els.panelTampilan,
       metode: els.panelMetode,
     };
   };
@@ -1756,6 +1676,8 @@ const AdminUI = (() => {
   };
 
   const selectTab = (name) => {
+    const target = els.tabs.find((tab) => tab.dataset.tab === name);
+    if (target?.hidden) return;
     Object.entries(els.panels).forEach(([key, panel]) => panel?.classList.toggle('hidden', key !== name));
     els.tabs.forEach((tab) => tab.setAttribute('aria-selected', String(tab.dataset.tab === name)));
   };
@@ -2378,10 +2300,10 @@ const AdminUI = (() => {
     const lookup = new URL('cek.html', window.location.href);
     lookup.searchParams.set('kode', code);
 
-    const banks = (AdminStore.get().bankAccounts ?? [])
-      .filter((bank) => Number(bank?.selected_rank) > 0)
-      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank));
-    const bankLabels = banks.map(formatBankAccount).filter(Boolean);
+    // From 0.39.0 the order snapshot is the only destination. The old
+    // akun_bank tokens stay as aliases for saved overrides (0.40 removes them).
+    const channel = normalizePaymentChannel(order?.payment_channel);
+    const channelLabel = channel ? formatPaymentChannel(channel) : '';
 
     // Additional fees are embedded on the order when 0.24.0 is applied. Before
     // that the token reads "—" rather than claiming a false Rp 0.
@@ -2414,9 +2336,12 @@ const AdminUI = (() => {
         rincian_biaya: feeRows ? (feeBreakdown || '—') : '—',
         dibayar: formatRupiah(settledOrder ? totalAmount : order?.dp_amount),
         sisa: formatRupiah(outstanding ? order?.remaining_amount : 0),
-        akun_bank: formatBankAccounts(banks),
-        akun_bank_1: bankLabels[0] ?? '',
-        akun_bank_2: bankLabels[1] ?? '',
+        ...legacyBankTokens(channel),
+        metode_pembayaran: channelLabel || '—',
+        instruksi_pembayaran: channel ? paymentChannelInstructions(channel) : '—',
+        qris_url: channel?.kind === PAYMENT_CHANNEL_KINDS.QRIS && channel.qrImageUrl
+          ? channel.qrImageUrl
+          : '—',
         kurir: String(order?.courier ?? '—'),
         resi: String(order?.tracking_number ?? '').trim() || '—',
         // A resi without a URL is allowed, so the default template must still
@@ -3253,7 +3178,7 @@ const AdminUI = (() => {
       || Boolean(sanitizeFilterTerm(search));
 
     const pending = Math.max(0, Math.trunc(Number(meta.pending) || 0));
-    // The store notifies for unrelated changes (templates, banks, lookups). Do
+    // The store notifies for unrelated changes (templates, lookups). Do
     // not rebuild the rows then: it would discard a staged status or message.
     const sameRender = lastOrdersRender
       && lastOrdersRender.orders === orders
@@ -3376,17 +3301,6 @@ const AdminUI = (() => {
     els.productCancel.classList.add('hidden');
     els.productsBody.replaceChildren();
     els.ordersBody.replaceChildren();
-    // Bank rows and the bank form are PII too: a hidden dashboard must not
-    // leave account numbers in the DOM for the next session to find.
-    bankRows = [];
-    els.banksBody?.replaceChildren();
-    els.bankForm?.reset();
-    if (els.bankId) els.bankId.value = '';
-    if (els.bankFormTitle) els.bankFormTitle.textContent = 'Tambah Bank';
-    if (els.bankSubmitLabel) els.bankSubmitLabel.textContent = 'Tambah bank';
-    els.bankCancel?.classList.add('hidden');
-    if (els.banksCount) els.banksCount.textContent = '';
-    els.banksEmpty?.classList.add('hidden');
     // Same rule for payment destinations: a provider label or account number
     // must not survive a sign-out in the hidden panel.
     channelRows = [];
@@ -3414,7 +3328,6 @@ const AdminUI = (() => {
     els.couriersEmpty?.classList.add('hidden');
     els.templatesList?.replaceChildren();
     if (els.templatesList) els.templatesList.dataset.stamp = '';
-    showBankError('');
     showTemplatesError('');
     showLookupError('categories', '');
     showLookupError('couriers', '');
@@ -3596,178 +3509,6 @@ const AdminUI = (() => {
     if (els.tripStartTimezone) els.tripStartTimezone.disabled = !enabled;
     setMigrationNote(els.tripTimezoneNote, els.tplTripTimezoneNote, !enabled);
     setMigrationNote(els.tripStartTimezoneNote, els.tplTripTimezoneNote, !enabled);
-  };
-
-  /* ----------------------------------------------------------- bank accounts */
-  const showBankError = (message) => {
-    const text = String(message ?? '').trim();
-    els.bankError?.classList.toggle('hidden', !text);
-    if (els.bankErrorText) els.bankErrorText.textContent = text;
-  };
-
-  let bankRows = [];
-
-  const syncBankFormState = () => {
-    const available = AdminApi.supportsBanks();
-    const holderAvailable = AdminApi.supportsBankHolder();
-    const editing = Boolean(String(els.bankId?.value ?? '').trim());
-    const atLimit = bankRows.length >= BANK_ACCOUNT_LIMIT;
-    const blocked = !available || (atLimit && !editing);
-    [els.bankName, els.bankNumber, els.bankSubmit].forEach((node) => {
-      if (node) node.disabled = blocked;
-    });
-    if (els.bankHolder) els.bankHolder.disabled = blocked || !holderAvailable;
-    if (els.bankLimitNote) {
-      const show = available && atLimit && !editing;
-      els.bankLimitNote.textContent = show
-        ? `Maksimal ${BANK_ACCOUNT_LIMIT} rekening bank. Hapus salah satu dulu untuk menambah rekening baru.`
-        : '';
-      els.bankLimitNote.classList.toggle('hidden', !show);
-    }
-  };
-
-  const setBankBusy = (busy) => {
-    if (els.bankSubmit) {
-      els.bankSubmit.disabled = busy;
-      els.bankSubmit.setAttribute('aria-busy', String(busy));
-    }
-    els.bankSubmitSpinner?.classList.toggle('hidden', !busy);
-    if (els.bankSubmitLabel) {
-      els.bankSubmitLabel.textContent = busy
-        ? 'Menyimpan…'
-        : (String(els.bankId?.value ?? '').trim() ? 'Simpan perubahan' : 'Tambah bank');
-    }
-    if (!busy) syncBankFormState();
-  };
-
-  const renderBankForm = (bank) => {
-    const editing = Boolean(bank?.id);
-    if (els.bankFormTitle) els.bankFormTitle.textContent = editing ? 'Ubah Bank' : 'Tambah Bank';
-    if (els.bankId) els.bankId.value = editing ? String(bank.id) : '';
-    if (els.bankName) els.bankName.value = editing ? String(bank.bank_name ?? '') : '';
-    if (els.bankHolder) els.bankHolder.value = editing ? String(bank.account_holder_name ?? '') : '';
-    if (els.bankNumber) els.bankNumber.value = editing ? String(bank.account_number ?? '') : '';
-    if (els.bankSubmitLabel) els.bankSubmitLabel.textContent = editing ? 'Simpan perubahan' : 'Tambah bank';
-    els.bankCancel?.classList.toggle('hidden', !editing);
-    showBankError('');
-    syncBankFormState();
-  };
-
-  const setBankHolderAvailable = (available) => {
-    if (els.bankHolderNote) {
-      els.bankHolderNote.textContent = available
-        ? ''
-        : 'Kolom nama nasabah belum ada. Jalankan supabase/migrations/0.19.0-bank-holder-courier-limits.sql; rekening tetap bisa diubah tanpa nama nasabah.';
-      els.bankHolderNote.classList.toggle('hidden', available);
-    }
-    syncBankFormState();
-  };
-
-  const setBankAvailable = (available) => {
-    if (els.bankNote) {
-      els.bankNote.textContent = available
-        ? ''
-        : 'Tabel rekening bank belum ada. Jalankan supabase/migrations/0.18.0-admin-timezone-bank-accounts.sql, lalu muat ulang.';
-      els.bankNote.classList.toggle('hidden', available);
-    }
-    if (available) {
-      renderBankList(bankRows);
-      return;
-    }
-    if (els.bankHolderNote) {
-      els.bankHolderNote.textContent = '';
-      els.bankHolderNote.classList.add('hidden');
-    }
-    [els.bankName, els.bankHolder, els.bankNumber, els.bankSubmit].forEach((node) => {
-      if (node) node.disabled = true;
-    });
-    els.banksBody?.querySelectorAll('input, button').forEach((node) => {
-      node.disabled = true;
-    });
-  };
-
-  const renderBankList = (rows) => {
-    if (!els.banksBody) return;
-    const list = Array.isArray(rows) ? rows : [];
-    bankRows = list;
-    const selected = list.filter((row) => Number(row?.selected_rank) > 0);
-    if (els.banksCount) {
-      els.banksCount.textContent = list.length
-        ? `${list.length}/${BANK_ACCOUNT_LIMIT} rekening · ${selected.length}/2 ditampilkan`
-        : '';
-    }
-    els.banksEmpty?.classList.toggle('hidden', list.length > 0);
-
-    const fragment = document.createDocumentFragment();
-    list.forEach((bank) => {
-      const row = document.createElement('tr');
-      row.className = 'border-t border-slate-100 align-middle';
-      row.dataset.bankId = String(bank.id ?? '');
-
-      const name = document.createElement('td');
-      name.className = 'px-3 py-3';
-      const nameText = document.createElement('p');
-      nameText.className = 'text-sm font-semibold text-slate-800';
-      nameText.textContent = String(bank.bank_name ?? '—');
-      const numberText = document.createElement('p');
-      numberText.className = 'font-mono text-[11px] text-slate-500';
-      numberText.textContent = String(bank.account_number ?? '');
-      name.append(nameText, numberText);
-      // On a 0.18.0 database the column does not exist; do not imply every
-      // account is missing data the panel cannot store.
-      if (AdminApi.supportsBankHolder()) {
-        const holderText = document.createElement('p');
-        holderText.className = 'text-[11px] text-slate-500';
-        holderText.textContent = String(bank.account_holder_name ?? '').trim()
-          ? `a.n. ${String(bank.account_holder_name).trim()}`
-          : 'Nama nasabah belum diisi';
-        name.append(holderText);
-      }
-
-      const selectedCell = document.createElement('td');
-      selectedCell.className = 'px-3 py-3';
-      const label = document.createElement('label');
-      label.className = 'inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600';
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.className = 'h-4 w-4 accent-brand-600';
-      checkbox.dataset.bankSelect = '';
-      const active = Number(bank.selected_rank) > 0;
-      checkbox.checked = active;
-      checkbox.disabled = !AdminApi.supportsBanks();
-      checkbox.setAttribute('aria-label', `Tampilkan ${String(bank.bank_name ?? 'bank')} ke pembeli`);
-      const selectedText = document.createElement('span');
-      selectedText.textContent = checkbox.checked ? 'Ditampilkan' : 'Disembunyikan';
-      label.append(checkbox, selectedText);
-      selectedCell.append(label);
-
-      const actions = document.createElement('td');
-      actions.className = 'whitespace-nowrap px-3 py-3 text-right';
-      const edit = document.createElement('button');
-      edit.type = 'button';
-      edit.className = 'btn-ghost px-3 py-1.5 text-xs';
-      edit.dataset.bankAction = 'edit';
-      edit.textContent = 'Ubah';
-      edit.disabled = !AdminApi.supportsBanks();
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'btn-danger px-3 py-1.5 text-xs';
-      remove.dataset.bankAction = 'delete';
-      remove.textContent = 'Hapus';
-      remove.disabled = !AdminApi.supportsBanks() || active;
-      remove.title = active ? 'Matikan ("Disembunyikan") dulu sebelum menghapus rekening ini.' : '';
-      remove.setAttribute(
-        'aria-label',
-        active ? 'Rekening aktif, matikan dulu sebelum menghapus' : 'Hapus rekening bank'
-      );
-      actions.append(edit, remove);
-
-      row.append(name, selectedCell, actions);
-      fragment.append(row);
-    });
-
-    els.banksBody.replaceChildren(fragment);
-    syncBankFormState();
   };
 
   let channelRows = [];
@@ -4882,6 +4623,12 @@ const AdminUI = (() => {
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Skema: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.paymentChannelText) {
+      totals.append(invoiceRow('Metode', summary.paymentChannelText));
+    }
+    if (summary.paymentChannelKind === PAYMENT_CHANNEL_KINDS.QRIS && summary.paymentChannel?.qrImageUrl) {
+      totals.append(invoiceRow('Gambar QRIS', summary.paymentChannel.qrImageUrl));
+    }
     if (summary.settled && summary.settledAt) {
       totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt, { timeZone: summary.timeZone })));
     }
@@ -5228,12 +4975,6 @@ const AdminUI = (() => {
     setTimezoneAvailable,
     setTripTimezoneAvailable,
     setTimezoneMode,
-    showBankError,
-    setBankBusy,
-    renderBankForm,
-    setBankAvailable,
-    setBankHolderAvailable,
-    renderBankList,
     showChannelError,
     setChannelBusy,
     renderChannelForm,
@@ -5331,7 +5072,7 @@ const AdminApp = (() => {
   const { els } = AdminUI;
   const busy = {
     login: false, trip: false, startTrip: false, settings: false, branding: false,
-    product: false, copy: false, orders: false, bank: false, defaultCourier: false,
+    product: false, copy: false, orders: false, defaultCourier: false,
     channel: false,
   };
   let authSubscription = null;
@@ -5390,7 +5131,6 @@ const AdminApp = (() => {
       scalingSupported: state.tripScalingSupported || AdminApi.supportsTripScaling(),
       scalingMissing: AdminApi.tripScalingMissing(),
     });
-    AdminUI.renderBankList(state.bankAccounts);
     AdminUI.renderCourierDefaultOptions();
     AdminUI.renderLookupList('couriers', state.lookups.couriers, {
       defaultCourier: state.trip?.default_courier,
@@ -5452,8 +5192,6 @@ const AdminApp = (() => {
     if (code === 'PGRST202') {
       return 'Fungsi database belum diperbarui. Jalankan ulang supabase/schema.sql di Supabase.';
     }
-    if (error?.hint === 'BANK_NOT_FOUND') return 'Rekening bank sudah tidak ada. Muat ulang halaman.';
-    if (error?.hint === 'BANK_LIMIT_REACHED') return 'Maksimal 5 rekening bank. Hapus salah satu dulu.';
     if (error?.hint === 'BANK_ACTIVE') return 'Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.';
     if (error?.hint === 'COURIER_LIMIT_REACHED') return 'Maksimal 10 kurir. Hapus salah satu dulu.';
     if (error?.hint === 'COURIER_NOT_FOUND') return 'Kurir tidak ada di daftar kurir. Tambahkan dulu di tab Kurir.';
@@ -5537,7 +5275,7 @@ const AdminApp = (() => {
 
     // The capability probe runs alongside the reads so the first paint already
     // knows whether this database can store Disiapkan, tracking and templates.
-    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, banksResult, channelsResult, dashboardResult] = await Promise.allSettled([
+    const [probe, tripResult, productsResult, countsResult, ordersResult, tripsResult, tripOptionsResult, channelsResult, dashboardResult] = await Promise.allSettled([
       AdminApi.probeFeatures(),
       AdminApi.fetchTrip(),
       AdminApi.fetchProducts({ ...productsQuery, archived: view === 'archived', limit: AdminApi.PRODUCT_PAGE_SIZE, offset: productOffset }),
@@ -5545,7 +5283,6 @@ const AdminApp = (() => {
       AdminApi.fetchOrders(AdminStore.get().ordersQuery),
       AdminApi.fetchTrips({ search: tripsQuery.search, limit: AdminApi.TRIP_PAGE_SIZE, offset: tripOffset, includeArchived: tripsQuery.includeArchived }),
       AdminApi.fetchTrips({ limit: AdminApi.TRIP_OPTION_LIMIT, includeArchived: true }),
-      AdminApi.fetchBankAccounts(),
       AdminApi.fetchPaymentChannels(),
       AdminApi.fetchDashboard({ tripId: dashboardTripId }),
     ]);
@@ -5554,7 +5291,7 @@ const AdminApp = (() => {
     if (!session || AdminStore.get().session !== session) return;
     const features = probe.status === 'fulfilled'
       ? probe.value
-      : { tracking: false, templates: false, taxonomy: false, banks: false, tripTimezone: false, orderTimezone: false };
+      : { tracking: false, templates: false, taxonomy: false, tripTimezone: false, orderTimezone: false };
 
     const trip = tripResult.status === 'fulfilled' ? tripResult.value : null;
     const orders =
@@ -5582,7 +5319,6 @@ const AdminApp = (() => {
     // The orders select is the authority: a failed trips read must not claim
     // 0.11.0 is missing when the columns answered.
     const attribution = orders.attribution !== false;
-    const bankAccounts = banksResult.status === 'fulfilled' ? banksResult.value : [];
     const paymentChannels = channelsResult.status === 'fulfilled' ? channelsResult.value : [];
     const paymentChannelsSupported = channelsResult.status === 'fulfilled';
     const activeTotal = countsResult.status === 'fulfilled'
@@ -5635,7 +5371,6 @@ const AdminApp = (() => {
       ...productState,
       ...orderState,
       ...dashboardState,
-      bankAccounts,
       paymentChannels,
       loaded: true,
     });
@@ -5682,9 +5417,6 @@ const AdminApp = (() => {
     AdminUI.renderOrderFilterOptions();
     AdminUI.setTemplatesAvailable(features.templates);
     AdminUI.setTaxonomyAvailable(features.taxonomy);
-    AdminUI.setBankAvailable(features.banks);
-    if (features.banks) AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
-    AdminUI.renderBankList(bankAccounts);
     AdminUI.setChannelAvailable(paymentChannelsSupported);
     AdminUI.renderChannelList(paymentChannels, tripForForm?.default_payment_channel ?? null);
 
@@ -7323,192 +7055,6 @@ const AdminApp = (() => {
     }
   };
 
-  /* ------------------------------------------------------------ bank accounts */
-  const refreshBanks = async () => {
-    if (!AdminApi.supportsBanks()) return;
-    const session = AdminStore.get().session;
-    if (!session) return;
-    try {
-      const rows = await AdminApi.fetchBankAccounts();
-      if (AdminStore.get().session !== session) return;
-      AdminStore.set({ bankAccounts: rows });
-      AdminUI.setBankHolderAvailable(AdminApi.supportsBankHolder());
-      AdminUI.renderBankList(rows);
-    } catch (error) {
-      if (AdminStore.get().session !== session) return;
-      console.error('[Admin] fetchBankAccounts failed', error);
-      AdminUI.showBankError(mapDbError(error));
-    }
-  };
-
-  const readBankForm = () => {
-    const name = String(els.bankName?.value ?? '').trim();
-    const holder = String(els.bankHolder?.value ?? '').trim();
-    const number = String(els.bankNumber?.value ?? '').trim();
-    const holderRequired = AdminApi.supportsBankHolder();
-    if (name.length < 1 || name.length > 60) {
-      return { ok: false, message: 'Nama bank harus 1-60 karakter.', focus: els.bankName };
-    }
-    if (holderRequired && (holder.length < 1 || holder.length > 80)) {
-      return { ok: false, message: 'Nama nasabah harus 1-80 karakter.', focus: els.bankHolder };
-    }
-    if (number.length < 4 || number.length > 40) {
-      return { ok: false, message: 'Nomor rekening harus 4-40 karakter.', focus: els.bankNumber };
-    }
-    return {
-      ok: true,
-      patch: {
-        bank_name: name,
-        account_number: number,
-        ...(holderRequired ? { account_holder_name: holder } : {}),
-      },
-    };
-  };
-
-  const handleBankSubmit = async (event) => {
-    event.preventDefault();
-    if (!AdminApi.supportsBanks() || busy.bank) return;
-
-    const values = readBankForm();
-    if (!values.ok) {
-      AdminUI.showBankError(values.message);
-      values.focus?.focus();
-      return;
-    }
-
-    const id = String(els.bankId?.value ?? '').trim();
-    if (!id && AdminStore.get().bankAccounts.length >= BANK_ACCOUNT_LIMIT) {
-      AdminUI.showBankError(`Maksimal ${BANK_ACCOUNT_LIMIT} rekening bank. Hapus salah satu dulu.`);
-      return;
-    }
-    busy.bank = true;
-    AdminUI.setBankBusy(true);
-    AdminUI.showBankError('');
-
-    try {
-      if (id) await AdminApi.updateBankAccount(id, values.patch);
-      else await AdminApi.createBankAccount(values.patch);
-      AdminStore.set({ editingBankId: null });
-      AdminUI.renderBankForm(null);
-      await refreshBanks();
-      AdminUI.showToast(id ? 'Rekening bank diperbarui.' : 'Rekening bank ditambahkan.', 'success');
-    } catch (error) {
-      console.error('[Admin] save bank failed', error);
-      AdminUI.showBankError(mapDbError(error));
-    } finally {
-      busy.bank = false;
-      AdminUI.setBankBusy(false);
-    }
-  };
-
-  const startEditBank = (bankId) => {
-    const bank = AdminStore.get().bankAccounts.find((item) => item.id === bankId);
-    if (!bank) {
-      AdminUI.showToast('Rekening bank tidak ditemukan. Muat ulang halaman.', 'error');
-      return;
-    }
-    AdminStore.set({ editingBankId: bank.id });
-    AdminUI.renderBankForm(bank);
-    AdminUI.selectTab('bank');
-    els.bankForm?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    window.setTimeout(() => els.bankName?.focus(), 220);
-  };
-
-  const cancelEditBank = () => {
-    AdminStore.set({ editingBankId: null });
-    AdminUI.renderBankForm(null);
-  };
-
-  const resetBankDeleteButton = (button) => {
-    delete button.dataset.armed;
-    button.textContent = 'Hapus';
-    button.classList.remove('!border-rose-600', '!bg-rose-600', '!text-white');
-    button.setAttribute('aria-label', 'Hapus rekening bank');
-  };
-
-  const armBankDeleteButton = (button) => {
-    button.dataset.armed = '1';
-    button.textContent = 'Yakin?';
-    button.classList.add('!border-rose-600', '!bg-rose-600', '!text-white');
-    button.setAttribute('aria-label', 'Klik lagi untuk menghapus rekening bank');
-    window.setTimeout(() => {
-      if (button.isConnected && button.dataset.armed === '1') resetBankDeleteButton(button);
-    }, 4000);
-  };
-
-  const deleteBank = async (bankId, button) => {
-    const bank = AdminStore.get().bankAccounts.find((item) => item.id === bankId);
-    if (Number(bank?.selected_rank) > 0) {
-      AdminUI.showBankError('Rekening ini sedang ditampilkan. Matikan dulu sebelum menghapusnya.');
-      return;
-    }
-    if (button?.disabled) return;
-    if (button) {
-      button.disabled = true;
-      button.setAttribute('aria-busy', 'true');
-    }
-    try {
-      await AdminApi.deleteBankAccount(bankId);
-      if (AdminStore.get().editingBankId === bankId) {
-        AdminStore.set({ editingBankId: null });
-        AdminUI.renderBankForm(null);
-      }
-      await refreshBanks();
-      AdminUI.showToast('Rekening bank dihapus.', 'success');
-    } catch (error) {
-      console.error('[Admin] deleteBankAccount failed', error);
-      AdminUI.showBankError(mapDbError(error));
-      if (button) {
-        button.disabled = false;
-        resetBankDeleteButton(button);
-      }
-    }
-  };
-
-  const handleBankSelection = async (checkbox) => {
-    const bankId = checkbox.closest('[data-bank-id]')?.dataset.bankId;
-    if (!bankId || !AdminApi.supportsBanks()) return;
-
-    const selected = AdminStore.get().bankAccounts
-      .filter((bank) => Number(bank.selected_rank) > 0)
-      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
-      .map((bank) => bank.id);
-    let ids = selected.filter((id) => id !== bankId);
-    if (checkbox.checked) ids = [...ids, bankId];
-
-    if (ids.length > 2) {
-      checkbox.checked = false;
-      AdminUI.showBankError('Maksimal 2 rekening bank yang bisa ditampilkan. Matikan salah satu dulu.');
-      return;
-    }
-
-    // One request at a time: two quick ticks would each send the old selection
-    // plus their own id, and the slower answer would overwrite the other.
-    const setBoxesDisabled = (disabled) => {
-      els.banksBody?.querySelectorAll('[data-bank-select]').forEach((node) => {
-        node.disabled = disabled;
-      });
-    };
-    const session = AdminStore.get().session;
-    if (!session) return;
-    setBoxesDisabled(true);
-    try {
-      const rows = await AdminApi.saveBankSelection(ids);
-      if (AdminStore.get().session !== session) return;
-      AdminStore.set({ bankAccounts: rows });
-      AdminUI.renderBankList(rows);
-      AdminUI.showBankError('');
-      AdminUI.showToast(ids.length ? 'Pilihan rekening bank disimpan.' : 'Tidak ada rekening yang ditampilkan.', 'success');
-    } catch (error) {
-      if (AdminStore.get().session !== session) return;
-      console.error('[Admin] saveBankSelection failed', error);
-      checkbox.checked = !checkbox.checked;
-      AdminUI.showBankError(mapDbError(error));
-    } finally {
-      setBoxesDisabled(!AdminApi.supportsBanks());
-    }
-  };
-
   /* ------------------------------------------------------ payment channels */
   const refreshChannels = async () => {
     const session = AdminStore.get().session;
@@ -8577,24 +8123,6 @@ const AdminApp = (() => {
     els.copyAll?.addEventListener('change', () => AdminUI.setCopyAll(els.copyAll.checked));
     els.copyList?.addEventListener('change', (event) => {
       if (event.target.closest('[data-copy-check]')) AdminUI.syncCopySubmit();
-    });
-
-    els.bankForm?.addEventListener('submit', handleBankSubmit);
-    els.bankCancel?.addEventListener('click', cancelEditBank);
-    els.banksBody?.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-bank-action]');
-      if (!button) return;
-      const bankId = button.closest('[data-bank-id]')?.dataset.bankId;
-      if (!bankId) return;
-      if (button.dataset.bankAction === 'edit') startEditBank(bankId);
-      else if (button.dataset.bankAction === 'delete') {
-        if (button.dataset.armed === '1') deleteBank(bankId, button);
-        else armBankDeleteButton(button);
-      }
-    });
-    els.banksBody?.addEventListener('change', (event) => {
-      const checkbox = event.target.closest('[data-bank-select]');
-      if (checkbox) handleBankSelection(checkbox);
     });
 
     els.channelForm?.addEventListener('submit', handleChannelSubmit);

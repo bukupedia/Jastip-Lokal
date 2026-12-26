@@ -61,7 +61,7 @@ const configCtx = vm.createContext({
   window: { location: { href: 'https://example.test/' } },
 });
 vm.runInContext(
-  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, paymentState, PAYMENT_STATE_LABELS, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, formatBankAccount, formatBankAccounts, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS };`,
+  `${configSrc}\n;globalThis.__c = { calcDp, calcAmountDue, PAYMENT, normalizePaymentScheme, isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, formatDateTimeId, formatRelativeDays, formatCountdown, formatTripCountdown, quotaAvailableForCapacity, statusLabel, statusHint, statusTargets, ORDER_STATUS_LABELS, ORDER_STATUS_SHORT, ORDER_STATUS_FLOW, sanitizeFilterTerm, pageBounds, sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, paymentState, PAYMENT_STATE_LABELS, COURIERS, COURIER_DEFAULT, COURIER_MANUAL_PICKUP, COURIER_MANUAL_DELIVERY, isManualCourier, courierHint, manualCourierTrackingLabel, MESSAGE_TEMPLATES, MESSAGE_TOKENS, MESSAGE_TEMPLATE_MAX, MESSAGE_RENDER_MAX, CUSTOM_MESSAGE_ID, renderMessageTemplate, messageTemplateBody, messageTemplateFor, findMessageTemplate, messageTemplateApplies, messageTemplatesForOrder, messageOptionsForOrder, unknownMessageTokens, hasOutstandingBalance, hasAdditionalFees, feeReceiptUrl, termsVersion, normalizeTrackingNumber, isValidTrackingUrl, normalizeTrackingUrl, isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone, timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel, timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput, debounce, tripCode, normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref, hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS };`,
   configCtx
 );
 const {
@@ -79,7 +79,7 @@ const {
   isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
   timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
   timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
-  formatBankAccount, formatBankAccounts, debounce, tripCode,
+  debounce, tripCode,
   sumAdditionalFees, invoiceSummary, invoiceText, formatRupiah, paymentState, PAYMENT_STATE_LABELS,
   normalizeBranding, buildBrandTitle, sanitizeFaClass, normalizeTheme, faviconHref,
   hexToRgbTriplet, THEMES, DEFAULT_THEME, THEME_ALIASES, DEFAULT_BRANDING, BRANDING_LIMITS,
@@ -423,8 +423,10 @@ check('duplicate cart lines are merged before checkout', () => {
   assert.deepEqual({ ...cart[1] }, { id: 'b', qty: 1, notes: '' });
 });
 
-check('the transfer list is capped at two accounts', () => {
-  assert.match(appSrc, /\.slice\(0, 2\)\s*\.map\(\(bank\) => \(\{ bank, label: formatBankAccount\(bank\) \}\)\)/);
+check('the storefront renders the selected payment channel, not a bank list', () => {
+  assert.match(appSrc, /const renderPaymentChannels = \(\{ channels, selectedId, supported \}\) =>/);
+  assert.match(appSrc, /Store\.setPaymentChannel\(radio\.value\)/);
+  assert.doesNotMatch(appSrc, /bank_accounts/, 'the legacy table is gone in 0.39.0');
 });
 
 check('the admin WhatsApp link needs a valid mobile number', () => {
@@ -1011,7 +1013,7 @@ check('the order list sorts in the query, not on the page', () => {
   assert.ok(!/COURIER_ASC|COURIER_DESC/.test(adminSrc), 'courier is a filter, not a sort');
 
   // Re-sorting the loaded rows would order 25 of N; the request must do it.
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone, withChannel) => {');
   assert.ok(/sortBy\.forEach\(\(\[column, ascending\]\)/.test(pageBlock), 'the sort must reach PostgREST');
   assert.ok(/range\(from, to\)/.test(pageBlock), 'sorting must not bypass paging');
   assert.ok(!/rows\.sort\(|list\.sort\(/.test(adminSrc), 'no client-side sort of a single page');
@@ -1034,7 +1036,7 @@ check('the courier filter narrows the query', () => {
   assert.ok(/courierList\(\)/.test(builder), 'the options must come from the editable courier list');
   assert.ok(/Semua kurir/.test(builder), 'the clear choice must be there');
 
-  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone) => {');
+  const pageBlock = blockAt(adminSrc, 'const buildPage = (withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone, withChannel) => {');
   assert.ok(/if \(courier !== 'ALL'\) request = request\.eq\('courier', courier\)/.test(pageBlock),
     'the filter must narrow the request, not the rows on screen');
   assert.ok(/const courier = String\(query\.courier \|\| 'ALL'\)/.test(adminSrc), 'read from the query');
@@ -1234,13 +1236,13 @@ check('the order list still renders without 0.11.0 or 0.15.0', () => {
   );
   assert.match(
     adminSrc,
-    /addAttempt\(withTrip, withTracking, withFees, withReceipts, withSettlement, withOrderTimezone\)/,
-    'the attempt builder must carry every optional pair, including the 0.37.0 zone'
+    /candidate\.withOrderTimezone, candidate\.withChannel,/,
+    'the attempt ladder must carry every optional pair, including the 0.39.0 channel snapshot'
   );
-  assert.match(adminSrc, /const feeOptions = !canFees/, 'the fallback ladder must include the oldest shape');
+  assert.match(adminSrc, /withFees: false, withTracking: false, withTrip: false \}/, 'the fallback ladder must include the oldest shape');
   assert.match(
     adminSrc,
-    /isMissingSchema\(pageResult\.error\)[\s\S]*buildPage\(\s*chosen\.withTrip, chosen\.withTracking,\s*chosen\.withFees, chosen\.withReceipts,\s*chosen\.withSettlement, chosen\.withOrderTimezone\s*\)/,
+    /isMissingSchema\(pageResult\.error\)[\s\S]*chosen = attempts\[index\][\s\S]*runAttempt\(chosen\)/,
     'a missing column must retry, not blank the panel'
   );
   assert.match(adminSrc, /trackingColumns = chosen\.withTracking/, 'the successful shape is remembered');
@@ -1771,6 +1773,7 @@ section('default payment method');
 const adminDoc = new JSDOM(adminHtml).window.document;
 const schemeMigration = read('supabase/migrations/0.14.0-default-payment-scheme.sql');
 const seedSql = read('supabase/seed.sql');
+const resetSql = read('supabase/reset-demo.sql');
 
 check('a scheme value can only ever be DP or FULL', () => {
   assert.equal(normalizePaymentScheme('FULL'), PAYMENT.FULL);
@@ -2385,11 +2388,12 @@ check('store-wide saves repaint the timezone-sensitive trip filter', () => {
     'trip labels carry formatted dates');
 });
 
-check('sign-out wipes bank PII and the render stamps', () => {
+check('sign-out wipes payment-destination PII and the render stamps', () => {
   const clear = blockAt(adminSrc, 'const clearSensitive = () => {');
-  assert.match(clear, /bankRows = \[\]/);
-  assert.match(clear, /banksBody\?\.replaceChildren\(\)/);
-  assert.match(clear, /bankForm\?\.reset\(\)/);
+  assert.match(clear, /channelRows = \[\]/);
+  assert.match(clear, /channelsBody\?\.replaceChildren\(\)/);
+  assert.match(clear, /channelForm\?\.reset\(\)/);
+  assert.doesNotMatch(clear, /bank/i, 'the retired roster has nothing left to wipe');
   assert.match(clear, /categoryList\.dataset\.stamp = ''/);
   assert.match(clear, /courierList\.dataset\.stamp = ''/);
   assert.match(clear, /templatesList\.dataset\.stamp = ''/);
@@ -2731,166 +2735,80 @@ check('the order-code date follows the active trip zone with a WIB fallback', ()
 });
 
 /* ==========================================================================
- * Bank accounts
+ * Retired bank roster (0.39.0)
  * ==========================================================================*/
-section('bank accounts');
+section('retired bank roster (0.39.0)');
 
-check('bank labels are combined without inventing a bank', () => {
-  assert.equal(formatBankAccount({ bank_name: 'BCA', account_number: '1234567890' }), 'BCA 1234567890');
-  assert.equal(formatBankAccount({ bank_name: '', account_number: '123' }), '123');
-  assert.equal(formatBankAccount({}), '');
-  assert.equal(formatBankAccounts([]), 'rekening admin');
-  assert.equal(
-    formatBankAccounts([{ bank_name: 'BCA', account_number: '1' }, { bank_name: 'Mandiri', account_number: '2' }]),
-    'BCA 1 / Mandiri 2'
-  );
-  assert.equal(formatBankAccounts([{}, { bank_name: 'BCA', account_number: '1' }]), 'BCA 1');
+check('the schema no longer creates the legacy bank table', () => {
+  assert.doesNotMatch(schemaSrc, /create table if not exists public\.bank_accounts/);
+  assert.doesNotMatch(schemaSrc, /admin_set_bank_selection/);
+  assert.doesNotMatch(schemaSrc, /enforce_bank_account_limit/);
+  assert.doesNotMatch(schemaSrc, /grant select on public\.bank_accounts/);
 });
 
-check('the bank table and its two-account guard are in the schema and migration', () => {
-  for (const sql of [schemaSrc, migration018]) {
-    assert.match(sql, /create table if not exists public\.bank_accounts/);
-    assert.match(sql, /selected_rank\s+smallint/);
-    assert.match(sql, /create unique index if not exists bank_accounts_selected_rank_idx/);
-    assert.match(sql, /admin_set_bank_selection/);
-  }
-  assert.match(schemaSrc, /alter table public\.bank_accounts enable row level security/);
-  assert.match(schemaSrc, /bank_accounts_public_read[\s\S]{0,120}to anon, authenticated[\s\S]{0,80}using \(selected_rank is not null\)/);
-  assert.match(schemaSrc, /grant select on public\.bank_accounts to anon, authenticated/);
+check('the 0.39.0 migration copies leftovers before dropping the table', () => {
+  const sql = read('supabase/migrations/0.39.0-retire-bank-accounts.sql');
+  assert.match(sql, /to_regclass\('public\.bank_accounts'\) is null[\s\S]{0,40}return/);
+  assert.match(sql, /insert into public\.payment_channels/);
+  assert.match(sql, /where not exists \(\s*select 1 from public\.payment_channels/);
+  assert.match(sql, /BANK_NOT_MIGRATED/);
+  assert.match(sql, /drop table if exists public\.bank_accounts;/);
+  assert.match(sql, /drop function if exists public\.admin_set_bank_selection\(uuid\[\]\)/);
 });
 
-check('only an admin can change the selected accounts', () => {
-  const fn = sqlBlock(migration018, 'create or replace function public.admin_set_bank_selection');
-  assert.ok(fn, 'the selection RPC must exist');
-  assert.match(fn, /perform public\.assert_admin\(\)/);
-  assert.match(fn, /v_count > 2/, 'more than two ids is rejected');
-  assert.match(fn, /selected_rank = null/, 'old ranks are cleared first');
-  assert.match(fn, /selected_rank = 1 where id = p_ids\[1\]/);
-  assert.match(fn, /selected_rank = 2 where id = p_ids\[2\]/);
-  assert.match(migration018, /revoke all on function public\.admin_set_bank_selection\(uuid\[\]\)[\s\S]{0,120}from public, anon, authenticated, service_role/);
+check('the 0.38.0 backfill stays replayable on a 0.39.0 database', () => {
+  assert.match(migration038, /if to_regclass\('public\.bank_accounts'\) is not null/);
+  assert.match(migration038, /execute 'grant select on public\.bank_accounts to anon, authenticated'/);
 });
 
-check('the admin Bank tab is a form plus a list, like Produk', () => {
-  const bankDoc = new JSDOM(adminHtml).window.document;
-  assert.ok(bankDoc.getElementById('tab-bank'));
-  assert.ok(bankDoc.getElementById('panel-bank'));
-  assert.ok(bankDoc.getElementById('bank-form'));
-  assert.ok(bankDoc.getElementById('bank-name'));
-  assert.ok(bankDoc.getElementById('bank-number'));
-  assert.ok(bankDoc.getElementById('banks-body'));
-  assert.match(adminSrc, /const handleBankSubmit = async \(event\) =>/);
-  assert.match(adminSrc, /await AdminApi\.createBankAccount/);
-  assert.match(adminSrc, /await AdminApi\.updateBankAccount/);
-  assert.match(adminSrc, /await AdminApi\.deleteBankAccount/);
-  assert.match(adminSrc, /await AdminApi\.saveBankSelection/);
-  assert.match(adminSrc, /Maksimal 2 rekening bank/);
+check('the admin no longer ships a Bank tab or table reads', () => {
+  const doc = new JSDOM(adminHtml).window.document;
+  assert.equal(doc.getElementById('tab-bank'), null);
+  assert.equal(doc.getElementById('panel-bank'), null);
+  assert.equal(doc.getElementById('bank-form'), null);
+  assert.doesNotMatch(adminSrc, /from\('bank_accounts'\)/);
+  assert.doesNotMatch(adminSrc, /fetchBankAccounts/);
+  assert.doesNotMatch(adminSrc, /BANK_ACCOUNT_LIMIT/);
+  assert.ok(doc.getElementById('tab-metode'));
+  assert.equal(doc.getElementById('tab-metode').textContent.trim().endsWith('Pembayaran'), true);
 });
 
-check('the storefront shows selected banks and puts them in the WhatsApp message', () => {
-  const bankDoc = new JSDOM(html).window.document;
-  assert.ok(bankDoc.getElementById('checkout-banks'));
-  assert.ok(bankDoc.getElementById('checkout-bank-list'));
-  assert.match(appSrc, /const fetchBankAccounts = async \(\) =>/);
-  assert.match(appSrc, /bankAccounts: banksResult\.status === 'fulfilled' \? banksResult\.value : \[\]/);
-  assert.match(appSrc, /UI\.renderBankAccounts\(state\.bankAccounts\)/);
-  assert.match(appSrc, /renderSuccess\(order, Store\.getState\(\)\.trip, Store\.getState\(\)\.bankAccounts\)/);
-  assert.match(appSrc, /Transfer ke: \$\{bankLabels\.join\(' \/ '\)\}/);
+check('the storefront has no legacy transfer block', () => {
+  const doc = new JSDOM(html).window.document;
+  assert.equal(doc.getElementById('checkout-banks'), null);
+  assert.equal(doc.getElementById('checkout-bank-list'), null);
+  assert.doesNotMatch(appSrc, /renderBankAccounts/);
+  assert.match(appSrc, /Transfer ke: rekening admin/, 'a channel-less order still says where to pay');
 });
 
-check('payment templates can name the transfer account', () => {
+check('the seed and reset use payment channels', () => {
+  assert.match(seedSql, /insert into public\.payment_channels/);
+  assert.match(seedSql, /'QRIS'/);
+  assert.match(seedSql, /default_payment_channel/);
+  assert.doesNotMatch(seedSql, /public\.bank_accounts/);
+  assert.doesNotMatch(resetSql, /public\.bank_accounts/);
+  assert.match(resetSql, /delete from public\.payment_channels/);
+});
+
+check('payment templates can name the destination from the order snapshot', () => {
   const tokens = MESSAGE_TOKENS.map((entry) => entry.token);
-  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2']) {
+  for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2', 'metode_pembayaran']) {
     assert.ok(tokens.includes(token), `missing token: ${token}`);
   }
   for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
     const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
     assert.match(template.body, /\{\{akun_bank\}\}/, `${id} should tell the buyer where to transfer`);
   }
+  const link = blockAt(adminSrc, 'const buildContactLink = (order, digits, templateId) =>');
+  assert.match(link, /normalizePaymentChannel\(order\?\.payment_channel\)/);
+  assert.match(link, /\.\.\.legacyBankTokens\(channel\)/);
+  assert.doesNotMatch(link, /bankAccounts/);
 });
 
 /* ==========================================================================
- * Bank holder, account/courier limits, and default courier (0.19.0)
+ * Courier limits and default courier (0.19.0)
  * ==========================================================================*/
-section('bank holder and admin-owned limits');
-
-check('a holder name is printed after "a.n." and legacy rows still format', () => {
-  assert.equal(
-    formatBankAccount({ bank_name: 'BRI', account_number: '01234567890', account_holder_name: 'Budi Sudarsono' }),
-    'BRI 01234567890 a.n. Budi Sudarsono'
-  );
-  assert.equal(formatBankAccount({ bank_name: 'BCA', account_number: '123' }), 'BCA 123');
-  assert.equal(formatBankAccount({ account_holder_name: 'Budi' }), 'a.n. Budi');
-  assert.equal(formatBankAccount({}), '');
-});
-
-check('the holder column is added safely to an existing bank table', () => {
-  for (const sql of [schemaSrc, migration019]) {
-    assert.match(sql, /account_holder_name\s+text/, 'the column exists');
-    assert.match(sql, /bank_accounts_holder_len_chk/, 'the length guard exists');
-    assert.match(sql, /between 1 and 80/, 'a holder name is 1-80 characters');
-  }
-  assert.match(schemaSrc, /alter table public\.bank_accounts[\s\S]{0,80}add column if not exists account_holder_name text/);
-  assert.match(migration019, /alter table public\.bank_accounts[\s\S]{0,80}add column if not exists account_holder_name text/);
-});
-
-check('five bank accounts is enforced by a trigger, not just the form', () => {
-  for (const sql of [schemaSrc, migration019]) {
-    assert.match(sql, /create or replace function public\.enforce_bank_account_limit\(\)/);
-    assert.match(sql, /count\(\*\) from public\.bank_accounts\) >= 5/);
-    assert.match(sql, /BANK_LIMIT_REACHED/);
-    assert.match(sql, /before insert on public\.bank_accounts/);
-    assert.match(sql, /pg_advisory_xact_lock/, 'two concurrent inserts cannot both land');
-  }
-  assert.match(adminSrc, /const BANK_ACCOUNT_LIMIT = 5;/);
-  assert.match(adminSrc, /bankAccounts\.length >= BANK_ACCOUNT_LIMIT/);
-  assert.match(adminSrc, /Maksimal \$\{BANK_ACCOUNT_LIMIT\} rekening bank/);
-  assert.match(adminHtml, /id="bank-limit-note"/);
-});
-
-check('a displayed bank must be hidden before it can be deleted', () => {
-  for (const sql of [schemaSrc, migration019]) {
-    assert.match(sql, /create or replace function public\.guard_bank_account_delete\(\)/);
-    assert.match(sql, /old\.selected_rank is not null/);
-    assert.match(sql, /BANK_ACTIVE/);
-    assert.match(sql, /before delete on public\.bank_accounts/);
-  }
-  assert.match(adminSrc, /remove\.disabled = !AdminApi\.supportsBanks\(\) \|\| active/);
-  assert.match(adminSrc, /Matikan \("Disembunyikan"\) dulu sebelum menghapus/);
-  assert.match(adminSrc, /const deleteBank = async[\s\S]{0,300}selected_rank\) > 0/, 'a stale click is refused too');
-});
-
-check('the Bank form collects the holder and sends it with the row', () => {
-  const bankDoc = new JSDOM(adminHtml).window.document;
-  assert.ok(bankDoc.getElementById('bank-holder'));
-  assert.ok(bankDoc.querySelector('#bank-form label[for="bank-holder"]'));
-  const formBlock = blockAt(adminSrc, 'const readBankForm = () =>');
-  assert.match(formBlock, /account_holder_name: holder/);
-  assert.match(formBlock, /Nama nasabah harus 1-80 karakter/);
-  assert.match(adminSrc, /id, bank_name, account_holder_name, account_number, selected_rank, created_at/);
-});
-
-check('a 0.18.0 database keeps the bank list and loses only the holder field', () => {
-  const adminForm = blockAt(adminSrc, 'const fetchBankAccounts = async');
-  assert.match(adminForm, /BANK_COLUMNS_LEGACY/);
-  assert.match(adminForm, /bankHolderSupported = false/);
-  assert.match(adminForm, /bankHolderSupported = true/);
-  assert.match(adminSrc, /const holderRequired = AdminApi\.supportsBankHolder\(\)/);
-  assert.match(adminSrc, /\.\.\.\(holderRequired \? \{ account_holder_name: holder \} : \{\}\)/,
-    'a legacy save must not send the missing column');
-  assert.match(adminSrc, /const bankWriteColumns = \(\) => \(bankHolderSupported \? BANK_COLUMNS : BANK_COLUMNS_LEGACY\)/,
-    'the write select must match the detected schema');
-  for (const fn of ['createBankAccount', 'updateBankAccount']) {
-    const write = blockAt(adminSrc, `const ${fn} = async`);
-    assert.match(write, /\.select\(bankWriteColumns\(\)\)/,
-      `${fn} must not ask a 0.18.0 database for account_holder_name`);
-  }
-  assert.ok(new JSDOM(adminHtml).window.document.getElementById('bank-holder-note'));
-
-  const storefrontRead = blockAt(appSrc, 'const fetchBankAccounts = async');
-  assert.match(storefrontRead, /account_holder_name, account_number/);
-  assert.match(storefrontRead, /read\('id, bank_name, account_number, selected_rank'\)/,
-    'the storefront falls back to the pre-0.19 columns');
-});
+section('courier and admin-owned limits');
 
 check('ten couriers is a trigger and the UI stops adding at the limit', () => {
   for (const sql of [schemaSrc, migration019]) {
@@ -2937,28 +2855,25 @@ check('the storefront applies the admin default but keeps a buyer choice', () =>
     'the trip must be in the store before the courier menu is filled');
 });
 
-check('checkout copies a selected bank account without changing the message payload', () => {
-  const bankDoc = new JSDOM(html).window.document;
-  assert.ok(bankDoc.getElementById('checkout-bank-list'));
-  assert.match(appSrc, /button\.dataset\.copyBank = label/);
-  assert.match(appSrc, /const copyBankDetail = async \(button, text\) =>/);
-  assert.match(appSrc, /UI\.copyBankDetail\(button, button\.dataset\.copyBank\)/);
+check('checkout copies a payment detail without changing the message payload', () => {
+  const doc = new JSDOM(html).window.document;
+  assert.ok(doc.getElementById('checkout-channel-list'));
+  assert.match(appSrc, /copy\.dataset\.copyChannel = copyText/);
+  assert.match(appSrc, /const copyPaymentDetail = async \(button, text\) =>/);
+  assert.match(appSrc, /UI\.copyPaymentDetail\(button, button\.dataset\.copyChannel\)/);
   assert.match(appSrc, /const writeClipboard = async \(text\) =>/);
   assert.match(appSrc, /const copied = await writeClipboard\(code\)/, 'order-code copy uses the same helper');
 });
 
-check('payment placeholders are short labels, not a.n. formatting', () => {
+check('the bank placeholders are documented as legacy aliases', () => {
   const labels = Object.fromEntries(MESSAGE_TOKENS.map((entry) => [entry.token, entry.label]));
-  assert.equal(labels.akun_bank, 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank');
-  assert.equal(labels.akun_bank_1, 'Rekening terpilih 1');
-  assert.equal(labels.akun_bank_2, 'Rekening terpilih 2');
   for (const token of ['akun_bank', 'akun_bank_1', 'akun_bank_2']) {
-    assert.doesNotMatch(labels[token], /a\.n\./, token);
+    assert.match(labels[token], /\(lama\)/, token);
   }
-  for (const id of ['confirmed', 'payment_reminder', 'remaining_balance']) {
-    const template = MESSAGE_TEMPLATES.find((entry) => entry.id === id);
-    assert.match(template.body, /\{\{akun_bank\}\}/, `${id} must still name the account`);
-  }
+  assert.equal(labels.akun_bank_2, '(lama) Tidak dipakai — satu metode per pesanan');
+  const legacy = blockAt(configSrc, 'function legacyBankTokens(channel) {');
+  assert.match(legacy, /akun_bank: label \|\| 'rekening admin'/);
+  assert.match(legacy, /akun_bank_2: ''/);
 });
 
 
@@ -4035,8 +3950,6 @@ check('0.30.0 adds branding as an idempotent jsonb column', () => {
  * ==========================================================================*/
 section('demo seed and reset');
 
-const resetSql = read('supabase/reset-demo.sql');
-
 check('the demo seed covers every status, scheme, courier and feature', () => {
   for (const status of ['PENDING_DP', 'DP_PAID', 'PURCHASED', 'DISIAPKAN', 'SHIPPED', 'COMPLETED', 'CANCELLED']) {
     assert.match(seedSql, new RegExp(`'${status}'`), `seed has a ${status} order`);
@@ -4076,8 +3989,9 @@ check('the reset SQL clears app data but not accounts', () => {
   assert.ok(at('products') < at('trips'), 'products go before trips');
   assert.ok(at('trips') < at('trip_settings'), 'trips go before trip_settings');
   assert.ok(at('trip_settings') < at('couriers'), 'trip_settings goes before couriers');
-  assert.match(resetSql, /update public\.bank_accounts set selected_rank = null/,
-    'bank ranks are cleared before the delete');
+  assert.match(resetSql, /update public\.trip_settings set default_payment_channel = null/,
+    'the default channel reference is cleared before the delete');
+  assert.ok(at('payment_channels') >= 0, 'the channel roster is cleared too');
 });
 
 /* ==========================================================================

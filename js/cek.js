@@ -411,6 +411,12 @@ const LookupUI = (() => {
     }
     totals.append(invoiceRow('Total', formatRupiah(summary.total), true));
     totals.append(invoiceRow(`Skema: ${summary.schemeText}`, `${summary.paidLabel} ${formatRupiah(summary.paid)}`));
+    if (summary.paymentChannelText) {
+      totals.append(invoiceRow('Metode', summary.paymentChannelText));
+    }
+    if (summary.paymentChannelKind === PAYMENT_CHANNEL_KINDS.QRIS && summary.paymentChannel?.qrImageUrl) {
+      totals.append(invoiceRow('Gambar QRIS', summary.paymentChannel.qrImageUrl));
+    }
     if (summary.settled && summary.settledAt) {
       totals.append(invoiceRow('Lunas pada', formatDateTimeId(summary.settledAt)));
     }

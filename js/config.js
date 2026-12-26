@@ -9,7 +9,7 @@
  * isValidTimezone, normalizeTimezone, setDisplayTimezone, getDisplayTimezone,
  * timezoneLabel, TIMEZONE_OPTIONS, timezoneOffsetMinutes, timezoneOffsetLabel,
  * timezoneOptionValue, toZonedDateTimeInput, fromZonedDateTimeInput,
- * formatBankAccount, formatBankAccounts,
+ * legacyBankTokens,
  * isTripAccepting, tripClosedBy, msUntilTripClose, tripLabel, tripCode,
  * quotaAvailableForCapacity,
  * sumAdditionalFees, invoiceSummary, invoiceText,
@@ -213,6 +213,21 @@ function paymentChannelInstructions(channel) {
     return 'Scan gambar QRIS ini dengan aplikasi pembayaran, lalu simpan bukti pembayarannya.';
   }
   return `Transfer ke ${formatPaymentChannel(value)}, lalu simpan bukti transfernya.`;
+}
+
+/**
+ * Deprecated 0.39.0 aliases kept for template overrides saved before payment
+ * channels. An order has one destination, so the second slot stays empty.
+ * @param {unknown} channel live row or order snapshot
+ * @returns {{akun_bank: string, akun_bank_1: string, akun_bank_2: string}}
+ */
+function legacyBankTokens(channel) {
+  const label = formatPaymentChannel(channel);
+  return {
+    akun_bank: label || 'rekening admin',
+    akun_bank_1: label,
+    akun_bank_2: '',
+  };
 }
 
 /**
@@ -1538,34 +1553,6 @@ function statusHint(status, scheme, settled = false) {
 
 /* ---------------------------------------------------------------- messages */
 
-/** @param {object|null|undefined} account @returns {string} "BRI 01234567890 a.n. Budi Sudarsono" */
-function formatBankAccount(account) {
-  const bank = String(account?.bank_name ?? '').trim();
-  const number = String(account?.account_number ?? '').trim();
-  const holder = String(account?.account_holder_name ?? '').trim();
-  if (!bank && !number && !holder) return '';
-  return [
-    [bank, number].filter(Boolean).join(' '),
-    holder ? `a.n. ${holder}` : '',
-  ].filter(Boolean).join(' ');
-}
-
-/**
- * The transfer list a buyer should see. `akun_bank` is the clean combined form:
- * one bank, two banks joined by " / ", or a plain fallback when the admin has
- * not selected any. Individual placeholders stay available for custom copy.
- * @param {object[]|null|undefined} accounts
- * @param {string} [fallback]
- * @returns {string}
- */
-function formatBankAccounts(accounts, fallback = 'rekening admin') {
-  const list = (Array.isArray(accounts) ? accounts : [])
-    .slice(0, 2)
-    .map(formatBankAccount)
-    .filter(Boolean);
-  return list.length ? list.join(' / ') : fallback;
-}
-
 /**
  * Placeholders a template may use. The renderer fills the ones it is given and
  * leaves anything else untouched, so a typo stays visible in the panel preview
@@ -1580,9 +1567,9 @@ const MESSAGE_TOKENS = Object.freeze([
   { token: 'rincian_biaya', label: 'Rincian biaya tambahan + link bukti' },
   { token: 'dibayar', label: 'Sudah dibayar' },
   { token: 'sisa', label: 'Sisa pelunasan' },
-  { token: 'akun_bank', label: 'Daftar rekening terpilih: Menampilkan maks 2 No. Rek Bank' },
-  { token: 'akun_bank_1', label: 'Rekening terpilih 1' },
-  { token: 'akun_bank_2', label: 'Rekening terpilih 2' },
+  { token: 'akun_bank', label: '(lama) Rekening dari metode pesanan' },
+  { token: 'akun_bank_1', label: '(lama) Rekening dari metode pesanan' },
+  { token: 'akun_bank_2', label: '(lama) Tidak dipakai — satu metode per pesanan' },
   { token: 'metode_pembayaran', label: 'Metode pembayaran pesanan (bank, QRIS, atau e-wallet)' },
   { token: 'instruksi_pembayaran', label: 'Instruksi pembayaran lengkap untuk metode pesanan' },
   { token: 'qris_url', label: 'Link gambar QRIS pesanan (— jika bukan QRIS)' },

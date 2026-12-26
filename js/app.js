@@ -184,31 +184,8 @@ const ApiService = (() => {
   const fetchCouriers = () => fetchLookupList('couriers', COURIERS);
 
   /**
-   * The selected transfer accounts. RLS already limits anon to selected rows;
-   * a project without 0.18.0 returns an empty list, not a broken checkout.
-   * @returns {Promise<object[]>}
-   */
-  const fetchBankAccounts = async () => {
-    const read = (columns) => getClient()
-      .from('bank_accounts')
-      .select(columns)
-      .order('selected_rank', { ascending: true });
-
-    let { data, error } = await read('id, bank_name, account_holder_name, account_number, selected_rank');
-    if (error && ['42703', 'PGRST204'].includes(String(error.code ?? ''))) {
-      // 0.18.0 without 0.19.0: the accounts still show, without a holder name.
-      ({ data, error } = await read('id, bank_name, account_number, selected_rank'));
-    }
-    if (error) {
-      console.warn('[ApiService] bank_accounts unavailable, continuing without bank info', error);
-      return [];
-    }
-    return Array.isArray(data) ? data : [];
-  };
-
-  /**
    * Active manual payment channels. A pre-0.38 database has no table; the
-   * caller falls back to the legacy bank_accounts list.
+   * checkout hides the destination block instead of blocking the order.
    * @returns {Promise<{channels: object[], supported: boolean}>}
    */
   const fetchPaymentChannels = async () => {
@@ -232,7 +209,7 @@ const ApiService = (() => {
 
   return {
     getClient, fetchTripSettings, fetchProducts, releaseExpiredOrders, submitOrder,
-    fetchCategories, fetchCouriers, fetchBankAccounts, fetchPaymentChannels, OrderError,
+    fetchCategories, fetchCouriers, fetchPaymentChannels, OrderError,
   };
 })();
 
@@ -255,7 +232,6 @@ const Store = (() => {
     // the database lists once load() returns.
     categories: CATEGORIES,
     couriers: COURIERS,
-    bankAccounts: [],
     paymentChannels: [],
     paymentChannelsSupported: false,
     category: 'all',
@@ -649,7 +625,6 @@ const UI = (() => {
       'pay-dp-remaining', 'pay-full-amount', 'co-name', 'co-wa', 'co-address',
       'co-courier', 'co-courier-hint', 'checkout-terms', 'co-terms', 'terms-open', 'terms-dialog',
       'terms-dialog-body', 'terms-close', 'terms-accept',
-      'checkout-banks', 'checkout-bank-list',
       'checkout-channels', 'checkout-channel-list', 'checkout-channel-empty',
       'checkout-error', 'checkout-error-text', 'checkout-submit', 'checkout-back',
       'success-code', 'success-copy', 'success-total', 'success-due', 'success-remaining', 'success-wa',
@@ -1003,55 +978,12 @@ const UI = (() => {
     if (!hasItems && !onSuccess) setCartStep('cart');
   };
 
-  const renderBankAccounts = (accounts) => {
-    if (!els.checkoutBanks || !els.checkoutBankList) return;
-    const list = (Array.isArray(accounts) ? accounts : [])
-      .filter((bank) => Number(bank?.selected_rank) > 0)
-      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
-      .slice(0, 2)
-      .map((bank) => ({ bank, label: formatBankAccount(bank) }))
-      .filter((entry) => Boolean(entry.label));
-
-    els.checkoutBanks.classList.toggle('hidden', list.length === 0);
-    els.checkoutBankList.replaceChildren(
-      ...list.map(({ label }) => {
-        const item = document.createElement('li');
-        item.className = 'flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-inset ring-slate-200';
-
-        const text = document.createElement('span');
-        text.className = 'min-w-0 break-words font-mono text-sm font-semibold text-slate-800';
-        text.textContent = label;
-
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'btn-ghost shrink-0 px-2 py-1 text-[11px]';
-        button.dataset.copyBank = label;
-        button.setAttribute('aria-label', `Salin rekening ${label}`);
-        const icon = document.createElement('i');
-        icon.className = 'fa-regular fa-copy mr-1';
-        icon.setAttribute('aria-hidden', 'true');
-        const buttonLabel = document.createElement('span');
-        buttonLabel.textContent = 'Salin';
-        button.append(icon, buttonLabel);
-
-        item.append(text, button);
-        return item;
-      })
-    );
-  };
-
-  /**
-   * Active manual destinations. A pre-0.38 project keeps using the legacy bank
-   * list (renderBankAccounts), so the checkout never goes blank on deploy.
-   */
+  /** Active manual destinations. A pre-0.38 project just hides the block. */
   const renderPaymentChannels = ({ channels, selectedId, supported }) => {
     const list = (Array.isArray(channels) ? channels : [])
       .map(normalizePaymentChannel)
       .filter(Boolean);
 
-    if (els.checkoutBanks) {
-      els.checkoutBanks.classList.toggle('hidden', Boolean(supported));
-    }
     if (els.checkoutChannels) {
       els.checkoutChannels.classList.toggle('hidden', !supported);
     }
@@ -1167,7 +1099,7 @@ const UI = (() => {
     if (els.checkoutTerms) els.checkoutTerms.dataset.termsVersion = version;
   };
 
-  const buildOrderConfirmationLink = (digits, order, trip, bankAccounts = []) => {
+  const buildOrderConfirmationLink = (digits, order, trip) => {
     const city = String(trip?.destination_city ?? '').trim();
     const isFull = order.scheme === PAYMENT.FULL;
     const header = city
@@ -1191,14 +1123,8 @@ const UI = (() => {
           `Sisa pelunasan: ${formatRupiah(order.remaining)}`,
         ];
 
-    const bankLabels = (Array.isArray(bankAccounts) ? bankAccounts : [])
-      .filter((bank) => Number(bank?.selected_rank) > 0)
-      .sort((left, right) => Number(left.selected_rank) - Number(right.selected_rank))
-      .slice(0, 2)
-      .map(formatBankAccount)
-      .filter(Boolean);
     const channel = normalizePaymentChannel(order.paymentChannel);
-    const paymentChannelLines = channel
+    const destinationLines = channel
       ? [
           `Metode pembayaran: ${formatPaymentChannel(channel)}`,
           paymentChannelInstructions(channel),
@@ -1206,12 +1132,7 @@ const UI = (() => {
             ? [`Gambar QRIS: ${channel.qrImageUrl}`]
             : []),
         ]
-      : [];
-    const bankLines = paymentChannelLines.length
-      ? paymentChannelLines
-      : bankLabels.length
-        ? [`Transfer ke: ${bankLabels.join(' / ')}`]
-        : [];
+      : ['Transfer ke: rekening admin'];
 
     const closing = isFull
       ? `Saya akan transfer LUNAS sebesar ${formatRupiah(order.due)} dan mengirim bukti transfernya. Terima kasih.`
@@ -1229,7 +1150,7 @@ const UI = (() => {
       '',
       `Grand total: ${formatRupiah(order.total)}`,
       ...paymentLines,
-      ...bankLines,
+      ...destinationLines,
       '',
       closing,
     ].join('\n');
@@ -1297,7 +1218,7 @@ const UI = (() => {
     showToast('Kode pesanan disalin.', 'success');
   };
 
-  const resetBankCopyButton = (button) => {
+  const resetPaymentCopyButton = (button) => {
     if (!button?.isConnected) return;
     const label = button.querySelector('span');
     const icon = button.querySelector('i');
@@ -1305,7 +1226,7 @@ const UI = (() => {
     if (icon) icon.className = 'fa-regular fa-copy';
   };
 
-  const copyBankDetail = async (button, text) => {
+  const copyPaymentDetail = async (button, text) => {
     const value = String(text ?? '').trim();
     if (!button || !value) return;
 
@@ -1320,11 +1241,11 @@ const UI = (() => {
     if (label) label.textContent = 'Tersalin';
     if (icon) icon.className = 'fa-solid fa-check';
     window.clearTimeout(Number(button.dataset.resetTimer) || 0);
-    button.dataset.resetTimer = String(window.setTimeout(() => resetBankCopyButton(button), 2000));
-    showToast('Rekening disalin.', 'success');
+    button.dataset.resetTimer = String(window.setTimeout(() => resetPaymentCopyButton(button), 2000));
+    showToast('Detail pembayaran disalin.', 'success');
   };
 
-  const renderSuccess = (order, trip, bankAccounts = []) => {
+  const renderSuccess = (order, trip) => {
     resetCopyButton();
     if (els.successCode) els.successCode.textContent = order.code || '—';
     if (els.successTrack) {
@@ -1349,7 +1270,7 @@ const UI = (() => {
 
     if (els.successWa) {
       if (canConfirm) {
-        els.successWa.href = buildOrderConfirmationLink(digits, order, trip, bankAccounts);
+        els.successWa.href = buildOrderConfirmationLink(digits, order, trip);
         els.successWa.classList.remove('pointer-events-none', 'opacity-50');
         els.successWa.removeAttribute('aria-disabled');
       } else {
@@ -1468,7 +1389,6 @@ const UI = (() => {
     fillCouriers,
     renderCourierHint,
     renderCheckoutSummary,
-    renderBankAccounts,
     renderPaymentChannels,
     setCheckoutPending,
     showCheckoutError,
@@ -1477,7 +1397,7 @@ const UI = (() => {
     renderTerms,
     renderSuccess,
     copyOrderCode,
-    copyBankDetail,
+    copyPaymentDetail,
     showToast,
     openCart,
     closeCart,
@@ -1511,7 +1431,6 @@ const App = (() => {
         supported: true,
       });
     } else {
-      UI.renderBankAccounts(state.bankAccounts);
       UI.renderPaymentChannels({ channels: [], selectedId: '', supported: false });
     }
   };
@@ -1555,12 +1474,11 @@ const App = (() => {
       console.warn('[App] release_expired_orders failed', error);
     }
 
-    const [tripResult, productsResult, categoriesResult, couriersResult, banksResult, channelsResult] = await Promise.allSettled([
+    const [tripResult, productsResult, categoriesResult, couriersResult, channelsResult] = await Promise.allSettled([
       ApiService.fetchTripSettings(),
       ApiService.fetchProducts(),
       ApiService.fetchCategories(),
       ApiService.fetchCouriers(),
-      ApiService.fetchBankAccounts(),
       ApiService.fetchPaymentChannels(),
     ]);
 
@@ -1584,7 +1502,6 @@ const App = (() => {
         ? [{ value: 'all', label: 'Semua' }, ...categoriesResult.value]
         : CATEGORIES,
       couriers: couriersResult.status === 'fulfilled' ? couriersResult.value : COURIERS,
-      bankAccounts: banksResult.status === 'fulfilled' ? banksResult.value : [],
       paymentChannels: channelResult.channels,
       paymentChannelsSupported: channelResult.supported,
       trip,
@@ -1827,7 +1744,7 @@ const App = (() => {
 
       UI.setCartStep('success'); // before clearCart, so the empty-cart guard leaves us here
       Store.clearCart();
-      UI.renderSuccess(order, Store.getState().trip, Store.getState().bankAccounts);
+      UI.renderSuccess(order, Store.getState().trip);
       UI.showToast(`Pesanan ${order.code || ''} berhasil dibuat.`.trim(), 'success');
       window.setTimeout(() => UI.els.successWa?.focus(), 60);
 
@@ -1969,12 +1886,6 @@ const App = (() => {
       UI.renderCourierHint();
     });
 
-    els.checkoutBankList?.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-copy-bank]');
-      if (!button) return;
-      UI.copyBankDetail(button, button.dataset.copyBank);
-    });
-
     els.checkoutChannelList?.addEventListener('change', (event) => {
       const radio = event.target.closest('[data-channel-radio]');
       if (!radio?.checked) return;
@@ -1986,7 +1897,7 @@ const App = (() => {
       if (!button || !button.dataset.copyChannel) return;
       event.preventDefault();
       event.stopPropagation();
-      UI.copyBankDetail(button, button.dataset.copyChannel);
+      UI.copyPaymentDetail(button, button.dataset.copyChannel);
     });
 
     els.cartStepCheckout?.addEventListener('submit', handleCheckoutSubmit);

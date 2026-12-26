@@ -186,8 +186,16 @@ create policy payment_channels_admin_read
 -- tables, but a project that hardened them should not lose the lists.
 grant select on public.categories, public.couriers to anon, authenticated;
 grant insert, update, delete on public.categories, public.couriers to authenticated;
-grant select on public.bank_accounts to anon, authenticated;
-grant insert, update, delete on public.bank_accounts to authenticated;
+-- 0.39.0 drops bank_accounts. Guard the legacy grants so this file stays
+-- replayable on a newer schema; a 0.38-only project still gets them.
+do $fn$
+begin
+  if to_regclass('public.bank_accounts') is not null then
+    execute 'grant select on public.bank_accounts to anon, authenticated';
+    execute 'grant insert, update, delete on public.bank_accounts to authenticated';
+  end if;
+end
+$fn$;
 grant select on public.payment_channels to anon, authenticated;
 
 -- ----------------------------------------------------------------------------
@@ -498,7 +506,8 @@ grant execute on function public.admin_set_default_payment_channel(uuid) to auth
 -- ----------------------------------------------------------------------------
 do $fn$
 begin
-  if not exists (select 1 from public.payment_channels) then
+  if to_regclass('public.bank_accounts') is not null
+     and not exists (select 1 from public.payment_channels) then
     insert into public.payment_channels (
       id, kind, provider, label, account_number, account_holder_name,
       is_active, sort_order
